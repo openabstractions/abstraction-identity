@@ -2,9 +2,8 @@
 
 *For transport authors building remote hosts or clients.*
 
-This page is for whoever builds a remote host or client transport for OA over
-TLS. An application calling a capability resolves a local or remote binding
-through the facade instead.
+An application calling a capability resolves a local or remote binding
+through the facade.
 
 Install the runtime first: https://openabstractions.org/adopt.html
 
@@ -83,10 +82,6 @@ TLS keys and configuration callbacks remain immutable during use. Client roots
 and server client roots are cloned. Dynamic server configuration replacement is
 refused, preserving the required mutual authentication configuration.
 
-This is an explicit Go transport/provider building block. Installed registration,
-facade remote selection, credential distribution and C-ABI remote transport
-remain integration work. Local-server verification remains independently required.
-
 Run `go test -race ./remote` from this module. Tests use isolated credentials and
 loopback listeners. [Go TLS configuration](https://pkg.go.dev/crypto/tls#Config)
 defines the underlying certificate verification and handshake behavior.
@@ -101,17 +96,16 @@ HMAC-SHA256. Integers and framing lengths use big-endian encoding; strings are
 the exact ASCII bytes shown, without a terminator. I is role1 and R is role2.
 
 `PairInitiator` and `PairResponder` own a supplied stream for one bounded
-`oa-pair/2` TLS1.3 ceremony. The unpublished /1 helper is replaced in place;
-there is one supported ceremony major (`PairingVersion`) and no fallback.
-Published identity v0.5.1 has no pairing helpers. Normal `Client`/`Server`,
+`oa-pair/2` TLS 1.3 ceremony. There is one supported ceremony major
+(`PairingVersion`) and no fallback. Normal `Client`/`Server`,
 `Peer`, live admission and `oa-framed/1` trust remain unchanged.
 Each credential contains exactly one leaf certificate and its private key;
 the caller keeps its bytes and key immutable for the call. Session tickets,
 resumption, discovery and retry are disabled.
 
-The runtime supplies a random nonzero32-byte secret. Required `Prepare` runs
+The runtime supplies a random nonzero 32-byte secret. Required `Prepare` runs
 after actual TLS keys are known and before commitments; its result is copied
-and bounded to2048 opaque bytes per receiving direction. Identity interprets
+and bounded to 2048 opaque bytes per receiving direction. Identity interprets
 no Rights semantics. `Validate` checks both ordered proposals after the bound
 proof and before publication. Each Validate/Show/Confirm view and returned
 candidate has independent proposal copies; callback mutation cannot alter the
@@ -123,9 +117,9 @@ publication acknowledgments and must persist local native answer/offer/final
 transcript correlation before returning true. Callbacks honor the single
 120-second context; the helper does not start timeout goroutines around them.
 A true local answer is irreversible: later failure is `ErrPairingUncertain`.
-The handshake uses at most5seconds of the remaining entry-time budget.
+The handshake uses at most 5 seconds of the remaining entry-time budget.
 
-Each role commits its actual ordered keys,32-byte random nonce, proposal length
+Each role commits its actual ordered keys, 32-byte random nonce, proposal length
 and SHA256 BEFORE either nonce is revealed. Revealed descriptors and payloads
 must match those commitments. The final transcript binds both actual proposals
 with length prefixes, commitments, nonces, actual keys and TLS exporter. All
@@ -134,12 +128,12 @@ domains. A changed proposal requires a fresh ceremony and consent.
 
 All exchanges run I then R: commitments(stage1), reveals(stage2), complete
 proposals(stage3), proof(stage4), displayed(stage5), decision(stage6). Existing
-framing limits each frame to512bytes; header is stage/version/role plus32-byte
-transcript (zero before proof). Commitment payload is32bytes, reveal is nonce32
-plus length4/hash32. Proposal chunks are index1/count1/length2 plus at most448
-bytes, exactly ceil(precommitted length/448), at most5 per role. An empty opaque
+framing limits each frame to 512 bytes; header is stage/version/role plus 32-byte
+transcript (zero before proof). Commitment payload is 32 bytes, reveal is nonce32
+plus length4/hash32. Proposal chunks are index1/count1/length2 plus at most 448
+bytes, exactly ceil(precommitted length/448), at most 5 per role. An empty opaque
 proposal transfers zero chunks and still requires runtime Validate. Proof and
-display MACs are32bytes; decision is0/1 plus MAC32. Unknown, extra, reordered,
+display MACs are 32 bytes; decision is 0/1 plus MAC32. Unknown, extra, reordered,
 oversized or mismatched frames refuse before advancement. Terminal closure
 dispatches nothing further; later bytes cannot retroactively invalidate a
 returned result.
@@ -148,33 +142,26 @@ The descriptor is uint32 proposal byte length followed by SHA256(proposal).
 Let K be SHA256(I certificate's DER SubjectPublicKeyInfo) followed by
 SHA256(R certificate's DER SubjectPublicKeyInfo). Each commitment is
 SHA256(`OA-Pair/2/commit` || role-byte || version-byte2 || K || nonce32 ||
-descriptor36). Let E be the32-byte TLS exporter for label
+descriptor36). Let E be the 32-byte TLS exporter for label
 `EXPORTER-Channel-Binding` and an empty context. The final transcript T is
 SHA256(`OA-Pair/2/transcript` || version-byte2 || K || I-commit || R-commit ||
 I-nonce || R-nonce || E || uint32(I-proposal-length) || I-proposal ||
 uint32(R-proposal-length) || R-proposal). Header transcript bytes remain zero
-through proposal transfer; stages4–6 carry T.
+through proposal transfer; stages 4–6 carry T.
 
 For domain `proof`, `displayed` or `decision`, the MAC is HMAC-SHA256 keyed
 by the invitation secret over `OA-Pair/2/` || domain || version-byte2 ||
-role-byte || T || data. Data is empty for proof/displayed and one byte0/1
-for decision. Both decisions must be1 for success. To derive the six digits,
-for counters0 through15 hash `OA-Pair/2/check` || T || uint32(counter).
+role-byte || T || data. Data is empty for proof/displayed and one byte 0/1
+for decision. Both decisions must be 1 for success. To derive the six digits,
+for counters 0 through 15 hash `OA-Pair/2/check` || T || uint32(counter).
 Scan each digest's eight uint32 words in order; accept the first less than
-4294000000, reduce modulo1000000 and format as exactly six decimal digits.
+4294000000, reduce modulo 1000000 and format as exactly six decimal digits.
 Exhausting all counters refuses the ceremony.
 
-The2048-byte cap accommodates the initial proposed three-rule subset: using
-existing Rights action<=128 and resource<=1024 bounds, two fixed resources
-`account`(7) and `abstraction.router/inventory`(28), and one variable host resource,
-a proposed envelope67 plus three tuples(2+128+2+1+8+1) and resources totals1552.
-This calculation is a capacity rationale, not an implemented runtime schema or
-approval of conditions/defaults. Larger or future effect sets must refuse the
-opaque bound;64effects/five bundles are not claimed to fit.
+Effect sets larger than the 2048-byte opaque bound refuse.
 
 A successful `PairCandidate` contains frozen agreement/transcript and actual
 certificate evidence. It establishes no pin, rights or reciprocal durable commit.
-Public candidate data is not authority. The runtime owns one-attempt invitation
-consumption, native person evidence, exact-effect recomputation and conditional
-store/Rights reconciliation. Controller, offered/requested scope UX, canonical
-runtime schema, Rights join and installed/platform pairing remain unqualified.
+Public candidate data carries no authority. The runtime owns one-attempt
+invitation consumption, native person evidence, exact-effect recomputation and
+conditional store/Rights reconciliation.

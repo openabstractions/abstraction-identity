@@ -38,3 +38,21 @@ func TestSharedInterpretersMatchTheirSignedNames(t *testing.T) {
 		}
 	}
 }
+
+// Ruling 40 and its second addendum: Windows' inbox curl.exe verifies
+// trusted under its catalog signature, and its signed OriginalFilename is on the
+// reviewed list's client section. It is a script host and no shared
+// interpreter.
+func TestInboxCurlMatchesItsSignedName(t *testing.T) {
+	path := filepath.Join(os.Getenv("SystemRoot"), `System32\curl.exe`)
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("no inbox curl.exe: %v", err)
+	}
+	code, _, err := VerifyFile(path, nil)
+	if err != nil || !code.Trusted || !sharedClientName(code.OriginalName) {
+		t.Fatalf("%s: trusted %t, OriginalFilename %q, %v", path, code.Trusted, code.OriginalName, err)
+	}
+	if !ScriptHostProgram(path, code) || SharedInterpreterProgram(path, code) {
+		t.Fatalf("%s: script host %t, shared interpreter %t", path, ScriptHostProgram(path, code), SharedInterpreterProgram(path, code))
+	}
+}

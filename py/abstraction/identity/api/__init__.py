@@ -3,6 +3,7 @@
 """abstraction.identity.api: generated contract types, vocabularies and service clients."""
 
 from ._codec import (
+    Container,
     IPC_CANCELLED,
     IPC_CLIENT_MAX_FRAME,
     IPC_DEFAULT_CALL_BUDGET_MS,
@@ -30,6 +31,7 @@ from ._codec import (
 )
 
 __all__ = [
+    "Container",
     "IPC_CANCELLED",
     "IPC_CLIENT_MAX_FRAME",
     "IPC_DEFAULT_CALL_BUDGET_MS",

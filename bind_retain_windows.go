@@ -16,12 +16,28 @@ type windowsProcessPin struct {
 }
 
 func retainWindowsProcess(proc windows.Handle, started time.Time, sid string) (binder, error) {
-	var duplicate windows.Handle
-	current := windows.CurrentProcess()
-	if err := windows.DuplicateHandle(current, proc, current, &duplicate, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+	duplicate, err := duplicateWindowsProcess(proc, 0, windows.DUPLICATE_SAME_ACCESS)
+	if err != nil {
 		return nil, err
 	}
 	return &windowsProcessPin{proc: duplicate, started: started, sid: sid}, nil
+}
+
+func duplicateWindowsProcess(proc windows.Handle, access, options uint32) (windows.Handle, error) {
+	var duplicate windows.Handle
+	current := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(current, proc, current, &duplicate, access, false, options); err != nil {
+		return 0, err
+	}
+	return duplicate, nil
+}
+
+func (b *windowsProcessPin) duplicateExitHandle() (uintptr, func() error, error) {
+	h, err := duplicateWindowsProcess(b.proc, windows.SYNCHRONIZE, 0)
+	if err != nil {
+		return 0, nil, err
+	}
+	return uintptr(h), func() error { return windows.CloseHandle(h) }, nil
 }
 
 func (b *windowsProcessPin) recheck() error {
@@ -47,6 +63,8 @@ func (b *windowsProcessPin) recheck() error {
 func (b *windowsProcessPin) alive() (bool, error) {
 	return windowsProcessAlive(b.proc)
 }
+
+func (b *windowsProcessPin) retainedAlive() (bool, error) { return b.alive() }
 
 // Process objects become signaled at exit, including exit code STILL_ACTIVE
 // (259). An exit-code comparison cannot answer liveness. Every capturing

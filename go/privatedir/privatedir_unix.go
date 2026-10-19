@@ -22,6 +22,14 @@ func check(dir string) error {
 	return checkInfo(info, os.Getuid(), true)
 }
 
+func checkHeldDir(dir *os.File) error {
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	return checkInfo(info, os.Getuid(), true)
+}
+
 // OwnerOnly reports whether info, a folder found by following links, is a
 // directory of this account open to no group or other, in any owner-only
 // mode: the test a per-user base folder such as $XDG_RUNTIME_DIR passes

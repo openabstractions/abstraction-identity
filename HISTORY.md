@@ -2,6 +2,16 @@
 
 Linked from [CONTRACT.md](CONTRACT.md)'s "Reading this page."
 
+## 0.9.0 inherited engine endpoints (`ID-T8`, 2026-11-25)
+
+- `BindInheritedUnixServer(c, job)` binds the server end of an AF_UNIX
+  endpoint the launcher created and handed to an engine's contained tree
+  (architect ruling 47, choice 16, and its addendum, after stage E0's spike
+  342a4e0f95 measured that Windows names the launcher for an inherited
+  listener). It admits the launcher itself or a member of the engine's job
+  and refuses a substituted socket or a stranger with `ErrPeerMoved`.
+  `BindUnixServer` is unchanged.
+
 ## 0.8.0 remote leaf-key admission
 
 `remote.Client` requires an admission callback and [`remote.Server`](https://openabstractions.github.io/reference.html#concept-identity.remote-server) requires

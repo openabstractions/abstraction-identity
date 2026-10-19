@@ -1,7 +1,8 @@
-import {dlopen, ptr, read, toArrayBuffer} from 'bun:ffi';
+import {dlopen, JSCallback, ptr, read, toArrayBuffer} from 'bun:ffi';
 
 const OK = 0, INTERNAL_ERROR = 6, PROOF_UNAVAILABLE = 9, FEATURE_XPC = 1, FEATURE_SINGLE_EXCHANGE = 4, CALL_SINGLE_EXCHANGE = 2;
 const FEATURE_OPEN_FAILURE = 8, CALL_REPORT_OPEN_FAILURE = 4;
+const TIMEOUT = 1, FEATURE_TIMED_CALL = 16;
 const EXPECTATION_SIZE = 48;
 const utf8 = new TextDecoder('utf-8', {fatal: true});
 
@@ -40,16 +41,17 @@ function expectation(server, keep) {
 
 function call(request) {
   const keep = [];
-  let library;
+  let library, timedLibrary, retime;
   let replyPointer = 0;
   try {
-    const single = !request.sessions && !request.endpoint.startsWith('xpc:');
+    const xpc = request.endpoint.startsWith('xpc:');
+    const single = !request.sessions && !xpc;
     const capabilities = features(request.library);
     if (single) {
       if (!(capabilities & FEATURE_SINGLE_EXCHANGE))
         return {status: PROOF_UNAVAILABLE, sent: 0, message: 'native single exchange unavailable'};
     }
-    if (request.endpoint.startsWith('xpc:')) {
+    if (xpc) {
       if (!request.server || (capabilities & FEATURE_XPC) === 0) {
         return {status: PROOF_UNAVAILABLE, sent: 0,
           message: 'XPC endpoints require a server identity expectation and a library with XPC support'};
@@ -65,10 +67,46 @@ function call(request) {
     const server = request.server ? expectation(request.server, keep) : null;
     const reply = new BigUint64Array(1);
     const sent = new BigUint64Array(1);
-    const status = library.symbols.oa_ipc_session_call(endpoint, BigInt(endpoint.byteLength), request.timeout,
+    const flags = (request.reply ? 0 : 1) | (single ? CALL_SINGLE_EXCHANGE : 0) |
+      (!xpc && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0);
+    const {timedHead, timedTail} = request;
+    if (request.reply && request.sessions && !xpc && (capabilities & FEATURE_TIMED_CALL) &&
+        timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
+        timedHead.byteLength + 10 + timedTail.byteLength <= request.maxFrame) {
+      try {
+        timedLibrary = dlopen(request.library, {oa_ipc_session_call_timed: {
+          args: ['ptr', 'u64', 'u32', 'ptr', 'ptr', 'ptr', 'u64', 'u32', 'u32', 'function', 'ptr', 'ptr', 'ptr'], returns: 'i32',
+        }});
+      } catch { /* Older libraries can still send the original frame. */ }
+    }
+    let timeout = request.timeout;
+    if (timedLibrary) {
+      const encoder = new TextEncoder();
+      // The C callback runs synchronously on this worker. Keep every result
+      // pinned, including the first result if a closing repeat retimes again.
+      retime = new JSCallback((_context, remaining, output, length) => {
+        try {
+          const digits = encoder.encode(String(remaining));
+          const bytes = new Uint8Array(timedHead.byteLength + digits.byteLength + timedTail.byteLength);
+          bytes.set(timedHead);
+          bytes.set(digits, timedHead.byteLength);
+          bytes.set(timedTail, timedHead.byteLength + digits.byteLength);
+          keep.push(bytes);
+          new DataView(toArrayBuffer(output, 0, 8)).setBigUint64(0, BigInt(ptr(bytes)), true);
+          new DataView(toArrayBuffer(length, 0, 8)).setBigUint64(0, BigInt(bytes.byteLength), true);
+          return OK;
+        } catch { return INTERNAL_ERROR; }
+      }, {args: ['ptr', 'u32', 'ptr', 'ptr'], returns: 'i32'});
+      // Worker startup and copying count against the original waiting budget.
+      timeout = Math.min(timeout, Math.floor(request.timedDeadline - (performance.timeOrigin + performance.now())));
+      if (timeout <= 0) return {status: TIMEOUT, sent: 0, message: 'waiting budget exhausted'};
+    }
+    const args = [endpoint, BigInt(endpoint.byteLength), timeout,
       request.cancellation, server, frame.byteLength ? frame : null, BigInt(frame.byteLength), request.maxFrame,
-      (request.reply ? 0 : 1) | (single ? CALL_SINGLE_EXCHANGE : 0) |
-        (!request.endpoint.startsWith('xpc:') && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0), reply, sent);
+      flags];
+    const status = timedLibrary
+      ? timedLibrary.symbols.oa_ipc_session_call_timed(...args, retime.ptr, null, reply, sent)
+      : library.symbols.oa_ipc_session_call(...args, reply, sent);
     replyPointer = Number(reply[0]);
     let bytes = null;
     if (status === OK && request.reply) {
@@ -76,10 +114,12 @@ function call(request) {
       const data = library.symbols.oa_ipc_reply_data(replyPointer, length);
       bytes = length[0] === 0n ? new Uint8Array() : new Uint8Array(toArrayBuffer(data, 0, Number(length[0]))).slice();
     }
-    keep.length = 0;
     return {status, sent: Number(sent[0]), reply: bytes};
   } finally {
     if (replyPointer) library?.symbols.oa_ipc_reply_release(replyPointer);
+    retime?.close();
+    keep.length = 0;
+    timedLibrary?.close();
     library?.close();
   }
 }

@@ -62,6 +62,18 @@ func CheckDir(dir string) error {
 	return nil
 }
 
+// CheckHeldDir applies CheckDir's rule to the directory dir holds. On Windows
+// dir must permit reading attributes and the security descriptor (READ_CONTROL).
+func CheckHeldDir(dir *os.File) error {
+	if dir == nil {
+		return ErrNotPrivate
+	}
+	if err := checkHeldDir(dir); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrNotPrivate, dir.Name(), err)
+	}
+	return nil
+}
+
 // CheckFile checks an ordinary, single-name file owned by this account. It
 // refuses links in the path. On Windows the actual open file's DACL may allow
 // only this account and SYSTEM; safe inherited entries are accepted. On Unix

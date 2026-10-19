@@ -19,11 +19,10 @@ var (
 	ErrNoBinding = errors.New("identity: this machine cannot bind a peer to a connection")
 
 	// ErrPeerGone means there was no live process to bind to. It comes from
-	// [Bind] or [Binding.RetainProcess]. A peer that exits after it has been bound does not
-	// invalidate the binding: "the process that opened this connection was
-	// X" stays true after X exits, and every primitive here pins the process
-	// so that no successor can take its place. Ask [Binding.Alive] when
-	// liveness is what matters.
+	// [Bind] or [Binding.RetainProcess], from rechecking an exited Linux
+	// AF_UNIX peer, and from a Windows loopback recheck of a half-closed
+	// connection whose creator has exited. Explicitly retained process pins
+	// keep their historical capture after the process exits.
 	ErrPeerGone = errors.New("identity: there is no live peer to bind to")
 
 	// ErrPeerPending means an initial Linux loopback lookup found the
@@ -121,6 +120,7 @@ func (b *bindingState) retainProcess() (binder, error) {
 type bindingState struct {
 	mu       sync.RWMutex
 	inner    binder
+	retained *retainedLiveness
 	closed   bool
 	closeErr error
 }
@@ -135,6 +135,9 @@ func (b *bindingState) recheck() error {
 }
 
 func (b *bindingState) alive() (bool, error) {
+	if b.retained != nil {
+		return b.retained.alive()
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
@@ -148,6 +151,9 @@ func (b *bindingState) release() error {
 	defer b.mu.Unlock()
 	if b.closed {
 		return b.closeErr
+	}
+	if b.retained != nil {
+		b.retained.retire()
 	}
 	b.closeErr = b.inner.release()
 	b.closed = true
@@ -196,8 +202,10 @@ func BindConn(c net.Conn, opts *Options) (*Binding, error) {
 // Peer returns the captured identity, having first confirmed that nothing has
 // contradicted it. It returns [ErrPeerMoved] instead of a stale answer.
 //
-// A peer that has merely exited is not a contradiction and is answered
-// normally; see [Binding.Alive].
+// Connection bindings for Linux AF_UNIX answer [ErrPeerGone] after exit.
+// A Windows loopback connection that is still half-closed after its creator
+// exited also answers [ErrPeerGone] because the owner table cannot name who
+// holds it. Other bindings can describe historical facts; see [Binding.Alive].
 // A retained Darwin XPC pin also keeps the historical capture after exec ends
 // that code occurrence; its Alive result is false for both exit and exec.
 func (b *Binding) Peer() (*Peer, error) {
@@ -210,8 +218,10 @@ func (b *Binding) Peer() (*Peer, error) {
 // Alive reports whether the bound process still exists. It is a separate
 // question from whether the identity is still trustworthy, and services that
 // conflate the two end up refusing honest callers that happened to exit.
-// A retained Darwin XPC pin asks about its captured code occurrence, which ends
-// on exec as well as exit. Active lease consumers require this result.
+// Independently retained Windows, Linux pidfd, and Darwin XPC message pins
+// query liveness without waiting for the binding lock. A Darwin XPC message
+// pin's captured code occurrence ends on exec as well as exit. Active lease
+// consumers require this result.
 func (b *Binding) Alive() (bool, error) { return b.inner.alive() }
 
 // Captured returns the identity as it was at bind time without re-checking it.
@@ -238,8 +248,8 @@ func (b *Binding) Check(n Need) error {
 }
 
 // Close releases the platform handle. A Binding that is not closed leaks a
-// pidfd on Linux and a process handle on Windows, and on Linux a leaked pidfd
-// holds the peer's pid reserved for as long as the service runs.
+// pidfd on Linux and a process handle on Windows for as long as the service
+// runs.
 func (b *Binding) Close() error { return b.inner.release() }
 
 // Shared returns a view of b for one request on a connection that carries
@@ -277,7 +287,7 @@ func (b *Binding) RetainProcess() (*Binding, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Binding{peer: b.peer, boundAt: b.boundAt, inner: &bindingState{inner: pin}}, nil
+	return &Binding{peer: b.peer, boundAt: b.boundAt, inner: &bindingState{inner: pin, retained: newRetainedLiveness(pin)}}, nil
 }
 
 type sharedBinder struct{ binder }

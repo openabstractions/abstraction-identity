@@ -439,3 +439,20 @@ var dosDeviceNames = func() []string {
 	}
 	return names
 }()
+
+// LocalHandle reports whether the volume holding h's open file is a local
+// file system, by the rule LocalPath applies to a path (CAS-L2). It reads
+// the volume through the descriptor alone, within the earlier of ctx's
+// deadline and the volume deadline. It returns nil or a *NotLocalPathError,
+// which matches ErrNotLocalPath; a zero Handle returns ErrNoFile. On Linux
+// and macOS a Handle exists only for a descriptor whose volume was admitted
+// when it was described, and LocalHandle reads nothing more (ID-D4).
+func LocalHandle(ctx context.Context, h Handle) error {
+	if h.f == nil || h.id.IsZero() {
+		return ErrNoFile
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return localHandle(ctx, h)
+}

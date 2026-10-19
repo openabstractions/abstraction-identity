@@ -90,6 +90,56 @@ func TestLiveCertificateRenewalKeepsLeafPin(t *testing.T) {
 	}
 }
 
+func TestTLSClientAdmissionUsesTheFrameCallBudget(t *testing.T) {
+	serverTLS, clientTLS := credentials(t)
+	address := start(t, serverTLS, remoteTestPin(t, clientTLS), func(_ context.Context, _ Peer, frame []byte) ([]byte, error) {
+		return frame, nil
+	})
+	// This local handshake and echo typically take a fraction of a second.
+	// The deadline is deliberately beyond the old five-second client default.
+	const callerBudget = 8 * time.Second
+	caller, stopCaller := context.WithTimeout(t.Context(), callerBudget)
+	defer stopCaller()
+	deadline, _ := caller.Deadline()
+	for _, test := range []struct {
+		name       string
+		ctx        context.Context
+		configured time.Duration
+		want       time.Time
+	}{
+		{name: "caller", ctx: caller, configured: time.Second, want: deadline},
+		{name: "unbudgeted", ctx: t.Context()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(test.ctx)
+			defer cancel()
+			safety := time.AfterFunc(callerBudget, cancel)
+			defer safety.Stop()
+			seen := make(chan time.Time, 1)
+			client, err := (Dialer{TLS: clientTLS, Timeout: test.configured, AdmitContext: func(ctx context.Context, _ Peer) error {
+				deadline, _ := ctx.Deadline()
+				seen <- deadline
+				return nil
+			}}).Client(address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := client.ExchangeFrameContext(ctx, []byte("exact budget"))
+			if err != nil || string(reply) != "exact budget" {
+				t.Fatalf("TLS call: %q, %v", reply, err)
+			}
+			select {
+			case got := <-seen:
+				if !got.Equal(test.want) {
+					t.Fatalf("TLS admission deadline %v, want %v", got, test.want)
+				}
+			default:
+				t.Fatal("TLS call never admitted its peer")
+			}
+		})
+	}
+}
+
 func TestExistingPeerCertificateVerifiersRemainEffective(t *testing.T) {
 	for _, receivingServer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "client", true: "server"}[receivingServer], func(t *testing.T) {

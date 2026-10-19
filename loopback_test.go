@@ -66,52 +66,78 @@ func waitLoopbackAccepted(t *testing.T, lines *bufio.Reader, conn net.Conn) {
 }
 
 // An honest peer in this process is bound to this process, at the rung the
-// ceiling advertises, and stays bound across rechecks.
+// ceiling advertises, and stays bound across rechecks, over IPv4 loopback and
+// over ::1.
 func TestBindLoopbackNamesTheConnectingProcess(t *testing.T) {
-	l := listenLoopback(t)
-	client, err := net.Dial("tcp4", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
+	for _, family := range []struct{ network, address string }{{"tcp4", "127.0.0.1:0"}, {"tcp6", "[::1]:0"}} {
+		t.Run(family.network, func(t *testing.T) {
+			l, err := net.Listen(family.network, family.address)
+			if err != nil {
+				if family.network == "tcp6" {
+					t.Skipf("IPv6 loopback is unavailable on this machine: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer l.Close()
+			client, err := net.Dial(family.network, l.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			conn, err := l.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			b, err := BindLoopback(conn, &Options{ConnectedAt: time.Now(), SkipCodeSignature: true})
+			if err != nil {
+				t.Fatalf("BindLoopback: %v", err)
+			}
+			defer b.Close()
+			for i := 0; i < 3; i++ {
+				p, err := b.Peer()
+				if err != nil {
+					t.Fatalf("an honest peer was refused on check %d: %v", i, err)
+				}
+				process, _ := p.Process.Get()
+				path, _ := p.Path.Get()
+				if process.PID != os.Getpid() || !sameExecutable(t, path) {
+					t.Fatalf("bound pid %d path %q; this process is pid %d", process.PID, path, os.Getpid())
+				}
+				if p.Transport != TransportLoopback {
+					t.Fatalf("transport %q", p.Transport)
+				}
+			}
+			best := LoopbackCeiling().Best
+			if err := b.Check(Need{User: best.User, Process: best.Process, Path: best.Path}); err != nil {
+				t.Fatalf("an honest peer failed the ceiling this platform advertises: %v", err)
+			}
+			t.Logf("rung %s", b.Captured().Rung())
+		})
 	}
-	defer client.Close()
-	conn, err := l.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	b, err := BindLoopback(conn, &Options{ConnectedAt: time.Now(), SkipCodeSignature: true})
-	if err != nil {
-		t.Fatalf("BindLoopback: %v", err)
-	}
-	defer b.Close()
-	for i := 0; i < 3; i++ {
-		p, err := b.Peer()
-		if err != nil {
-			t.Fatalf("an honest peer was refused on check %d: %v", i, err)
-		}
-		process, _ := p.Process.Get()
-		path, _ := p.Path.Get()
-		if process.PID != os.Getpid() || !sameExecutable(t, path) {
-			t.Fatalf("bound pid %d path %q; this process is pid %d", process.PID, path, os.Getpid())
-		}
-		if p.Transport != TransportLoopback {
-			t.Fatalf("transport %q", p.Transport)
-		}
-	}
-	best := LoopbackCeiling().Best
-	if err := b.Check(Need{User: best.User, Process: best.Process, Path: best.Path}); err != nil {
-		t.Fatalf("an honest peer failed the ceiling this platform advertises: %v", err)
-	}
-	t.Logf("rung %s", b.Captured().Rung())
 }
 
+// A dialed connection names the child listening at its far end, over IPv4
+// loopback and over ::1.
 func TestBindLoopbackServerNamesTheListeningChild(t *testing.T) {
+	t.Run("tcp4", func(t *testing.T) { namesTheListeningChild(t, "tcp4") })
+	t.Run("tcp6", func(t *testing.T) {
+		l, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback is unavailable on this machine: %v", err)
+		}
+		l.Close()
+		namesTheListeningChild(t, "tcp6")
+	})
+}
+
+func namesTheListeningChild(t *testing.T, network string) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	child := exec.Command(exe)
-	child.Env = append(os.Environ(), loopbackServerEnv+"=1")
+	child.Env = append(os.Environ(), loopbackServerEnv+"=1", loopbackServerNetEnv+"="+network)
 	child.Stderr = os.Stderr
 	stdout, err := child.StdoutPipe()
 	if err != nil {
@@ -131,7 +157,7 @@ func TestBindLoopbackServerNamesTheListeningChild(t *testing.T) {
 	if _, err := fmt.Sscanf(line, "server %d %s", &pid, &address); err != nil {
 		t.Fatalf("child announcement %q: %v", line, err)
 	}
-	conn, err := net.Dial("tcp4", address)
+	conn, err := net.Dial(network, address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,15 +248,43 @@ func TestBindLoopbackRefusesAnUnsupportedConnection(t *testing.T) {
 // The handle-passing attack: a program connects, the binding names it, and it
 // passes the connected socket to another process and exits. The connection is
 // still established, and the binding refuses instead of answering for the
-// process now holding the socket.
+// process now holding the socket. The attack runs over IPv4 loopback and over
+// ::1.
 func TestBindLoopbackRefusesAPassedSocket(t *testing.T) {
-	l := listenLoopback(t)
+	t.Run("tcp4", func(t *testing.T) { refusesAPassedSocket(t, listenLoopback(t)) })
+	t.Run("tcp6", func(t *testing.T) {
+		l, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback is unavailable on this machine: %v", err)
+		}
+		t.Cleanup(func() { l.Close() })
+		refusesAPassedSocket(t, l)
+	})
+}
+
+// passedSocket is a loopback connection bound to the passer that dialed it,
+// after the passer handed the socket to its holder child and exited.
+type passedSocket struct {
+	conn   net.Conn
+	b      *Binding
+	at     time.Time
+	holder int
+	lines  *bufio.Reader
+}
+
+// passSocket runs the handle-passing attack against l up to the passer's
+// exit. With half set the holder half-closes the socket it inherited.
+func passSocket(t *testing.T, l net.Listener, half bool) passedSocket {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	passer := exec.Command(exe)
 	passer.Env = append(os.Environ(), loopbackPassEnv+"="+l.Addr().String())
+	if half {
+		passer.Env = append(passer.Env, loopbackHalfEnv+"=1")
+	}
 	passer.Stderr = os.Stderr
 	stdin, err := passer.StdinPipe()
 	if err != nil {
@@ -249,13 +303,13 @@ func TestBindLoopbackRefusesAPassedSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	at := time.Now()
 	b, err := BindLoopback(conn, &Options{ConnectedAt: at, SkipCodeSignature: true})
 	if err != nil {
 		t.Fatalf("BindLoopback before the pass: %v", err)
 	}
-	defer b.Close()
+	t.Cleanup(func() { b.Close() })
 	bound, _ := b.Captured().Process.Get()
 	if line, _ := lines.ReadString('\n'); strings.TrimSpace(line) != "pid "+strconv.Itoa(passer.Process.Pid) || bound.PID != passer.Process.Pid {
 		t.Fatalf("bound pid %d; the passer reported %q and is pid %d", bound.PID, line, passer.Process.Pid)
@@ -277,9 +331,21 @@ func TestBindLoopbackRefusesAPassedSocket(t *testing.T) {
 			p.Release()
 		}
 	})
+	if half {
+		// The holder shares the passer's stdout, which Wait closes.
+		if line, err := lines.ReadString('\n'); err != nil || line != "half-closed\n" {
+			t.Fatalf("holder pid %d reported %q, %v; want half-closed", holder, line, err)
+		}
+	}
 	if err := passer.Wait(); err != nil {
 		t.Fatalf("passer: %v", err)
 	}
+	return passedSocket{conn: conn, b: b, at: at, holder: holder, lines: lines}
+}
+
+func refusesAPassedSocket(t *testing.T, l net.Listener) {
+	pass := passSocket(t, l, false)
+	conn, b, at, holder := pass.conn, pass.b, pass.at, pass.holder
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, err := b.Peer()

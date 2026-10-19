@@ -62,12 +62,8 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 		if selected != address {
 			return nil, fmt.Errorf("%w: endpoint differs from trusted registration", ErrTrust)
 		}
-		limit := timeout
-		if limit == 0 {
-			limit = listen.DefaultFrameTimeout
-		}
-		ctx, cancel := context.WithTimeout(ctx, limit)
-		defer cancel()
+		// FrameClient supplies the call context before invoking the dialer.
+		// The TLS handshake and admission share it with the frame exchange.
 		selectedTLS := c.Clone()
 		if d.Admit != nil {
 			verifyAdmission(selectedTLS, d.Admit)

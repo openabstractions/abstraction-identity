@@ -42,9 +42,12 @@ oa_ipc_status activate_runtime_with(const RuntimeIdentity& expected,local_stream
     status=env.absent(absent);if(status!=OA_IPC_OK)return status;
     status=selection_budget(deadline,cancellation);if(status!=OA_IPC_OK)return status;
     if(!absent){outcome=OA_IPC_ACTIVATION_ENDPOINT_PRESENT;return OA_IPC_OK;}
-    const auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-local_stream::Clock::now()).count();
-    if(left<=0)return OA_IPC_TIMEOUT;
-    const std::vector<std::string> arguments{"start","--timeout",std::to_string(left)+"ms"};
+    std::vector<std::string> arguments{"start"};
+    if(deadline!=local_stream::no_deadline) {
+        const auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-local_stream::Clock::now()).count();
+        if(left<=0)return OA_IPC_TIMEOUT;
+        arguments.insert(arguments.end(),{"--timeout",std::to_string(left)+"ms"});
+    }
     int code=-1;
     status=env.run(*held,current.program,arguments,deadline,cancellation,code);
     if(status!=OA_IPC_OK)return status;
@@ -54,10 +57,13 @@ oa_ipc_status activate_runtime_with(const RuntimeIdentity& expected,local_stream
     status=env.ordinary(outcome);if(status!=OA_IPC_OK||outcome==OA_IPC_ACTIVATION_REFUSED)return status;
     if(!same_runtime(current,after)||!env.unchanged(*held,current.program))return OA_IPC_UNTRUSTED;
     status=selection_budget(deadline,cancellation);if(status!=OA_IPC_OK)return status;
+    // start's codes come from the CLI's one table (serve/CONTRACT.md RUN-E2).
+    // Its only not now (1) is the upgrade exclusion; every other failure is 5.
+    // A 0.8 runtime's start exits 1 for any failure and 3 for the exclusion.
     switch(code) {
     case 0:outcome=OA_IPC_ACTIVATION_REQUEST_COMPLETED;return OA_IPC_OK;
-    case 3:outcome=OA_IPC_ACTIVATION_UPGRADE_IN_PROGRESS;return OA_IPC_OK;
-    case 4:outcome=OA_IPC_ACTIVATION_REFUSED;return OA_IPC_OK;
+    case 1:outcome=OA_IPC_ACTIVATION_UPGRADE_IN_PROGRESS;return OA_IPC_OK;
+    case 3:outcome=OA_IPC_ACTIVATION_REFUSED;return OA_IPC_OK;
     default:return OA_IPC_IO_ERROR;
     }
 }
@@ -179,8 +185,9 @@ inline oa_ipc_status run_activation_child(const RuntimeActivationFile& file,cons
         status=selection_budget(deadline,cancellation);if(status!=OA_IPC_OK)return status;
         activation_drain(reader.value);
         HANDLE waits[]={process.process.value,cancellation?cancellation->wake():nullptr};
+        const int left=deadline==local_stream::no_deadline?INT_MAX:local_stream::detail::remaining_ms(deadline);
         auto waited=::WaitForMultipleObjects(cancellation?2:1,waits,FALSE,
-            static_cast<DWORD>(std::min(local_stream::detail::remaining_ms(deadline),10)));
+            static_cast<DWORD>(std::min(left,10)));
         if(waited==WAIT_OBJECT_0)break;
         if(cancellation&&waited==WAIT_OBJECT_0+1)return OA_IPC_CANCELLED;
         if(waited!=WAIT_TIMEOUT)return OA_IPC_IO_ERROR;

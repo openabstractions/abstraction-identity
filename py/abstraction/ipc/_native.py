@@ -70,9 +70,9 @@ registry_reader = _read_registry if sys.platform == "win32" else None
 def installed_library_path(*, _accept=None):
     """The recorded ipc_library, machine-wide first, or None.
 
-    _accept is a private adopter filter applied only to otherwise valid
-    recorded candidates. A refusal continues to the next hive. Generic
-    discovery requires no Panel or adopter-specific installation layout.
+    _accept is a private adopter probe for absolute recorded paths. It owns
+    all file checks for its scope. A refusal continues to the next hive.
+    Generic discovery checks for a file and requires no adopter layout.
     """
     read = registry_reader
     if read is None:
@@ -80,7 +80,12 @@ def installed_library_path(*, _accept=None):
     view64 = 0x0100  # KEY_WOW64_64KEY
     for root, view in (("HKEY_LOCAL_MACHINE", view64), ("HKEY_CURRENT_USER", 0)):
         value = read(root, view)
-        # A relative, missing or non-file value falls through to the next hive.
-        if value and Path(value).is_absolute() and Path(value).is_file() and (_accept is None or _accept(value)):
+        if not value:
+            continue
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            continue
+        present = _accept(value) if _accept is not None else candidate.is_file()
+        if present:
             return value
     return None

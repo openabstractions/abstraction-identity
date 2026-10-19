@@ -2,9 +2,8 @@
 
 *For transport and client-library authors writing JavaScript.*
 
-This page is for whoever builds or embeds an OA client transport in Node or
-Bun, or a generated JavaScript service client on top of it. An application
-calling a capability resolves a typed client through the facade instead.
+An application calling a capability resolves a typed client through the
+facade.
 
 Install the runtime first: https://openabstractions.org/adopt.html
 
@@ -37,8 +36,7 @@ variables are development overrides and both refuse a relative path. Neither
 loader performs a working-directory search, and there are no installation
 hooks.
 
-No package is on npm yet. Publication needs the owner's npm organization and
-consent; the release packaging job packs the tarballs and retains them.
+No package is on npm yet.
 
 Build the addon with CMake against an installed `abstraction_ipc` static prefix.
 Set `NODE_INCLUDE_DIR` to official Node-API headers and, on Windows,
@@ -48,10 +46,6 @@ The MSVC target delay-loads its `node.exe` imports from the already loaded
 Electron without changing DLL search paths. The addon uses Node-API version 8;
 host compatibility still requires an actual load check. See
 [Electron's Windows native-module guidance](https://www.electronjs.org/docs/latest/tutorial/using-native-node-modules#a-note-about-win_delay_load_hook).
-On Windows, `HOST native_host_test.cjs ADDON ROOT` exercises the native
-`withinPath` export against `ROOT/own-identity/sentinel.txt` and the existing
-`ROOT/other-identity` folder. Supply only an owned fixture. This checks addon
-loading and file identity; it performs no runtime discovery or OA requests.
 Install this CMake package into its own package directory for a source build.
 Its installed package metadata includes `native/oa_ipc_node.node` in the npm
 file list. The source metadata keeps binaries in the optional platform packages.
@@ -113,16 +107,8 @@ endpoints require an expectation and a library reporting XPC support; the
 binding refuses them otherwise with `Status.ProofUnavailable`, and it never
 drops a configured verification. Outside the Bun runtime every native use fails
 with `Status.ProofUnavailable`. Calls are bounded to the same 32 active-operation
-capacity as the Node binding. Bun 1.4.2 ran the selector, the endpoint query
-and framed Describe calls through the shared library against an isolated
-runtime on Windows and Linux, accepting the matching expectation and refusing
-a wrong program with `Status.Untrusted` and zero bytes sent. On macOS the
-local socket transport for a non-installed, ad-hoc-signed test binary proves
-identity only at the process-ID level, below what the gated test requires; it
-skips before any Bun process starts there, and macOS execution through this
-binding remains unrecorded. The boundary tests here cover validation only; the
-full record is one of this layer's design records, in
-[../README.md](../README.md#design-records).
+capacity as the Node binding. Bun execution is recorded on Windows and Linux;
+macOS execution through this binding is unrecorded.
 
 Node-API workers keep the event loop available for AbortSignal callbacks. They
 use the bounded libuv worker pool; queued time consumes the same call deadline.

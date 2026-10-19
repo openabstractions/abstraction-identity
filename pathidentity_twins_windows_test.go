@@ -244,9 +244,12 @@ func TestPathIdentityTwinsJunction(t *testing.T) {
 	if !pathIdentityVolumeSame(t, direct, through) {
 		t.Fatalf("the volume does not resolve %q to %q", through, direct)
 	}
+	// A program spelled through a link is never the same program subject
+	// (decisions/RULING-2026-12-06-program-key-links.md); peer identity's
+	// same-file comparison still sees one file.
 	t.Run("SameSubjectProgram", func(t *testing.T) {
-		if !SameSubjectProgram(through, direct) {
-			t.Errorf("SameSubjectProgram(%q, %q) = false; they are one file. Ruling: %s", through, direct, pathIdentityRuling)
+		if SameSubjectProgram(through, direct) {
+			t.Errorf("SameSubjectProgram(%q, %q) = true; a junction spelling is not the same program subject (program-key-links ruling)", through, direct)
 		}
 	})
 	t.Run("samePath", func(t *testing.T) {

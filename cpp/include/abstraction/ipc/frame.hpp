@@ -1,14 +1,24 @@
 #pragma once
 #include <abstraction/ipc/client.hpp>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <forward_list>
+#include <new>
+#include <random>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
+#if defined(ABSTRACTION_IPC_SHARED) && (defined(__linux__) || defined(__APPLE__))
+#include <dlfcn.h>
+#endif
 
 namespace abstraction { namespace ipc {
 constexpr uint32_t kDefaultMaxFrame = static_cast<uint32_t>(constants::kIpcDefaultMaxFrame);
 // The largest maximum frame a client binding accepts (IPC-F1).
 constexpr uint32_t kClientMaxFrame = static_cast<uint32_t>(constants::kIpcClientMaxFrame);
 constexpr uint32_t kWireMaxFrame = static_cast<uint32_t>(constants::kIpcWireMaxFrame);
-// The budget a call gets when its caller names none (IPC-D1).
+// The receiver's fallback framing budget.
 constexpr uint32_t kDefaultCallBudgetMs = static_cast<uint32_t>(constants::kIpcDefaultCallBudgetMs);
 constexpr uint32_t kProofRefusalHeader = 0xFFFFFFFE;
 
@@ -23,6 +33,73 @@ public:
 
 class FrameTransport;
 namespace detail {
+struct GeneratedFrameCall;
+
+struct SessionFunctions {
+    decltype(&oa_ipc_features) features = nullptr;
+    decltype(&oa_ipc_session_call_timed) timed = nullptr;
+
+    static SessionFunctions loaded() noexcept;
+};
+
+#if defined(ABSTRACTION_IPC_DETAIL_LINK_TIMED)
+inline SessionFunctions SessionFunctions::loaded() noexcept {
+    return {&oa_ipc_features, &oa_ipc_session_call_timed};
+}
+#elif defined(ABSTRACTION_IPC_SHARED) && defined(_WIN32)
+template <class Function>
+HMODULE session_module(Function function) noexcept {
+    HMODULE module = nullptr;
+    if (function)
+        ::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(function), &module);
+    return module;
+}
+
+template <class Function>
+Function session_symbol(HMODULE owner, const char* name) noexcept {
+    const auto symbol = ::GetProcAddress(owner, name);
+    return symbol && session_module(symbol) == owner ? reinterpret_cast<Function>(symbol) : nullptr;
+}
+
+inline SessionFunctions SessionFunctions::loaded() noexcept {
+    const auto owner = session_module(&oa_ipc_session_call);
+    if (!owner) return {};
+    return {session_symbol<decltype(SessionFunctions::features)>(owner, "oa_ipc_features"),
+            session_symbol<decltype(SessionFunctions::timed)>(owner, "oa_ipc_session_call_timed")};
+}
+#elif defined(ABSTRACTION_IPC_SHARED) && (defined(__linux__) || defined(__APPLE__))
+template <class Function>
+Function session_symbol(void* handle, const Dl_info& owner, const char* name) noexcept {
+    const auto symbol = ::dlsym(handle, name);
+    Dl_info actual{};
+    return symbol && ::dladdr(symbol, &actual) && actual.dli_fbase == owner.dli_fbase
+        ? reinterpret_cast<Function>(symbol) : nullptr;
+}
+
+inline SessionFunctions SessionFunctions::loaded() noexcept {
+    Dl_info owner{};
+    if (!::dladdr(reinterpret_cast<const void*>(&oa_ipc_session_call), &owner) || !owner.dli_fname)
+        return {};
+    // The base call is linked to its owner. Inspect that already-loaded
+    // module only, and refuse exports provided by its dependencies.
+    const auto handle = ::dlopen(owner.dli_fname, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) return {};
+    const SessionFunctions functions{
+        session_symbol<decltype(SessionFunctions::features)>(handle, owner, "oa_ipc_features"),
+        session_symbol<decltype(SessionFunctions::timed)>(handle, owner, "oa_ipc_session_call_timed")};
+    ::dlclose(handle);
+    return functions;
+}
+#elif !defined(ABSTRACTION_IPC_SHARED)
+inline SessionFunctions SessionFunctions::loaded() noexcept {
+    // Older packaged static targets have the feature query and plain call.
+    return {&oa_ipc_features, nullptr};
+}
+#else
+inline SessionFunctions SessionFunctions::loaded() noexcept { return {}; }
+#endif
+
 // Internal classification retained before FrameError's public projection.
 // Only the transport may assert that no request bytes were sent.
 class PreSendFrameError final : public FrameError {
@@ -32,20 +109,13 @@ class PreSendFrameError final : public FrameError {
 }
 
 inline const char* status_name(Status status) {
-    switch (status) {
-    case Status::Ok: return "ok";
-    case Status::Timeout: return "timeout";
-    case Status::Disconnected: return "disconnected";
-    case Status::IoError: return "io_error";
-    case Status::OpenIoError: return "open_io_error";
-    case Status::InvalidArgument: return "invalid_argument";
-    case Status::NoMemory: return "no_memory";
-    case Status::InternalError: return "internal_error";
-    case Status::Cancelled: return "cancelled";
-    case Status::Untrusted: return "untrusted";
-    case Status::ProofUnavailable: return "proof_unavailable";
-    }
-    return "unknown";
+    // ABI-1 status codes are consecutive in their published C order.
+    static constexpr const char* names[] = {
+        "ok", "timeout", "disconnected", "io_error", "invalid_argument", "no_memory",
+        "internal_error", "cancelled", "untrusted", "proof_unavailable", "open_io_error",
+    };
+    const auto index = static_cast<uint32_t>(status);
+    return index < sizeof names / sizeof names[0] ? names[index] : "unknown";
 }
 
 // Names what installed-runtime selection looked for and the next step. The
@@ -97,8 +167,7 @@ inline std::string connect_failure(const std::string& endpoint, Status status) {
 
 // Snapshot independently selected installation evidence within the caller budget.
 inline ServerExpectation select_runtime(Deadline deadline, const CancellationToken& token = {}) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    auto ms = left <= 0 ? 0 : static_cast<uint32_t>(std::min<decltype(left)>(left, UINT32_MAX));
+    const auto ms = detail::abi_budget(deadline);
     oa_ipc_runtime_selection* raw = nullptr;
     auto status = oa_ipc_select_runtime(ms, token.handle_.get(), &raw);
     std::unique_ptr<oa_ipc_runtime_selection, decltype(&oa_ipc_runtime_selection_release)>
@@ -116,21 +185,28 @@ inline ServerExpectation select_runtime(Deadline deadline, const CancellationTok
 // EOF completion of write_frame is not an application success acknowledgement.
 class FrameTransport {
 public:
-    explicit FrameTransport(std::string endpoint, uint32_t timeout_ms = kDefaultCallBudgetMs,
+    // A configured zero leaves the call unbudgeted.
+    explicit FrameTransport(std::string endpoint, uint32_t timeout_ms = 0,
                             uint32_t max_frame = kDefaultMaxFrame)
         : endpoint_(std::move(endpoint)), timeout_(timeout_ms),
           limit_(max_frame ? max_frame : kDefaultMaxFrame) {}
 
+    // Signed callers can configure an expired budget without an unsigned conversion.
+    template <class Integer, std::enable_if_t<std::is_integral_v<Integer> && std::is_signed_v<Integer>, int> = 0>
+    FrameTransport(std::string endpoint, Integer timeout_ms, uint32_t max_frame = kDefaultMaxFrame)
+        : FrameTransport(std::move(endpoint), checked_timeout(timeout_ms), max_frame) {
+        if (timeout_ms < 0) deadline_ = Deadline::min();
+    }
+
     // An absolute deadline is shared by every exchange using this transport.
     FrameTransport(std::string endpoint, Deadline deadline, uint32_t max_frame = kDefaultMaxFrame)
         : endpoint_(std::move(endpoint)), timeout_(0), limit_(max_frame ? max_frame : kDefaultMaxFrame),
-          deadline_(deadline), fixed_deadline_(true) {}
+          deadline_(deadline) {}
 
-    // One call keeps the earlier transport budget and caller absolute limit.
+    // The caller's absolute deadline owns the call budget.
     FrameTransport with_call_deadline(Deadline deadline) const {
         auto copy = *this;
-        copy.deadline_ = std::min(operation_deadline(), deadline);
-        copy.fixed_deadline_ = true;
+        copy.deadline_ = deadline;
         return copy;
     }
 
@@ -162,46 +238,65 @@ public:
     }
 
 private:
-    Deadline operation_deadline() const {
-        const auto now = Clock::now();
-        if (fixed_deadline_ && deadline_ <= now)
-            throw FrameError("call deadline expired", Status::Timeout);
-        return fixed_deadline_ ? deadline_ : now + std::chrono::milliseconds(timeout_);
+    friend struct detail::GeneratedFrameCall;
+
+    template <class Integer>
+    static uint32_t checked_timeout(Integer timeout_ms) {
+        if (timeout_ms < 0) return 0;
+        if (static_cast<std::make_unsigned_t<Integer>>(timeout_ms) > UINT32_MAX)
+            throw FrameError("configured timeout is out of range", Status::InvalidArgument);
+        return static_cast<uint32_t>(timeout_ms);
     }
+
+    Deadline operation_deadline() const {
+        if (deadline_) return *deadline_;
+        return timeout_ ? Clock::now() + std::chrono::milliseconds(timeout_) : Deadline::max();
+    }
+    // Nothing is sent: the refusal is the transport's pre-send assertion.
     void check_size(size_t size) const {
         if (size > limit_ || size > kWireMaxFrame)
-            throw FrameError("frame too large", Status::InvalidArgument);
+            throw detail::PreSendFrameError("frame too large", Status::InvalidArgument);
     }
     std::string endpoint_;
     uint32_t timeout_, limit_;
-    Deadline deadline_{};
-    bool fixed_deadline_ = false;
+    std::optional<Deadline> deadline_;
     CancellationToken cancellation_;
     std::optional<ServerExpectation> server_;
     bool sessions_ = false;
 
-    std::string session_call(std::string_view frame, bool one_way) const {
-        if (endpoint_.compare(0, 4, "xpc:") == 0 && !(oa_ipc_features() & OA_IPC_FEATURE_XPC))
-            throw FrameError("native XPC transport unavailable", Status::ProofUnavailable);
-        const bool single = !sessions_ && endpoint_.compare(0, 4, "xpc:") != 0;
-        if (single && !(oa_ipc_features() & OA_IPC_FEATURE_SINGLE_EXCHANGE))
-            throw FrameError("native single-exchange transport unavailable", Status::ProofUnavailable);
-        const bool report_open = endpoint_.compare(0, 4, "xpc:") != 0 &&
-            (oa_ipc_features() & OA_IPC_FEATURE_OPEN_FAILURE) != 0;
+    std::string session_call(std::string_view frame, bool one_way,
+            oa_ipc_retime_fn retime = nullptr, void* context = nullptr) const {
         const auto deadline = operation_deadline();
-        const auto now = Clock::now();
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const auto ms = left <= 0 ? 0 : static_cast<uint32_t>(std::min<decltype(left)>(left, UINT32_MAX));
+        if (deadline <= Clock::now()) throw FrameError("call deadline expired", Status::Timeout);
+        const auto functions = detail::SessionFunctions::loaded();
+        const auto features = functions.features ? functions.features() : 0;
+        const bool xpc = endpoint_.compare(0, 4, "xpc:") == 0;
+        if (xpc && !(features & OA_IPC_FEATURE_XPC))
+            throw FrameError("native XPC transport unavailable", Status::ProofUnavailable);
+        const bool single = !sessions_ && !xpc;
+        if (single && !(features & OA_IPC_FEATURE_SINGLE_EXCHANGE))
+            throw FrameError("native single-exchange transport unavailable", Status::ProofUnavailable);
+        const bool report_open = !xpc && (features & OA_IPC_FEATURE_OPEN_FAILURE) != 0;
+        const auto ms = detail::abi_budget(deadline);
+        if (ms == 0) throw FrameError("call deadline expired", Status::Timeout);
+        // An older ABI-1 library accepts the sentinel as a long local limit.
+        // Use the ordinary path there so it cannot put that fallback on wire.
+        const bool retime_budget = ms != OA_IPC_NO_BUDGET || (features & OA_IPC_FEATURE_CALLER_BUDGET);
         oa_ipc_server_expectation expected{};
         if (server_)
             expected = {sizeof(oa_ipc_server_expectation), 1, server_->principal_kind, 0, server_->principal.data(),
                         server_->principal.size(), server_->program.data(), server_->program.size()};
         oa_ipc_reply* raw = nullptr;
         size_t sent = 0;
-        const auto status = static_cast<Status>(oa_ipc_session_call(endpoint_.data(), endpoint_.size(), ms,
-            cancellation_.handle_.get(), server_ ? &expected : nullptr, frame.data(), frame.size(), limit_,
-            (one_way ? OA_IPC_CALL_ONE_WAY : 0) | (single ? OA_IPC_CALL_SINGLE_EXCHANGE : 0) |
-            (report_open ? OA_IPC_CALL_REPORT_OPEN_FAILURE : 0), &raw, &sent));
+        const auto flags = (one_way ? OA_IPC_CALL_ONE_WAY : 0) | (single ? OA_IPC_CALL_SINGLE_EXCHANGE : 0) |
+            (report_open ? OA_IPC_CALL_REPORT_OPEN_FAILURE : 0);
+        const auto* server = server_ ? &expected : nullptr;
+        const auto status = static_cast<Status>(retime_budget && retime && !one_way && !single && !xpc && functions.timed &&
+                (features & OA_IPC_FEATURE_TIMED_CALL)
+            ? functions.timed(endpoint_.data(), endpoint_.size(), ms, cancellation_.handle_.get(), server,
+                frame.data(), frame.size(), limit_, flags, retime, context, &raw, &sent)
+            : oa_ipc_session_call(endpoint_.data(), endpoint_.size(), ms, cancellation_.handle_.get(), server,
+                frame.data(), frame.size(), limit_, flags, &raw, &sent));
         std::unique_ptr<oa_ipc_reply, decltype(&oa_ipc_reply_release)> reply(raw, oa_ipc_reply_release);
         if (status != Status::Ok) {
             if (status == Status::InvalidArgument) throw FrameError("frame too large", status);
@@ -218,4 +313,64 @@ private:
         return std::string(data ? reinterpret_cast<const char*>(data) : "", length);
     }
 };
+
+namespace detail {
+struct GeneratedFrameCall {
+    template <class Transport, class Build,
+              std::enable_if_t<std::is_same_v<Transport, FrameTransport>, int> = 0>
+    static std::string exchange(Transport& transport, std::string_view frame, Build build) {
+        transport.check_size(frame.size());
+        struct Retiming {
+            Build build;
+            std::string_view original;
+            std::size_t limit;
+            // Each frame stays at its own address across repeated callbacks.
+            std::forward_list<std::string> frames;
+        } retiming{build, frame, transport.limit_, {}};
+        const auto retime = [](void* context, uint32_t remaining_ms,
+                const void** frame, size_t* length) noexcept -> oa_ipc_status {
+            auto& self = *static_cast<Retiming*>(context);
+            std::string_view sent = self.original;
+            try {
+                std::string rebuilt;
+                self.build(remaining_ms, rebuilt);
+                // As in Go, retain the original if the timeout member
+                // would take the frame past its bound (IPC-A1).
+                if (rebuilt.size() <= self.limit && rebuilt.size() < kWireMaxFrame) {
+                    self.frames.emplace_front(std::move(rebuilt));
+                    sent = self.frames.front();
+                }
+            } catch (const std::bad_alloc&) {
+                return OA_IPC_NO_MEMORY;
+            } catch (...) {
+                return OA_IPC_INVALID_ARGUMENT;
+            }
+            *frame = sent.data();
+            *length = sent.size();
+            return OA_IPC_OK;
+        };
+        return transport.session_call(frame, false, retime, &retiming);
+    }
+};
+}
+
+// Fills bytes from the operating system's random source: /dev/urandom, or on
+// Windows std::random_device, which the Microsoft C++ library reads from
+// RtlGenRandom through rand_s. Generated idempotency keys take their nonce
+// here (RULINGS-2026-11-24-generated-only-2.md, 2).
+inline void random_bytes(void* bytes, std::size_t length) {
+#if defined(_WIN32)
+    std::random_device source;
+    auto* out = static_cast<unsigned char*>(bytes);
+    for (std::size_t at = 0; at < length; at += sizeof(unsigned int)) {
+        const unsigned int value = source();
+        std::memcpy(out + at, &value, length - at < sizeof value ? length - at : sizeof value);
+    }
+#else
+    std::FILE* source = std::fopen("/dev/urandom", "rb");
+    const bool read = source && std::fread(bytes, 1, length, source) == length;
+    if (source) std::fclose(source);
+    if (!read) throw FrameError("system random source unavailable", Status::IoError);
+#endif
+}
 }}

@@ -34,6 +34,10 @@ const (
 	fileFlagOverlapped = 0x40000000
 	fileFlagFirstPipe  = 0x00080000
 	pipeRejectRemote   = 8
+	// pipeWriteDAC lets this server rewrite its own pipe's door when the
+	// admission widens (Admission.Admit). It is the server handle's right,
+	// never a client's.
+	pipeWriteDAC       = windows.WRITE_DAC
 	unlimitedInstances = 255
 	integrityMedium    = 0x2000
 )
@@ -78,7 +82,21 @@ type pipeListener struct {
 	closed    bool
 }
 
-func Listen(name string) (Listener, error) { return ListenAdmitting(name, admittedContainers(name)...) }
+// Listen opens the pipe name with this account's door and each AppContainer
+// its admission names (OpenAdmission), and keeps the door up to date as the
+// admission widens while the listener runs.
+func Listen(name string) (Listener, error) {
+	used := admittedContainers(name)
+	l, err := ListenAdmitting(name, used...)
+	if err != nil {
+		return nil, err
+	}
+	p := l.(*pipeListener)
+	if err := attachAdmission(name, p, used); err != nil {
+		return nil, errors.Join(err, p.Close())
+	}
+	return p, nil
+}
 
 // ListenAdmitting is Listen whose pipe also admits each AppContainer named in
 // containers, by the string form of its SID: one entry per container beside
@@ -181,7 +199,7 @@ func ourLabel(tok windows.Token) string {
 // descriptor instead, which admits one account and nothing else.
 // TestWhoCanStillTakeTheName is where that boundary is measured.
 func (l *pipeListener) instance(claim uintptr) (syscall.Handle, error) {
-	h, _, err := createNamedPipe.Call(uintptr(unsafe.Pointer(l.name)), pipeAccessDuplex|fileFlagOverlapped|claim, pipeRejectRemote,
+	h, _, err := createNamedPipe.Call(uintptr(unsafe.Pointer(l.name)), pipeAccessDuplex|fileFlagOverlapped|pipeWriteDAC|claim, pipeRejectRemote,
 		unlimitedInstances, 4096, 4096, 0, uintptr(unsafe.Pointer(l.sa)))
 	if syscall.Handle(h) == syscall.InvalidHandle {
 		return 0, err
@@ -314,7 +332,39 @@ func (l *pipeListener) connected(a *armedAccept) (Conn, error) {
 	return &pipeConn{File: file, h: adopted, at: at}, nil
 }
 
+// readmit rewrites the pipe's door to admit containers beside this account.
+// A pipe's security descriptor belongs to its name and every instance shares
+// it: writing it through the waiting instance changes the door every later
+// open meets, and the next instance is created with the same door.
+func (l *pipeListener) readmit(containers []string) error {
+	for _, c := range containers {
+		if err := appContainerSID(c); err != nil {
+			return err
+		}
+	}
+	sa, err := ownAccountOnly(containers...)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sa.SecurityDescriptor.DACL()
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.waiting == 0 {
+		return nil
+	}
+	if err := windows.SetSecurityInfo(windows.Handle(l.waiting), windows.SE_KERNEL_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return fmt.Errorf("listen: the pipe's door could not be rewritten: %w", err)
+	}
+	l.sa = sa
+	return nil
+}
+
 func (l *pipeListener) Close() error {
+	detachAdmission(l)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -369,3 +419,5 @@ func Endpoint(service string) string {
 	}
 	return pipePrefix + "openabstractions-" + service
 }
+
+func (*pipeListener) localParkedListener() {}

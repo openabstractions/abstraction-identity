@@ -159,5 +159,7 @@ func pinnedProcessPeer(proc windows.Handle, pid uint32, started time.Time, trans
 		p.evidenceValidUntil = verifiedAt.Add(codeVerdictLifetime)
 	}
 	p.note("%s", note)
+	p.bindBoxJob(proc)
+	p.capLowIntegrity()
 	return p, nil
 }

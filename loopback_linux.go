@@ -18,7 +18,7 @@ import (
 // The Linux loopback binding reads the socket-owner records procfs keeps.
 //
 // /proc/net/tcp lists each IPv4 TCP socket with its four-tuple, state, owning
-// uid and inode. The uid is the credential the kernel attached to the socket
+// uid and inode, and /proc/net/tcp6 each IPv6 one in the same columns. The uid is the credential the kernel attached to the socket
 // when it was created, and no later holder changes it. The process is not
 // recorded anywhere: a socket is an open file, and the only way to learn which
 // process holds it is to read every same-uid process's descriptor table for a
@@ -26,11 +26,30 @@ import (
 // socket owned by another uid is refused before that question arises.
 //
 // That scan answers a question about numbers, so the binding pins the one
-// holder it finds with pidfd_open, reads its descriptor table again behind the
-// pin and captures its image path. A socket held by more than one process is
+// holder it finds with pidfd_open, reads its descriptor table again and
+// captures its image path, and checks the pin after those reads. A socket held by more than one process is
 // refused, because a descriptor that has been passed or inherited names no
 // single program; so is a socket whose holder later changes, or whose holder
 // exec's another image.
+//
+// A recheck asks the holder question whenever a descriptor still holds the
+// socket, whatever its TCP state. A half-closed connection (FIN_WAIT_1,
+// FIN_WAIT_2, CLOSE_WAIT) still carries data one way, so a socket passed on and
+// then half-closed is a moved socket like an established one. Once the last
+// descriptor closes, the kernel orphans the socket and /proc/net/tcp reports
+// inode zero: no process can read or write it, and the recheck answers as for
+// a closed connection.
+//
+// A pid number does not stay reserved while a pidfd names its process: the
+// number is freed when the process is reaped and can be given to another. The
+// recheck reads the pinned pidfd after the scan and the image read, and refuses
+// unless the pidfd still names that number, which proves both reads were of
+// the pinned process.
+//
+// The scan reads only descriptor tables it may inspect. A same-uid process
+// that has turned off its own inspection (prctl PR_SET_DUMPABLE 0) shows a
+// root-owned /proc/<pid> and no readable descriptor table, so a socket it holds
+// beside the bound process is invisible here; see ID-T4 in CONTRACT.md.
 
 type loopbackLinuxBinding struct {
 	client, server netip.AddrPort
@@ -39,6 +58,30 @@ type loopbackLinuxBinding struct {
 	pidfd          int
 	pid            int
 	exe            string
+	// table and scan read the socket table and the descriptor tables on
+	// recheck; nil reads them through socketRow and holders. Tests set them
+	// to inject a failed read.
+	table func(client, server netip.AddrPort) (tcpRow, bool, error)
+	scan  func(inode uint64, uid int) ([]int, error)
+}
+
+func (b *loopbackLinuxBinding) socketRow() (tcpRow, bool, error) {
+	if b.table != nil {
+		return b.table(b.client, b.server)
+	}
+	return socketRow(b.client, b.server)
+}
+
+func (b *loopbackLinuxBinding) holders() ([]int, error) {
+	if b.scan != nil {
+		return b.scan(b.inode, b.uid)
+	}
+	return holders(b.inode, b.uid)
+}
+
+// unreadTable refuses a recheck whose socket table could not be read.
+func (b *loopbackLinuxBinding) unreadTable(err error) error {
+	return fmt.Errorf("%w: /proc/net/tcp could not be read to recheck %s: %v", ErrNoBinding, b.client, err)
 }
 
 var pidfdOpenSupport = sync.OnceValues(func() (bool, string) {
@@ -52,7 +95,7 @@ var pidfdOpenSupport = sync.OnceValues(func() (bool, string) {
 
 func loopbackCeiling() Limits {
 	ok, why := pidfdOpenSupport()
-	binding := "/proc/net/tcp names the client socket's inode and owning uid; the one same-uid process whose descriptor table holds that inode is pinned with pidfd_open and its image path captured, and a socket held by two processes, or later by another, is refused as moved"
+	binding := "/proc/net/tcp names the client socket's inode and owning uid; the one same-uid process whose descriptor table holds that inode is pinned with pidfd_open and its image path captured, and a socket held by two processes, or later by another, established or half-closed, is refused as moved"
 	path := ProofBound
 	if !ok {
 		binding = why + ", so this machine cannot bind a loopback peer"
@@ -73,9 +116,9 @@ func loopbackCeiling() Limits {
 		},
 		Why: map[string]string{
 			"user":    "the uid /proc/net/tcp reports is the credential the kernel attached to the socket when it was created",
-			"process": "found by scanning same-uid descriptor tables for the socket inode, then pinned with pidfd_open and scanned again behind the pin",
-			"path":    "/proc/<pid>/exe read behind the pidfd; a path is a name, not an identity",
-			"package": "a sandbox application id read behind the pidfd; " + whyPackageAdvisory,
+			"process": "found by scanning same-uid descriptor tables for the socket inode, then pinned with pidfd_open, scanned again and checked through the pin after the reads",
+			"path":    "/proc/<pid>/exe read between two checks of the pidfd; a path is a name, not an identity",
+			"package": "a sandbox application id read between two checks of the pidfd; " + whyPackageAdvisory,
 			"code":    whyNoCode,
 		},
 	}
@@ -87,29 +130,47 @@ type tcpRow struct {
 	inode       uint64
 }
 
-// procAddr parses the %08X:%04X form /proc/net/tcp prints: the IPv4 address as
-// the host-order integer of its network-order bytes, and the port in host order.
+// orphaned reports a socket no descriptor holds: one its last holder closed,
+// or a TIME_WAIT row. An established row with inode zero is a connection still
+// waiting in a listener's accept queue, which is a different socket from any
+// that was bound.
+func (r tcpRow) orphaned() bool { return r.inode == 0 && !r.established }
+
+// procAddr parses the %08X:%04X form /proc/net/tcp prints, and the
+// %08X%08X%08X%08X:%04X form /proc/net/tcp6 prints: the address as the
+// host-order integers of each four of its network-order bytes, and the port
+// in host order.
 func procAddr(s string) (netip.AddrPort, bool) {
 	host, port, ok := strings.Cut(s, ":")
-	if !ok || len(host) != 8 {
+	if !ok || len(host) != 8 && len(host) != 32 {
 		return netip.AddrPort{}, false
 	}
-	a, err := strconv.ParseUint(host, 16, 32)
-	if err != nil {
-		return netip.AddrPort{}, false
+	var b [16]byte
+	for i := 0; i < len(host)/8; i++ {
+		word, err := strconv.ParseUint(host[i*8:i*8+8], 16, 32)
+		if err != nil {
+			return netip.AddrPort{}, false
+		}
+		binary.NativeEndian.PutUint32(b[i*4:], uint32(word))
 	}
 	p, err := strconv.ParseUint(port, 16, 16)
 	if err != nil {
 		return netip.AddrPort{}, false
 	}
-	var b [4]byte
-	binary.NativeEndian.PutUint32(b[:], uint32(a))
-	return netip.AddrPortFrom(netip.AddrFrom4(b), uint16(p)), true
+	if len(host) == 8 {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[:4])), uint16(p)), true
+	}
+	return netip.AddrPortFrom(netip.AddrFrom16(b), uint16(p)), true
 }
 
-// socketRow finds the row whose local end is client and remote end is server.
+// socketRow finds the row whose local end is client and remote end is server,
+// in /proc/net/tcp for an IPv4 connection and /proc/net/tcp6 for one on ::1.
 func socketRow(client, server netip.AddrPort) (tcpRow, bool, error) {
-	data, err := os.ReadFile("/proc/self/net/tcp")
+	table := "/proc/self/net/tcp"
+	if client.Addr().Is6() {
+		table = "/proc/self/net/tcp6"
+	}
+	data, err := os.ReadFile(table)
 	if err != nil {
 		return tcpRow{}, false, err
 	}
@@ -209,43 +270,55 @@ func bindLoopback(client, server netip.AddrPort, opts *Options) (binder, *Peer, 
 	}
 	b := &loopbackLinuxBinding{client: client, server: server, inode: row.inode, uid: row.uid, pidfd: pidfd, pid: pid}
 	fail := func(err error) (binder, *Peer, error) { b.release(); return nil, nil, err }
-	// Behind the pin, the number names the process the scan found or nothing.
+	// The pin names the process the scan found, if it was not yet reaped.
+	// The reads below name the number again, and the pidfd is checked after
+	// them.
 	if live, err := pidfdAlive(pidfd, pid); err != nil || !live {
 		return fail(fmt.Errorf("%w: pid %d exited while it was being pinned", ErrPeerGone, pid))
 	}
 	if !holds(pid, "socket:["+strconv.FormatUint(row.inode, 10)+"]") {
 		return fail(fmt.Errorf("%w: pid %d no longer holds the client socket once pinned", ErrPeerMoved, pid))
 	}
-	exe, deleted, err := processExe(pid)
+	read := procPID(pid)
+	exe, deleted, err := processExe(read)
 	if err != nil {
 		return fail(fmt.Errorf("%w: /proc/%d/exe: %v", ErrPeerGone, pid, err))
 	}
 	b.exe = exe
-	started, startErr := processStartTime(pid)
+	started, startErr := processStartTime(read)
 	if startErr != nil {
 		return fail(fmt.Errorf("%w: pid %d start time could not be read: %v", ErrNoBinding, pid, startErr))
 	}
 	if connectedAt := opts.connectedAt(); started.After(connectedAt.Add(startTimeSlop)) {
 		return fail(fmt.Errorf("%w: pid %d started at %s, after this connection existed at %s", ErrPeerMoved, pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano)))
 	}
+	user := User{Kind: "posix", UID: row.uid, GID: -1}
+	var st unix.Stat_t
+	if unix.Stat("/proc/"+itoa(read), &st) == nil {
+		user.GID = int(st.Gid)
+	}
+	pkg, pkgWhy := sandboxPackage(read)
 	if err := b.recheck(); err != nil {
 		return fail(err)
 	}
-	p := &Peer{Platform: "linux", Transport: TransportLoopback, ObservedAt: time.Now(), Code: unknown[Code]("code", whyNoCode)}
-	user := User{Kind: "posix", UID: row.uid, GID: -1}
-	var st unix.Stat_t
-	if unix.Stat("/proc/"+itoa(pid), &st) == nil {
-		user.GID = int(st.Gid)
+	// A recheck that finds the connection closed answers without reading
+	// the pidfd. Every read above named a number, and a pidfd whose process
+	// is not yet reaped proves none was of a successor.
+	if live, err := pidfdAlive(pidfd, pid); err != nil {
+		return fail(fmt.Errorf("%w: the pidfd pinning pid %d could not be checked after /proc was read: %v", ErrNoBinding, pid, err))
+	} else if !live {
+		return fail(fmt.Errorf("%w: pid %d exited while it was being bound", ErrPeerGone, pid))
 	}
+	p := &Peer{Platform: "linux", Transport: TransportLoopback, ObservedAt: time.Now(), Code: unknown[Code]("code", whyNoCode)}
 	p.User = attr("user", user, ProofKernel, "the uid /proc/net/tcp reports is the credential the kernel attached to the socket when it was created; the gid is the pinned holder's")
 	p.Process = attr("process", Process{PID: pid, StartTime: started}, ProofBound,
-		"the one same-uid process whose descriptor table holds the client socket, pinned with pidfd_open and scanned again behind the pin")
+		"the one same-uid process whose descriptor table holds the client socket, pinned with pidfd_open, scanned again and checked through the pin after the reads")
 	if deleted {
 		p.Path = attr("path", exe, ProofPID, "the peer's executable has been unlinked since it started, so this path no longer refers to the file it is running")
 	} else {
-		p.Path = attr("path", exe, ProofBound, "read behind the pidfd; a path is a name, not an identity - see CONTRACT.md")
+		p.Path = attr("path", exe, ProofBound, "read between two checks of the pidfd; a path is a name, not an identity - see CONTRACT.md")
 	}
-	if name, why := sandboxPackage(pid); name == "" {
+	if name, why := pkg, pkgWhy; name == "" {
 		p.Package = unknown[string]("package", why)
 	} else {
 		p.Package = attr("package", name, ProofBound, why+"; "+whyPackageAdvisory)
@@ -258,44 +331,95 @@ func bindLoopback(client, server netip.AddrPort, opts *Options) (binder, *Peer, 
 }
 
 func (b *loopbackLinuxBinding) recheck() error {
-	row, found, err := socketRow(b.client, b.server)
-	if err != nil || !found || !row.established {
-		// The connection has closed, which contradicts nothing about who
-		// opened it.
+	// An unreadable table proves nothing about the peer and is refused.
+	row, found, err := b.socketRow()
+	if err != nil {
+		return b.unreadTable(err)
+	}
+	if !found || row.orphaned() {
+		// No descriptor holds the socket: every holder has closed it, which
+		// contradicts nothing about who opened it.
 		return nil
 	}
 	if row.inode != b.inode {
 		return fmt.Errorf("%w: %s is now socket inode %d; it was %d when the connection was accepted", ErrPeerMoved, b.client, row.inode, b.inode)
 	}
-	pids, err := holders(b.inode, b.uid)
+	pids, err := b.holders()
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: scanning /proc for the holder of %s: %v", ErrNoBinding, b.client, err)
 	}
-	if len(pids) == 0 {
-		// A peer may close between the socket-table read and descriptor
-		// scan. A second table read distinguishes that teardown from a
-		// still-established socket whose holder unexpectedly vanished.
-		again, still, readErr := socketRow(b.client, b.server)
-		if readErr == nil {
-			closed, err := b.emptyHolderRescan(again, still)
-			if closed || err != nil {
-				return err
-			}
+	// A peer may close between the socket-table read and descriptor scan. A
+	// second table read distinguishes that teardown from a socket whose
+	// holder unexpectedly vanished. An exiting process drops its descriptor
+	// table a moment before the kernel closes the files in it, so a socket
+	// with no holder is looked at again, briefly, before it is refused.
+	for attempt := 0; len(pids) == 0 && attempt < emptyHolderAttempts; attempt++ {
+		again, still, err := b.socketRow()
+		if err != nil {
+			return b.unreadTable(err)
+		}
+		closed, err := b.emptyHolderRescan(again, still)
+		if closed || err != nil {
+			return err
+		}
+		if attempt+1 == emptyHolderAttempts {
+			break
+		}
+		time.Sleep(time.Millisecond)
+		if pids, err = b.holders(); err != nil {
+			return fmt.Errorf("%w: scanning /proc for the holder of %s: %v", ErrNoBinding, b.client, err)
 		}
 	}
 	if len(pids) != 1 || pids[0] != b.pid {
 		return fmt.Errorf("%w: the client socket is now held by %v; it was held by pid %d alone when the connection was accepted", ErrPeerMoved, pids, b.pid)
 	}
-	if exe, _, err := processExe(b.pid); err == nil && exe != b.exe {
+	exe, _, exeErr := processExe(b.pid)
+	// The scan and the image read named a number. The pidfd taken at accept
+	// still naming that number proves the number belonged to the pinned
+	// process through both reads.
+	live, err := b.alive()
+	if err != nil {
+		return fmt.Errorf("%w: the pidfd pinning pid %d could not be read to recheck %s: %v", ErrNoBinding, b.pid, b.client, err)
+	}
+	if !live || exeErr != nil {
+		// An honest client can close, exit and be reaped while the scan runs.
+		// A third table read that finds no descriptor holding the socket is
+		// that close.
+		if closed, err := b.closedSince(); closed || err != nil {
+			return err
+		}
+	}
+	if !live {
+		return fmt.Errorf("%w: the process pinned as pid %d has exited, and pid %d now names another process that holds the client socket", ErrPeerMoved, b.pid, b.pid)
+	}
+	if exeErr != nil {
+		return fmt.Errorf("%w: /proc/%d/exe could not be read to recheck %s: %v", ErrNoBinding, b.pid, b.client, exeErr)
+	}
+	if exe != b.exe {
 		return fmt.Errorf("%w: pid %d was %s when this connection was accepted and is %s now", ErrPeerMoved, b.pid, strconvQuote(b.exe), strconvQuote(exe))
 	}
 	return nil
 }
 
+// emptyHolderAttempts bounds the table reads a recheck makes for a socket
+// whose descriptor scan finds no holder.
+const emptyHolderAttempts = 3
+
+// closedSince reads the socket table again and reports whether no descriptor
+// holds the socket any more.
+func (b *loopbackLinuxBinding) closedSince() (bool, error) {
+	row, found, err := b.socketRow()
+	if err != nil {
+		return false, b.unreadTable(err)
+	}
+	return !found || row.orphaned(), nil
+}
+
 // emptyHolderRescan classifies the second table observation after the holder
-// scan found no descriptor. An established same-inode row still needs a holder.
+// scan found no descriptor. An orphaned row is closed; a same-inode row,
+// established or half-closed, still needs a holder.
 func (b *loopbackLinuxBinding) emptyHolderRescan(row tcpRow, found bool) (closed bool, err error) {
-	if !found || !row.established {
+	if !found || row.orphaned() {
 		return true, nil
 	}
 	if row.inode != b.inode {

@@ -331,6 +331,19 @@ type ProofFailure struct {
 	Why       string
 }
 
+// The container a native User runs in, read from the kernel with the User. kind
+// names the mechanism: appcontainer on Windows. id is the container's own
+// identifier: the AppContainer SID on Windows. box is the OA box the container
+// is, <app>/<workspace>, present only when the container's name proves it one
+// (abstraction-identity CONTRACT.md ID-O1). A serialized Container never
+// supplies caller identity; native bindings derive it from the accepted
+// connection.
+type Container struct {
+	Kind string
+	ID   string
+	Box  string
+}
+
 func encProofRequirement(out []byte, v *ProofRequirement, depth int) []byte {
 	if !(v.User).Known() {
 		panic(&Refusal{Word: "bad_enum", Offset: 0})
@@ -413,6 +426,56 @@ func encProofFailure(out []byte, v *ProofFailure, depth int) []byte {
 	out = esc(out, "why")
 	out = append(out, ':', ' ')
 	out = esc(out, v.Why)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encContainer(out []byte, v *Container, depth int) []byte {
+	if n := len(v.Kind); n < 1 || n > 32 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for i := 0; i < len(v.Kind); i++ {
+		if c := v.Kind[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.ID); n < 1 || n > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.ID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if n := len(v.Box); n != 0 && (n < 1 || n > 64) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Box {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "kind")
+	out = append(out, ':', ' ')
+	out = esc(out, v.Kind)
+	out = append(out, ',')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "id")
+	out = append(out, ':', ' ')
+	out = esc(out, v.ID)
+	if v.Box != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "box")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Box)
+	}
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -1151,6 +1214,109 @@ func (r *reader) decodeProofFailure() (*ProofFailure, error) {
 	return v, nil
 }
 
+func (r *reader) decodeContainer() (*Container, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &Container{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "kind":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Kind = x
+			case "id":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.ID = x
+			case "box":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Box = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&3 != 3 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Kind); n < 1 || n > 32 {
+		return nil, r.refuse("bad_value")
+	}
+	for i := 0; i < len(v.Kind); i++ {
+		if c := v.Kind[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.ID); n < 1 || n > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.ID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if n := len(v.Box); n != 0 && (n < 1 || n > 64) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Box {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
 func Decode(in []byte) (*ProofRequirement, error) {
 	r := &reader{buf: in}
 	r.ws()
@@ -1193,6 +1359,13 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encProofFailure(nil, v, 0), nil
+	case Container:
+		return encContainer(nil, &v, 0), nil
+	case *Container:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encContainer(nil, v, 0), nil
 	}
 	return nil, &Refusal{Word: "wrong_type"}
 }
@@ -1231,13 +1404,27 @@ func FromJSON(data []byte, v any) error {
 		}
 		*p = *x
 		return nil
+	case *Container:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeContainer()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
 	}
 	return &Refusal{Word: "wrong_type"}
 }
 
 // refusals is in the order two of them are chosen between.
 
-var refusals = []string{"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "trailing_bytes"}
+var refusals = []string{"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"}
 
 func refusalRank(word string) int {
 	for i, w := range refusals {

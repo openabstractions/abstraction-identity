@@ -20,8 +20,11 @@ var ErrServerUntrusted = errors.New("listen: connected server is not trusted")
 // Principal matches Kind plus SID (Windows) or UID (POSIX); other User fields
 // are descriptive. Program is an absolute image path, with Windows case folding.
 // This proves the platform's process/path identity, not code integrity. Process,
-// when supplied, additionally pins PID and nonzero creation time. Treat this
-// configuration as immutable while clients use it.
+// when supplied, additionally pins one server process instance: a PID with a
+// nonzero creation time or a nonzero Generation (the pidversion that names an
+// instance on macOS), compared by identity.SameProcessInstance [ID-M8]. Over
+// XPC only a Generation can pin. Read Process before the client dials, and
+// treat this configuration as immutable while clients use it.
 type ServerExpectation struct {
 	Principal identity.User
 	Program   string
@@ -30,7 +33,7 @@ type ServerExpectation struct {
 
 func (e ServerExpectation) validate() error {
 	validUser := e.Principal.Kind == "windows" && e.Principal.SID != "" || e.Principal.Kind == "posix" && e.Principal.UID >= 0
-	if !validUser || !filepath.IsAbs(e.Program) || strings.IndexByte(e.Program, 0) >= 0 || e.Process != nil && (e.Process.PID <= 0 || e.Process.StartTime.IsZero()) {
+	if !validUser || !filepath.IsAbs(e.Program) || strings.IndexByte(e.Program, 0) >= 0 || e.Process != nil && (e.Process.PID <= 0 || e.Process.StartTime.IsZero() && e.Process.Generation == 0) {
 		return fmt.Errorf("%w: incomplete principal, absolute program, or process instance", ErrServerUntrusted)
 	}
 	return nil
@@ -59,8 +62,10 @@ func (e ServerExpectation) check(b *identity.Binding) error {
 	if !identity.SameSubjectProgram(path, e.Program) {
 		return errors.New("server program mismatch")
 	}
-	if e.Process != nil && (process.PID != e.Process.PID || !process.StartTime.Equal(e.Process.StartTime)) {
-		return errors.New("server process instance mismatch")
+	if e.Process != nil {
+		if err := identity.SameProcessInstance(process, *e.Process); err != nil {
+			return fmt.Errorf("server process instance mismatch: %w", err)
+		}
 	}
 	return nil
 }
@@ -70,8 +75,13 @@ type serverConn struct {
 	ctx         context.Context
 	mu          sync.Mutex
 	closed      bool
+	closedBy    context.Context
+	closedAt    time.Time
 	binding     *identity.Binding
 	expectation *ServerExpectation
+	// capabilities are what the server answered to this connection's session
+	// hello (IPC-S6); zero for a connection opened without one.
+	capabilities uint32
 }
 
 func (c *serverConn) authenticate(e *ServerExpectation, at time.Time) error {
@@ -132,7 +142,7 @@ func (c *serverConn) use(ctx context.Context) (func() bool, error) {
 		return nil, err
 	}
 	//unchecked: best-effort teardown triggered by context cancellation, no caller left to report a close failure to
-	return context.AfterFunc(ctx, func() { c.Close() }), nil
+	return context.AfterFunc(ctx, func() { c.closeFrom(ctx) }), nil
 }
 
 func (c *serverConn) check() error { c.mu.Lock(); defer c.mu.Unlock(); return c.checkLocked() }
@@ -153,12 +163,18 @@ func (c *serverConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 func (c *serverConn) Close() error {
+	return c.closeFrom(nil)
+}
+
+func (c *serverConn) closeFrom(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
+	c.closedBy = ctx
+	c.closedAt = time.Now()
 	if c.binding != nil {
 		c.binding.Close()
 	}

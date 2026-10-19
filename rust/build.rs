@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-env-changed=OA_IPC_PREFIX");
     println!("cargo:rerun-if-env-changed=OA_IPC_CHECK_ONLY");
+    println!("cargo:rustc-check-cfg=cfg(oa_ipc_timed_static)");
     // Type-checking never links: cargo check needs no installed native prefix.
     if env::var_os("OA_IPC_CHECK_ONLY").is_some_and(|v| v == "1") {
         println!("cargo:warning=OA_IPC_CHECK_ONLY=1 links no abstraction_ipc; use it with cargo check only");
@@ -34,6 +35,14 @@ fn main() {
         !prefix.join("bin/abstraction_ipc.dll").exists(),
         "use a static-only prefix, not a DLL import library"
     );
+    // The exported static target attests that the optional entry point is in
+    // the same archive object as the baseline call. Prior installed prefixes
+    // can link the crate without referencing that entry point.
+    let targets = prefix.join("lib/cmake/abstraction_ipc/abstraction_ipcTargets.cmake");
+    println!("cargo:rerun-if-changed={}", targets.display());
+    if fs::read_to_string(targets).is_ok_and(|text| static_timed_target(&text)) {
+        println!("cargo:rustc-cfg=oa_ipc_timed_static");
+    }
     // The installed native package exports its own link requirements; this
     // script names no platform library itself.
     let list = prefix.join("share/abstraction_ipc/link-dependencies.txt");
@@ -71,4 +80,19 @@ fn main() {
             }
         }
     }
+}
+
+fn static_timed_target(text: &str) -> bool {
+    let Some((_, target)) = text.split_once("add_library(abstraction::ipc STATIC IMPORTED)") else {
+        return false;
+    };
+    let Some((_, properties)) = target.split_once("set_target_properties(abstraction::ipc PROPERTIES")
+    else {
+        return false;
+    };
+    properties
+        .lines()
+        .map(str::trim)
+        .take_while(|line| *line != ")")
+        .any(|line| line == r#"INTERFACE_COMPILE_DEFINITIONS "ABSTRACTION_IPC_DETAIL_LINK_TIMED""#)
 }

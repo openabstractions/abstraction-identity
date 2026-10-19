@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -42,6 +43,9 @@ type XPCClient struct {
 	calls   sync.WaitGroup
 	native  *C.oa_xpc_client
 	closing bool
+	// instance is the server process instance ConfirmServerInstance proved;
+	// every later reply is checked against it (ID-M8). Nil until then.
+	instance *Process
 }
 
 // XPCProofRefusal is the receiver's fixed policy refusal. It does not report
@@ -93,6 +97,108 @@ func OpenXPCListener(service string, maxFrame uint32) (*XPCListener, error) {
 	runtime.SetFinalizer(l, (*XPCListener).Close)
 	return l, nil
 }
+
+// OpenXPCHandoffListener opens an anonymous XPC listener and hands its
+// endpoint to the runtime's Mach service under id (macOS ruling A4). The
+// listener then admits only the parent process under this effective user, and
+// the runtime's reply must come from that process.
+func OpenXPCHandoffListener(ctx context.Context, service, id string, maxFrame uint32) (*XPCListener, error) {
+	if service == "" || id == "" || strings.IndexByte(service, 0) >= 0 || strings.IndexByte(id, 0) >= 0 || maxFrame == 0 {
+		return nil, errors.New("identity: invalid XPC handoff arguments")
+	}
+	// The parent-exit watch is armed before the endpoint leaves, so the
+	// parent this listener admits stays the runtime until this process exits
+	// (ID-M7; ruling 2026-12-05, provider runtime leaf).
+	handoffParent.Do(func() { handoffParent.err = watchParent(os.Getppid()) })
+	if handoffParent.err != nil {
+		return nil, fmt.Errorf("identity: XPC handoff: %w", handoffParent.err)
+	}
+	var native *C.oa_xpc_listener
+	if err := xpcError(C.oa_xpc_listener_open_anonymous(C.size_t(maxFrame), &native)); err != nil {
+		return nil, err
+	}
+	l := &XPCListener{native: native}
+	runtime.SetFinalizer(l, (*XPCListener).Close)
+	name, handoff := C.CString(service), C.CString(id)
+	defer C.free(unsafe.Pointer(name))
+	defer C.free(unsafe.Pointer(handoff))
+	token, release, err := xpcCancellation(ctx)
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	defer release()
+	if err := xpcError(C.oa_xpc_listener_handoff(native, name, handoff, xpcDeadline(ctx), token)); err != nil {
+		l.Close()
+		return nil, fmt.Errorf("identity: XPC handoff to the runtime: %w", err)
+	}
+	return l, nil
+}
+
+// handoffParent arms one parent-exit watch per process for handoffs.
+var handoffParent struct {
+	sync.Once
+	err error
+}
+
+// ExpectXPCHandoff lets this process's XPC listeners take a handoff under id
+// from program, once StartedXPCHandoff names the child (ID-M7). Handoffs
+// under any other id, or from any other sender, are refused.
+func ExpectXPCHandoff(id, program string) error {
+	if id == "" || program == "" || strings.IndexByte(id, 0) >= 0 || strings.IndexByte(program, 0) >= 0 {
+		return errors.New("identity: invalid XPC handoff id")
+	}
+	text, path := C.CString(id), C.CString(program)
+	defer C.free(unsafe.Pointer(text))
+	defer C.free(unsafe.Pointer(path))
+	return xpcError(C.oa_xpc_handoff_expect(text, path))
+}
+
+// StartedXPCHandoff names the child the runtime started under id.
+func StartedXPCHandoff(id string, child Process) error {
+	pid := child.PID
+	if id == "" || strings.IndexByte(id, 0) >= 0 || pid <= 1 || pid > int(^uint32(0)>>1) {
+		return errors.New("identity: invalid XPC handoff child")
+	}
+	text := C.CString(id)
+	defer C.free(unsafe.Pointer(text))
+	return xpcError(C.oa_xpc_handoff_started(text, C.int32_t(pid)))
+}
+
+// ForgetXPCHandoff drops id when its child has exited.
+func ForgetXPCHandoff(id string) {
+	if id == "" || strings.IndexByte(id, 0) >= 0 {
+		return
+	}
+	text := C.CString(id)
+	defer C.free(unsafe.Pointer(text))
+	C.oa_xpc_handoff_forget(text)
+}
+
+// OpenXPCHandoffClient waits within ctx for the endpoint handed under id,
+// requires its sender to be expectedProgram under expectedEUID, and opens
+// the ordinary bootstrap against it.
+func OpenXPCHandoffClient(ctx context.Context, id, expectedProgram string, expectedEUID uint32, maxReply uint32) (*XPCClient, error) {
+	if id == "" || expectedProgram == "" || strings.IndexByte(id, 0) >= 0 || strings.IndexByte(expectedProgram, 0) >= 0 {
+		return nil, errors.New("identity: invalid XPC handoff client arguments")
+	}
+	text, program := C.CString(id), C.CString(expectedProgram)
+	defer C.free(unsafe.Pointer(text))
+	defer C.free(unsafe.Pointer(program))
+	token, release, err := xpcCancellation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var native *C.oa_xpc_client
+	if err := xpcError(C.oa_xpc_client_open_handoff(text, program, C.uint32_t(expectedEUID), C.size_t(maxReply), xpcDeadline(ctx), token, &native)); err != nil {
+		return nil, err
+	}
+	client := &XPCClient{native: native}
+	runtime.SetFinalizer(client, (*XPCClient).Close)
+	return client, nil
+}
+
 func (l *XPCListener) acquire() (*C.oa_xpc_listener, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -301,6 +407,8 @@ func (p *xpcProcessPin) alive() (bool, error) {
 	}
 	return true, nil
 }
+func (p *xpcProcessPin) retainedAlive() (bool, error) { return p.alive() }
+
 func (p *xpcProcessPin) retainProcess() (binder, error) {
 	var process *C.oa_xpc_process
 	var security C.int32_t
@@ -359,8 +467,27 @@ func BindXPCRequest(request *XPCRequest) (*Binding, error) {
 	peer.User = attr("user", User{Kind: "posix", UID: int(observed.connection_euid), GID: int(observed.connection_egid)}, principalProof, note)
 	peer.Process = attr("process", Process{PID: int(observed.connection_pid)}, processProof, note)
 	peer.Path = attr("path", path, ProofBound, "path of dynamic code selected from the exact XPC message")
+	// ID-M6 (outside review 2.11): code another process of this user can
+	// inject into proves the user and process only.
+	if observed.program_code == 0 {
+		peer.Path = unknown[string]("path", "the message's code proves no program (ID-M6): "+C.GoString(observed.program_refusal)+"; observed path "+path)
+	}
 	peer.Package = unknown[string]("package", "message code validity does not establish a trusted publisher; observed signing identifier "+identifier)
 	peer.Code = unknown[Code]("code", "message-bound code passed structural validity, but no trusted publisher requirement was applied; team "+team+" status "+C.GoString(observed.signing_status))
+	// A team and identifier the requirement can quote are checked against
+	// Apple's anchor on this exact message's code (ID-G2). Only a code that
+	// satisfies it names its publisher.
+	if requirement, ok := PublisherRequirement(team, identifier); ok {
+		text := C.CString(requirement)
+		var status C.int32_t
+		checked := C.oa_xpc_request_check_requirement(native, text, &status)
+		C.free(unsafe.Pointer(text))
+		runtime.KeepAlive(request)
+		if checked == C.OA_XPC_OK && status == 0 {
+			peer.Code = attr("code", Code{Subject: "team " + team, TeamID: team, Product: identifier, TeamAnchored: true, Trusted: true, Status: "valid"}, ProofBound,
+				"the exact message's code satisfies "+requirement)
+		}
+	}
 	return &Binding{peer: peer, boundAt: time.Now(), inner: &bindingState{inner: &xpcBinder{request: request}}}, nil
 }
 
@@ -462,10 +589,52 @@ func (c *XPCClient) Call(ctx context.Context, frame []byte, oneWay bool) ([]byte
 	if uint64(length) > uint64(^uint32(0)>>1) {
 		return nil, int(sent), errors.New("identity: XPC reply exceeds Go copy limit")
 	}
+	// The native call refused a reply from any pid but the confirmed one. A
+	// fresh read after the reply shows that pid still held by the confirmed
+	// instance, which then sent it (ID-M8).
+	c.mu.Lock()
+	instance := c.instance
+	c.mu.Unlock()
+	if instance != nil {
+		if err := SameProcessInstance(Process{PID: instance.PID}, *instance); err != nil {
+			return nil, int(sent), fmt.Errorf("%w: XPC reply after the confirmed server instance ended: %w", ErrNotProven, err)
+		}
+	}
 	reply := C.GoBytes(output, C.int(length))
 	runtime.KeepAlive(c)
 	return reply, int(sent), nil
 }
+
+// ConfirmServerInstance proves that the server this client bootstrapped
+// against is the process instance expected names [ID-M8]. It takes the pid
+// of the bootstrap reply's coherent sender connection (ID-M3) and applies
+// SameProcessInstance, whose fresh read shows that pid still carrying
+// expected's pidversion. expected must have been read before this client was
+// opened. Call it before the first frame; a mismatch closes the client.
+// After it succeeds, Call refuses a reply from any other process instance.
+func (c *XPCClient) ConfirmServerInstance(expected Process) error {
+	if c == nil {
+		return net.ErrClosed
+	}
+	native, ok := c.acquire()
+	if !ok {
+		return net.ErrClosed
+	}
+	pid := int(C.oa_xpc_client_server_pid(native))
+	if err := SameProcessInstance(Process{PID: pid}, expected); err != nil {
+		c.calls.Done()
+		c.Close()
+		return err
+	}
+	confirmed := expected
+	c.mu.Lock()
+	c.instance = &confirmed
+	c.mu.Unlock()
+	C.oa_xpc_client_pin_server(native)
+	c.calls.Done()
+	return nil
+}
+
 func (c *XPCClient) Close() error {
 	if c == nil {
 		return nil

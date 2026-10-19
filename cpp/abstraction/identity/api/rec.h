@@ -128,6 +128,19 @@ struct ProofFailure {
     std::string why;
 };
 
+// The container a native User runs in, read from the kernel with the User. kind
+// names the mechanism: appcontainer on Windows. id is the container's own
+// identifier: the AppContainer SID on Windows. box is the OA box the container
+// is, <app>/<workspace>, present only when the container's name proves it one
+// (abstraction-identity CONTRACT.md ID-O1). A serialized Container never
+// supplies caller identity; native bindings derive it from the accepted
+// connection.
+struct Container {
+    std::string kind;
+    std::string id;
+    std::string box;
+};
+
 // Codec machinery. Nothing here is API; it may change in any release.
 namespace detail {
 
@@ -212,6 +225,7 @@ inline void esc(std::string& out, const std::string& s) {
 }
 inline void enc_proof_requirement(std::string&, const ProofRequirement&, int);
 inline void enc_proof_failure(std::string&, const ProofFailure&, int);
+inline void enc_container(std::string&, const Container&, int);
 
 inline void enc_proof_requirement(std::string& out, const ProofRequirement& v, int depth) {
     if (wire_name(v.user).empty()) throw Refusal("bad_enum", 0);
@@ -281,6 +295,38 @@ inline void enc_proof_failure(std::string& out, const ProofFailure& v, int depth
     esc(out, "why");
     out += ": ";
     esc(out, v.why);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_container(std::string& out, const Container& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.kind.size()); n < 1ULL || n > 32ULL) throw Refusal("bad_value",0);
+    for (const char ch : v.kind) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.id.size()); n < 1ULL || n > 256ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.id.size(); ++i) { const auto c = static_cast<unsigned char>(v.id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.id.size() && static_cast<unsigned char>(v.id[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (const auto n = static_cast<std::uint64_t>(v.box.size()); n != 0 && (n < 1ULL || n > 64ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.box.size(); ++i) { const auto c = static_cast<unsigned char>(v.box[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.box.size() && static_cast<unsigned char>(v.box[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "kind");
+    out += ": ";
+    esc(out, v.kind);
+    out += ',';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "id");
+    out += ": ";
+    esc(out, v.id);
+    if (!v.box.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "box");
+        out += ": ";
+        esc(out, v.box);
+    }
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -586,6 +632,7 @@ struct Reader {
 
 inline ProofRequirement decode_proof_requirement(Reader& r);
 inline ProofFailure decode_proof_failure(Reader& r);
+inline Container decode_container(Reader& r);
 
 inline ProofRequirement decode_proof_requirement(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
@@ -727,6 +774,55 @@ inline ProofFailure decode_proof_failure(Reader& r) {
     return v;
 }
 
+inline Container decode_container(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    Container v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "kind") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.kind = r.str();
+            } else if (key == "id") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.id = r.str();
+            } else if (key == "box") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.box = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 3u) != 3u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.kind.size()); n < 1ULL || n > 32ULL) r.refuse("bad_value");
+    for (const char ch : v.kind) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.id.size()); n < 1ULL || n > 256ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.id.size(); ++i) { const auto c = static_cast<unsigned char>(v.id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.id.size() && static_cast<unsigned char>(v.id[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (const auto n = static_cast<std::uint64_t>(v.box.size()); n != 0 && (n < 1ULL || n > 64ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.box.size(); ++i) { const auto c = static_cast<unsigned char>(v.box[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.box.size() && static_cast<unsigned char>(v.box[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
 }  // namespace detail
 
 inline std::string encode(const ProofRequirement& v) {
@@ -780,9 +876,24 @@ template <> inline ProofFailure from_json<ProofFailure>(std::string_view data) {
     return v;
 }
 
+inline std::string to_json(const Container& v) {
+    std::string out;
+    detail::enc_container(out, v, 0);
+    return out;
+}
+
+template <> inline Container from_json<Container>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    Container v = detail::decode_container(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
 namespace detail {
 // kRefusals is in the order two of them are chosen between.
-inline const std::vector<std::string> kRefusals = {"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "trailing_bytes"};
+inline const std::vector<std::string> kRefusals = {"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"};
 
 inline int refusal_rank(std::string_view word) {
     for (std::size_t i = 0; i < kRefusals.size(); ++i)

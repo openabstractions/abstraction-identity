@@ -6,11 +6,14 @@
 #endif
 #include <atomic>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <forward_list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +34,11 @@ struct Work {
   std::string endpoint,principal,program;
   uint32_t principal_kind=0;
   std::vector<unsigned char> request,response;
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+  std::vector<unsigned char> timed_head,timed_tail;
+  std::forward_list<std::vector<unsigned char>> timed_frames;
+  bool timed=false;
+#endif
   Token signal;
   Clock::time_point deadline;
   size_t limit=0,transferred=0;
@@ -179,18 +187,38 @@ napi_value bootstrap(napi_env env,napi_callback_info){try{
 napi_value features(napi_env env,napi_callback_info){
   napi_value result;if(napi_create_uint32(env,oa_ipc_features(),&result)!=napi_ok)return nullptr;return result;
 }
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+oa_ipc_status retime(void* context,uint32_t remaining,const void** frame,size_t* length) noexcept {
+  try{
+    auto& w=*static_cast<Work*>(context);
+    char digits[10];
+    const auto decimal=std::to_chars(digits,digits+sizeof(digits),remaining);
+    if(decimal.ec!=std::errc{})return OA_IPC_INTERNAL_ERROR;
+    // The calling thread owns each callback result until the timed call returns.
+    auto& bytes=w.timed_frames.emplace_front();
+    bytes.reserve(w.timed_head.size()+static_cast<size_t>(decimal.ptr-digits)+w.timed_tail.size());
+    bytes.insert(bytes.end(),w.timed_head.begin(),w.timed_head.end());
+    bytes.insert(bytes.end(),digits,decimal.ptr);
+    bytes.insert(bytes.end(),w.timed_tail.begin(),w.timed_tail.end());
+    *frame=bytes.data();*length=bytes.size();
+    return OA_IPC_OK;
+  }catch(const std::bad_alloc&){return OA_IPC_NO_MEMORY;}catch(...){return OA_IPC_INTERNAL_ERROR;}
+}
+#endif
 void execute(napi_env,void* p){
   auto& w=*static_cast<Work*>(p);
   try{
     auto left=w.deadline-Clock::now();
     if(left<=Clock::duration::zero()){w.status=OA_IPC_TIMEOUT;return;}
-    auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(left).count();
-    if(w.endpoint.compare(0,4,"xpc:")==0 && !(oa_ipc_features() & OA_IPC_FEATURE_XPC)){
+    const auto ms=static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
+    const auto capabilities=oa_ipc_features();
+    const bool xpc=w.endpoint.compare(0,4,"xpc:")==0;
+    if(xpc && !(capabilities & OA_IPC_FEATURE_XPC)){
       w.status=OA_IPC_PROOF_UNAVAILABLE;return;
     }
-    const bool single=!w.sessions&&w.endpoint.compare(0,4,"xpc:")!=0;
-    const bool report_open=w.endpoint.compare(0,4,"xpc:")!=0&&(oa_ipc_features()&OA_IPC_FEATURE_OPEN_FAILURE);
-    if(single && !(oa_ipc_features() & OA_IPC_FEATURE_SINGLE_EXCHANGE)){
+    const bool single=!w.sessions&&!xpc;
+    const bool report_open=!xpc&&(capabilities&OA_IPC_FEATURE_OPEN_FAILURE);
+    if(single && !(capabilities & OA_IPC_FEATURE_SINGLE_EXCHANGE)){
       w.status=OA_IPC_PROOF_UNAVAILABLE;return;
     }
     {
@@ -199,9 +227,19 @@ void execute(napi_env,void* p){
         w.principal.data(),w.principal.size(),w.program.data(),w.program.size()};
       oa_ipc_reply* answer=nullptr;
       w.stage="exchange";
-      w.status=oa_ipc_session_call(w.endpoint.data(),w.endpoint.size(),static_cast<uint32_t>(ms),w.signal?w.signal->value:nullptr,
-        w.principal_kind?&expected:nullptr,w.request.data(),w.request.size(),static_cast<uint32_t>(w.limit),
-        (w.reply?0:OA_IPC_CALL_ONE_WAY)|(single?OA_IPC_CALL_SINGLE_EXCHANGE:0)|(report_open?OA_IPC_CALL_REPORT_OPEN_FAILURE:0),&answer,&w.transferred);
+      const auto flags=(w.reply?0:OA_IPC_CALL_ONE_WAY)|(single?OA_IPC_CALL_SINGLE_EXCHANGE:0)|(report_open?OA_IPC_CALL_REPORT_OPEN_FAILURE:0);
+      const auto signal=w.signal?w.signal->value:nullptr;
+      const auto server=w.principal_kind?&expected:nullptr;
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+      if(w.timed&&w.reply&&w.sessions&&!xpc&&(capabilities&OA_IPC_FEATURE_TIMED_CALL)){
+        w.status=oa_ipc_session_call_timed(w.endpoint.data(),w.endpoint.size(),ms,signal,server,
+          w.request.data(),w.request.size(),static_cast<uint32_t>(w.limit),flags,retime,&w,&answer,&w.transferred);
+      }else
+#endif
+      {
+        w.status=oa_ipc_session_call(w.endpoint.data(),w.endpoint.size(),ms,signal,server,
+          w.request.data(),w.request.size(),static_cast<uint32_t>(w.limit),flags,&answer,&w.transferred);
+      }
       std::unique_ptr<oa_ipc_reply,decltype(&oa_ipc_reply_release)> owned(answer,oa_ipc_reply_release);
       if(w.status==OA_IPC_OK&&w.reply){size_t n=0;const auto* data=oa_ipc_reply_data(answer,&n);if(n)w.response.assign(data,data+n);}
       if(w.status==OA_IPC_INVALID_ARGUMENT)w.stage="frame_limit";
@@ -230,12 +268,12 @@ void complete(napi_env env,napi_status status,void* p){
 void run_call(Work* w){execute(nullptr,w);}
 void drop_call(void* p){delete static_cast<Work*>(p);active.fetch_sub(1);}
 const Completion call_completion{complete,drop_call};
-napi_value call(napi_env env,napi_callback_info info){
+napi_value call_impl(napi_env env,napi_callback_info info,bool timed){
   bool counted=false;
   std::unique_ptr<Work> w;
   try{
-    size_t n=8;napi_value args[8];checked(napi_get_cb_info(env,info,&n,args,nullptr,nullptr));
-    if(n<6||n>8)throw napi_invalid_arg;
+    size_t n=timed?10:8;napi_value args[10];checked(napi_get_cb_info(env,info,&n,args,nullptr,nullptr));
+    if(timed?n!=10:n<6||n>8)throw napi_invalid_arg;
     w=std::make_unique<Work>();size_t length=0;
     checked(napi_get_value_string_utf8(env,args[0],nullptr,0,&length));
     if(length==0||length>4096)throw napi_invalid_arg;
@@ -249,7 +287,7 @@ napi_value call(napi_env env,napi_callback_info info){
     w->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));w->limit=static_cast<size_t>(limit);
     napi_valuetype type;checked(napi_typeof(env,args[3],&type));if(type!=napi_null&&type!=napi_undefined)w->signal=token(env,args[3]);
     checked(napi_get_value_bool(env,args[5],&w->reply));
-    if(n==8){
+    if(n>=8){
       checked(napi_typeof(env,args[7],&type));
       if(type!=napi_undefined)checked(napi_get_value_bool(env,args[7],&w->sessions));
     }
@@ -265,6 +303,24 @@ napi_value call(napi_env env,napi_callback_info info){
       }
     }
     if(bytes)w->request.assign(static_cast<unsigned char*>(data),static_cast<unsigned char*>(data)+bytes);
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+    if(timed&&w->reply&&w->sessions&&w->endpoint.compare(0,4,"xpc:")!=0){
+      auto span=[&](napi_value value, size_t& size){
+        napi_typedarray_type type;void* pointer=nullptr;
+        checked(napi_get_typedarray_info(env,value,&type,&size,&pointer,nullptr,nullptr));
+        if(type!=napi_uint8_array)throw napi_invalid_arg;
+        return static_cast<const unsigned char*>(pointer);
+      };
+      size_t head_size=0,tail_size=0;
+      const auto* head=span(args[8],head_size);
+      const auto* tail=span(args[9],tail_size);
+      if(w->limit>=10&&head_size<=w->limit-10&&tail_size<=w->limit-10-head_size){
+        if(head_size)w->timed_head.assign(head,head+head_size);
+        if(tail_size)w->timed_tail.assign(tail,tail+tail_size);
+        w->timed=true;
+      }
+    }
+#endif
     unsigned previous=active.fetch_add(1);counted=true;
     if(previous>=32)throw napi_queue_full;
     napi_value promise;checked(napi_create_promise(env,&w->deferred,&promise));
@@ -273,6 +329,10 @@ napi_value call(napi_env env,napi_callback_info info){
     if(counted)active.fetch_sub(1);return fail(env,"invalid or over-capacity IPC call");
   }
 }
+napi_value call(napi_env env,napi_callback_info info){return call_impl(env,info,false);}
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+napi_value call_timed(napi_env env,napi_callback_info info){return call_impl(env,info,true);}
+#endif
 // Installed runtime selection through the shared selector, off the JavaScript
 // thread: Linux queries the user manager, which may take the whole budget.
 struct Selection {
@@ -450,6 +510,9 @@ napi_value init(napi_env env,napi_value exports){
   if(oa_ipc_version()!=1)return fail(env,"unsupported IPC ABI version");
   napi_property_descriptor methods[]={
     {"call",nullptr,call,nullptr,nullptr,nullptr,napi_default,nullptr},
+#ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+    {"callTimed",nullptr,call_timed,nullptr,nullptr,nullptr,napi_default,nullptr},
+#endif
     {"features",nullptr,features,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"createCancellation",nullptr,create_signal,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"cancel",nullptr,cancel,nullptr,nullptr,nullptr,napi_default,nullptr},

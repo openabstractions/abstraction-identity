@@ -7,8 +7,10 @@ package identity
 //
 // The rule the rest of the file obeys: /proc is addressed by number. A read
 // from /proc/<pid>/... is a question about whoever holds that number at the
-// instant of the read, which is only the peer if something is holding the
-// number still. On this platform the only thing that does is a pidfd.
+// instant of the read. A pid belongs to its process until the process is
+// reaped, and is then free for another; a pidfd keeps naming the reaped
+// process. A read is about the peer when a check through the peer's pidfd
+// after it finds the process not yet reaped.
 
 import (
 	"errors"
@@ -29,8 +31,9 @@ import (
 //
 // /proc/self/fdinfo/<pidfd> carries a Pid line maintained by the kernel: the
 // pid the fd refers to, or a non-positive value once the process has been
-// reaped. Reading it is how this package observes, rather than assumes, that
-// the pin is intact.
+// reaped. Callers read /proc between two of these checks: a true answer after
+// the reads proves the process had not been reaped, and its number not freed,
+// before them.
 //
 // A disagreement between that line and SO_PEERCRED is not a weak answer, it is
 // an impossible one, and it is returned as an error rather than resolved in
@@ -46,12 +49,41 @@ func pidfdAlive(pidfd, want int) (bool, error) {
 		return false, fmt.Errorf("%s: %w", name, errNoPidfdInfo)
 	}
 	if got <= 0 {
-		return false, nil // exited and reaped; the number is being held, nothing else is
+		return false, nil // exited and reaped; the number is free and may name another process
 	}
 	if got != want {
 		return false, fmt.Errorf("the pidfd for this connection names pid %d but SO_PEERCRED named pid %d", got, want)
 	}
+	// Kernels before 5.10 keep printing the number after the process is
+	// reaped. Signal 0 through the pidfd answers ESRCH once the process is
+	// reaped, and succeeds, or answers EPERM, while it or its zombie remains.
+	if err := unix.PidfdSendSignal(pidfd, 0, nil, 0); errors.Is(err, unix.ESRCH) {
+		return false, nil
+	}
 	return true, nil
+}
+
+// pidfdExited reports whether the process a pidfd names has exited. The kernel
+// makes a pidfd readable once its process has exited, before it is reaped.
+func pidfdExited(pidfd int) (bool, error) {
+	for {
+		exited, err := pollPidfdExit(pidfd)
+		if err != unix.EINTR {
+			return exited, err
+		}
+	}
+}
+
+func pollPidfdExit(pidfd int) (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
+	if err != nil {
+		return false, err
+	}
+	if fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+		return false, fmt.Errorf("could not poll the pinned process (events %#x)", fds[0].Revents)
+	}
+	return n > 0 && fds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0, nil
 }
 
 var errNoPidfdInfo = errors.New("no Pid line: this is not a pidfd, or the kernel does not report one")

@@ -61,6 +61,9 @@ func verifyImage(proc windows.Handle, imagePath string, opts *Options) (Code, Pr
 	defer windows.CloseHandle(file)
 
 	code, verdict, err := verifyHeld(file, pathW, opts.checkRevocation())
+	if testCode, ok := identityTestTrust(file); ok {
+		code, verdict, err = testCode, ProofBound, nil
+	}
 	if err != nil {
 		return Code{}, ProofNone, fmt.Errorf("verification abandoned: %w", err)
 	}
@@ -176,7 +179,8 @@ func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation bool, pu
 		if publisherKey != nil {
 			*publisherKey = signer.publisherKey
 		}
-		return Code{Trusted: true, Status: "valid", Subject: signer.subject, Issuer: signer.issuer}, ProofBound
+		return Code{Trusted: true, Status: "valid", Subject: signer.subject, Issuer: signer.issuer, Organization: signer.name.organization, CommonName: signer.name.commonName,
+			Country: signer.name.country, SerialNumber: signer.name.serialNumber, Jurisdiction: signer.name.jurisdiction}, ProofBound
 	}
 	status, verdict := trustVerdict(err)
 	if verdict == ProofUnsigned && inWindowsDirectory(file) {
@@ -387,7 +391,10 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 	return signer, err
 }
 
-type trustSigner struct{ subject, issuer, publisherKey string }
+type trustSigner struct {
+	subject, issuer, publisherKey string
+	name                          leafSubject
+}
 
 // acceptedTrustSigner reads the primary signer (index zero, not its timestamp
 // countersigner) from this verification's provider state. The helpers return
@@ -417,31 +424,47 @@ func acceptedTrustSigner(state windows.Handle) trustSigner {
 	if cert == nil {
 		return trustSigner{}
 	}
-	return trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: acceptedPublisherKey(cert, windows.ReadProcessMemory)}
+	der := acceptedSubjectDER(cert, windows.ReadProcessMemory)
+	name, _ := subjectSigner(der)
+	return trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: publisherKeyOf(der), name: name}
 }
 
 // P-06 uses the full DER subject Windows accepted, rather than the display CN
 // or a renewal-fragile leaf thumbprint. Copy all borrowed bytes while WinTrust
 // still owns its provider state. A failed or unbounded read supplies no key.
 func acceptedPublisherKey(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error) string {
+	return publisherKeyOf(acceptedSubjectDER(cert, read))
+}
+
+// publisherKeyOf is the P-06 key of a leaf subject's DER bytes, "" for none.
+func publisherKeyOf(der []byte) string {
+	if len(der) == 0 {
+		return ""
+	}
+	hash := sha256.Sum256(der)
+	return "authenticode-dn-sha256:" + hex.EncodeToString(hash[:])
+}
+
+// acceptedSubjectDER copies the leaf certificate's DER subject out of the
+// borrowed certificate context, nil when any read fails or is unbounded.
+func acceptedSubjectDER(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error) []byte {
 	copyNative := func(address uintptr, destination unsafe.Pointer, size uintptr) bool {
 		var copied uintptr
 		return address != 0 && read(windows.CurrentProcess(), address, (*byte)(destination), size, &copied) == nil && copied == size
 	}
 	var context windows.CertContext
 	if cert == nil || !copyNative(uintptr(unsafe.Pointer(cert)), unsafe.Pointer(&context), unsafe.Sizeof(context)) {
-		return ""
+		return nil
 	}
 	var info windows.CertInfo
 	if !copyNative(uintptr(unsafe.Pointer(context.CertInfo)), unsafe.Pointer(&info), unsafe.Sizeof(info)) || info.Subject.Size == 0 || info.Subject.Size > 65536 {
-		return ""
+		return nil
 	}
 	der := make([]byte, info.Subject.Size)
 	if !copyNative(uintptr(unsafe.Pointer(info.Subject.Data)), unsafe.Pointer(&der[0]), uintptr(len(der))) {
-		return ""
+		return nil
 	}
-	hash := sha256.Sum256(der)
-	return "authenticode-dn-sha256:" + hex.EncodeToString(hash[:])
+	return der
 }
 
 type trustProviderCert struct {

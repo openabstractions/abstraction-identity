@@ -22,7 +22,8 @@ refusal {
  8: unknown_field(stage="structure")
  9: missing_field(stage="structure")
  10: bad_enum(stage="structure")
- 11: trailing_bytes(stage="document")
+ 11: bad_value(stage="structure")
+ 12: trailing_bytes(stage="document")
 }
 // Order matches native Proof; names are shared, native comparisons retain ranks.
 enum Proof {
@@ -49,6 +50,14 @@ struct ProofFailure {
  3: required Proof need
  4: required string why
 }(unknown_fields="refuse",doc="Diagnostic refusal metadata. Underlying native attribute and connection evidence remain inseparable; this record cannot create authenticated evidence.")
+// Ruling A1 (decisions/RULINGS-2026-11-22-0.9.0-loading-logging-sandboxing.md):
+// the native User gains an optional container, the operating-system box its
+// process runs in. This record is that field's shared shape.
+struct Container {
+ 1: required string kind(length="1..32",pattern="ascii_lower_token")
+ 2: required string id(length="1..256",pattern="no_control")
+ 3: optional string box(omit="absent",length="1..64",pattern="no_control")
+}(unknown_fields="refuse",doc="The container a native User runs in, read from the kernel with the User. kind names the mechanism: appcontainer on Windows. id is the container's own identifier: the AppContainer SID on Windows. box is the OA box the container is, <app>/<workspace>, present only when the container's name proves it one (abstraction-identity CONTRACT.md ID-O1). A serialized Container never supplies caller identity; native bindings derive it from the accepted connection.")
 // Core native API inventory, not wire-callable operations. BindXPCRequest and
 // XPCRequest are available only on darwin with cgo; CeilingFor reports whether
 // a selected transport is supported. Other native helpers live in Go's API.

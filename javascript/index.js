@@ -6,6 +6,7 @@ import {addonFile, platformFile, platformIdentity, platformLibrary, platformPack
 import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 // OpenIoError is the optional ABI-1 native open-phase extension (feature 8).
 const require = createRequire(import.meta.url);
+const featureTimedCall = 16;
 export const Status = Object.freeze({Ok:ipc.ipcOk, Timeout:ipc.ipcTimeout, Disconnected:ipc.ipcDisconnected,
   IoError:ipc.ipcIoError, InvalidArgument:ipc.ipcInvalidArgument, NoMemory:ipc.ipcNoMemory,
   InternalError:ipc.ipcInternalError, Cancelled:ipc.ipcCancelled, Untrusted:ipc.ipcUntrusted,
@@ -140,7 +141,7 @@ export class FrameTransport {
   withWaiting({deadline=null, cancellation=null}={}) {
     return new FrameTransport(this.endpoint,{...this,deadline,cancellation});
   }
-  #call(frame, reply) {
+  #call(frame, reply, timedHead, timedTail) {
     if (!(frame instanceof Uint8Array)||frame.byteLength>this.maxFrame)
       return Promise.reject(new FrameError(Status.InvalidArgument,'frame must be bounded Uint8Array'));
     return waiting(this.deadline??performance.now()+this.timeout,this.cancellation,
@@ -148,9 +149,20 @@ export class FrameTransport {
         if(!this.sessions&&!this.endpoint.startsWith('xpc:')&&
             (typeof api.features!=='function'||!(api.features()&4)))
           throw new FrameError(Status.ProofUnavailable,'native single exchange unavailable');
+        if(reply&&this.sessions&&!this.endpoint.startsWith('xpc:')&&
+            timedHead instanceof Uint8Array&&timedTail instanceof Uint8Array&&
+            timedHead.byteLength+10+timedTail.byteLength<=this.maxFrame&&
+            typeof api.callTimed==='function'&&typeof api.features==='function'&&(api.features()&featureTimedCall))
+          return api.callTimed(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,timedHead,timedTail);
         return api.call(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions);
       });
   }
   exchangeFrame(frame) { return this.#call(frame,true); }
+  exchangeFrameTimed(frame, timedHead, timedTail) {
+    // An inherited timed method respects an existing subclass's ordinary exchange.
+    if (this.exchangeFrameTimed===FrameTransport.prototype.exchangeFrameTimed &&
+        this.exchangeFrame!==FrameTransport.prototype.exchangeFrame) return this.exchangeFrame(frame);
+    return this.#call(frame,true,timedHead,timedTail);
+  }
   writeFrame(frame) { return this.#call(frame,false); }
 }

@@ -3,6 +3,7 @@
 package fileid
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -45,25 +46,46 @@ func localPath(path string) error {
 	if markedNetwork(abs) {
 		return &NotLocalPathError{Path: path, Reason: "a network volume"}
 	}
-	_, err = probeVolume(path, abs, func() error { return volumeLocal(abs) })
+	_, err = probeVolume(context.Background(), path, abs, func() error { return volumeLocal(abs) })
 	return err
 }
 
 // probeVolume owns the existing deadline and per-mount outstanding accounting.
 // abs selects only the quota bucket; inspect supplies the locality answer.
-// A worker owns its resources until inspect actually returns after a timeout.
-func probeVolume(path, abs string, inspect func() error) (bool, error) {
+// The probe ends at the earlier of ctx's end and localVolumeDeadline: when
+// ctx ends first it returns ctx's error, and when the volume deadline ends
+// first it returns the no-answer refusal (CAS-LOCAL-HANDLE ruling 8). A
+// worker owns its resources until inspect actually returns after either end.
+func probeVolume(ctx context.Context, path, abs string, inspect func() error) (bool, error) {
+	// The volume deadline is the identity contract's own promise (CONTRACT
+	// "LocalPath": a volume that does not answer within 500 ms is refused);
+	// ctx, when it ends sooner, ends the probe first.
 	timer := time.NewTimer(localVolumeDeadline)
 	defer timer.Stop()
+	bound, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-timer.C:
+			cancel()
+		case <-bound.Done():
+		}
+	}()
+	ended := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return &NotLocalPathError{Path: path, Reason: errVolumeNoAnswer.Error()}
+	}
 	// Each probe is counted against the mount its spelling lies on, from its
 	// start until it returns. Choosing the mount shares the deadline.
-	mount, ok := mountOf(abs, timer.C)
+	mount, ok := mountOf(abs, bound.Done())
 	if !ok {
-		return false, &NotLocalPathError{Path: path, Reason: errVolumeNoAnswer.Error()}
+		return false, ended()
 	}
-	p := startProbe(mount, timer.C)
+	p := startProbe(mount, bound.Done())
 	if p == nil {
-		return false, &NotLocalPathError{Path: path, Reason: errVolumeNoAnswer.Error()}
+		return false, ended()
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -77,9 +99,9 @@ func probeVolume(path, abs string, inspect func() error) (bool, error) {
 			return true, &NotLocalPathError{Path: path, Reason: err.Error()}
 		}
 		return true, nil
-	case <-timer.C:
+	case <-bound.Done():
 		markStuck(mount, p)
-		return true, &NotLocalPathError{Path: path, Reason: errVolumeNoAnswer.Error()}
+		return true, ended()
 	}
 }
 
@@ -104,7 +126,7 @@ func descriptorChildStat(fd int, name, hint string) (unix.Stat_t, error) {
 		return st, err
 	}
 	var metadataErr error
-	started, err := probeVolume(hint, abs, func() error {
+	started, err := probeVolume(context.Background(), hint, abs, func() error {
 		defer unix.Close(duplicate)
 		metadataErr = fstatatEntry(duplicate, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 		return nil
@@ -121,7 +143,16 @@ func descriptorChildStat(fd int, name, hint string) (unix.Stat_t, error) {
 // descriptorLocal observes the opened object, independent of the name used
 // to reach it. The duplicated descriptor belongs to the bounded worker, so
 // a timeout cannot close and recycle a descriptor a syscall still uses.
+// The pathname callers (LocalPath and the resolver walk) bound it by the
+// volume deadline alone.
 func descriptorLocal(fd int, hint string) (string, unix.Statfs_t, error) {
+	return descriptorLocalContext(context.Background(), fd, hint)
+}
+
+// descriptorLocalContext is descriptorLocal within the earlier of ctx's end
+// and the volume deadline. fstatfs is the first syscall on the descriptor
+// after its duplicate.
+func descriptorLocalContext(ctx context.Context, fd int, hint string) (string, unix.Statfs_t, error) {
 	var st unix.Statfs_t
 	duplicate, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
@@ -133,7 +164,7 @@ func descriptorLocal(fd int, hint string) (string, unix.Statfs_t, error) {
 		return "", st, &NotLocalPathError{Path: hint, Reason: err.Error()}
 	}
 	var observed string
-	started, err := probeVolume(hint, abs, func() error {
+	started, err := probeVolume(ctx, hint, abs, func() error {
 		defer unix.Close(duplicate)
 		if err := fstatfsVolume(duplicate, &st); err != nil {
 			return err
@@ -182,7 +213,7 @@ var probes struct {
 // startProbe counts a new probe against mount. When maxStuckVolumeProbes are
 // outstanding there it answers nil at once if one of them is stuck, and
 // otherwise waits for one to return until deadline fires (nil).
-func startProbe(mount string, deadline <-chan time.Time) *probe {
+func startProbe(mount string, deadline <-chan struct{}) *probe {
 	for {
 		probes.Lock()
 		if probes.mounts == nil {
@@ -302,7 +333,7 @@ var mountTable = struct {
 // symbolic link below the root folder, or on macOS through a spelling
 // differing in case from the table's, is counted against the mount its
 // spelling names. With no table, every path shares the counter "".
-func mountOf(abs string, deadline <-chan time.Time) (string, bool) {
+func mountOf(abs string, deadline <-chan struct{}) (string, bool) {
 	mountTable.Lock()
 	stale := !mountTable.loaded || time.Since(mountTable.read) > mountTableTTL
 	if stale && mountTable.refreshing == nil {

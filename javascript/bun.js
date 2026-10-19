@@ -110,6 +110,7 @@ async function bounded(deadline, cancellation, request) {
       worker.onmessage = (event) => resolve(event.data);
       worker.onerror = reject;
       worker.postMessage({...request, library: api.path, cancellation: nativeCancellation,
+        ...(request.timedHead ? {timedDeadline: performance.timeOrigin + deadline} : {}),
         timeout: Math.min(0xffffffff, Math.max(0, Math.floor(deadline - performance.now())))});
     });
     if (result.status !== Status.Ok) {
@@ -222,15 +223,29 @@ export class BunFrameTransport {
     return new BunFrameTransport(this.endpoint, {...this, deadline, cancellation});
   }
 
-  async #call(frame, reply) {
+  async #call(frame, reply, timedHead, timedTail) {
     if (!(frame instanceof Uint8Array) || frame.byteLength > this.maxFrame) {
       throw new FrameError(Status.InvalidArgument, 'frame must be bounded Uint8Array');
     }
-    const result = await bounded(this.deadline ?? performance.now() + this.timeout, this.cancellation,
-      {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, reply, sessions:this.sessions});
+    const deadline = this.deadline ?? performance.now() + this.timeout;
+    const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, reply, sessions:this.sessions};
+    if (reply && this.sessions && !this.endpoint.startsWith('xpc:') &&
+        timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
+        timedHead.byteLength + 10 + timedTail.byteLength <= this.maxFrame) {
+      // Copy only the supplied spans, independently of their caller-owned buffers.
+      request.timedHead = new Uint8Array(timedHead);
+      request.timedTail = new Uint8Array(timedTail);
+    }
+    const result = await bounded(deadline, this.cancellation, request);
     return reply ? new Uint8Array(result.reply) : undefined;
   }
 
   exchangeFrame(frame) { return this.#call(frame, true); }
+  exchangeFrameTimed(frame, timedHead, timedTail) {
+    // An inherited timed method respects an existing subclass's ordinary exchange.
+    if (this.exchangeFrameTimed === BunFrameTransport.prototype.exchangeFrameTimed &&
+        this.exchangeFrame !== BunFrameTransport.prototype.exchangeFrame) return this.exchangeFrame(frame);
+    return this.#call(frame, true, timedHead, timedTail);
+  }
   writeFrame(frame) { return this.#call(frame, false); }
 }

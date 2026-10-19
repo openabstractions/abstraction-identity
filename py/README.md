@@ -2,9 +2,8 @@
 
 *For transport and client-library authors writing Python.*
 
-This page is for whoever builds or embeds an OA client transport in Python, or
-a generated Python service client on top of it. An application calling a
-capability resolves a typed client through the facade instead.
+An application calling a capability resolves a typed client through the
+facade.
 
 Install the runtime first: https://openabstractions.org/adopt.html
 
@@ -23,8 +22,7 @@ runtime's recorded library comes last: the `ipc_library` value of
 `Software\OpenAbstractions\Abstraction` under HKLM, then HKCU. A value that is
 not an absolute path to an existing file is skipped. Installing the runtime is
 enough. This fallback works with the Service feature alone and requires no Panel
-record. An adopter may combine this reader with its own runtime-folder and link
-checks and a fallback beside the recorded Panel.
+record.
 
 A platform-tagged wheel built by `scripts/py_wheels.py`
 (`win_amd64`, `win_arm64`, `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`,
@@ -101,3 +99,31 @@ The package's 0.0.0 metadata is a development installation aid. Native artifact
 distribution and released package version coordination remain pending. The
 isolated conformance fixture builds the library, installs packages into a clean
 prefix and runs a separate consumer; no Python provider or daemon is included.
+
+## The engine's receiving side
+
+`abstraction.ipc.receiver` serves OA IPC inside an engine, in the engine
+profile alone (rulings 44.13, 47.15 and 47.16). It needs no native library.
+The launcher passes a listening AF_UNIX socket as the argument
+`oa-endpoint:<N>`; the receiver serves that socket to its launcher, the
+process's parent at start, proved by the kernel's peer id on every
+connection. Any other caller receives the IPC-P3 refusal before its body.
+Framing and sessions are listen's (FRAMING.md).
+
+```python
+from abstraction.inference import api
+from abstraction.ipc.receiver import serve_provider
+
+
+class Speech(api.Speech):
+    def start(self, request): ...
+    def observe(self, operation, cursor, max_deltas, max_bytes, wait_ms): ...
+    def cancel(self, operation): ...
+
+
+serve_provider([Speech()], manifest, endpoint=endpoint_argument)
+```
+
+`serve_provider` wraps each handler in its generated `<Service>Dispatcher`
+and answers `endpoint@1` `Describe` with the manifest's name and version.
+`Receiver(endpoint).serve(exchange, one_way)` serves raw frames.

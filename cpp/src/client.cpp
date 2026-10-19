@@ -9,6 +9,7 @@
 #include "session_test_hooks.h"
 #include <new>
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -38,6 +39,9 @@ struct oa_ipc_connection {
     abstraction::local_stream::Stream stream;
     std::unique_ptr<abstraction::ipc_internal::ServerGuard> server;
     oa_ipc_status trust_status = OA_IPC_OK;
+    bool timed_session = false;
+    bool hello_answered = false;
+    uint32_t capabilities = 0;
     oa_ipc_connection(const std::string& path, abstraction::local_stream::Deadline deadline,
         std::shared_ptr<abstraction::local_stream::Cancellation> cancellation)
         : stream(path, deadline, std::move(cancellation)) {}
@@ -60,13 +64,35 @@ static oa_ipc_status checked_status(oa_ipc_connection* c) {
     c->stream.check_budget();
     return status(c);
 }
+static abstraction::local_stream::Deadline call_deadline(uint32_t timeout_ms) {
+    using namespace abstraction::local_stream;
+    return timeout_ms == OA_IPC_NO_BUDGET ? no_deadline : Clock::now() + std::chrono::milliseconds(timeout_ms);
+}
+static oa_ipc_status open_stream(const std::string& path, abstraction::local_stream::Deadline deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation, oa_ipc_connection** out) {
+    if (path.find('\0') != std::string::npos || path.compare(0, 4, "xpc:") == 0)
+        return OA_IPC_INVALID_ARGUMENT;
+    auto guard = expectation ? std::make_unique<abstraction::ipc_internal::ServerGuard>(*expectation) : nullptr;
+    auto state = cancellation ? cancellation->state : std::shared_ptr<abstraction::local_stream::Cancellation>{};
+    auto connection = std::make_unique<oa_ipc_connection>(path, deadline, std::move(state));
+    const auto opened = status(connection.get());
+    if (opened != OA_IPC_OK) return opened;
+    if (guard) {
+        connection->trust_status = guard->capture(connection->stream);
+        connection->server = std::move(guard);
+        const auto verified = checked_status(connection.get());
+        if (verified != OA_IPC_OK) return verified;
+    }
+    *out = connection.release();
+    return OA_IPC_OK;
+}
 extern "C" {
 oa_ipc_status oa_ipc_select_runtime(uint32_t timeout_ms, oa_ipc_cancellation* cancellation, oa_ipc_runtime_selection** out) {
     if(!out)return OA_IPC_INVALID_ARGUMENT;
     *out=nullptr;
     try {
         abstraction::ipc_internal::RuntimeIdentity selected;
-        auto deadline=abstraction::local_stream::Clock::now()+std::chrono::milliseconds(timeout_ms);
+        const auto deadline=call_deadline(timeout_ms);
         auto status=abstraction::ipc_internal::select_runtime_identity(selected,deadline,cancellation?cancellation->state.get():nullptr);
         if(status!=OA_IPC_OK)return status;
         *out=new oa_ipc_runtime_selection(std::move(selected));
@@ -83,7 +109,7 @@ oa_ipc_status oa_ipc_activate_runtime(const oa_ipc_server_expectation* expected,
     if(!outcome)return OA_IPC_INVALID_ARGUMENT;
     *outcome=OA_IPC_ACTIVATION_NONE;
     if(!abstraction::ipc_internal::ServerGuard::valid_input(expected))return OA_IPC_INVALID_ARGUMENT;
-    const auto deadline=abstraction::local_stream::Clock::now()+std::chrono::milliseconds(timeout_ms);
+    const auto deadline=call_deadline(timeout_ms);
     try {
         auto signal=cancellation?cancellation->state:std::shared_ptr<abstraction::local_stream::Cancellation>{};
         abstraction::ipc_internal::RuntimeIdentity identity{expected->principal_kind,
@@ -96,13 +122,15 @@ oa_ipc_status oa_ipc_activate_runtime(const oa_ipc_server_expectation* expected,
 }
 uint32_t oa_ipc_version(void) { return 1; }
 uint32_t oa_ipc_features(void) {
+    constexpr uint32_t shared = OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE |
+        OA_IPC_FEATURE_TIMED_CALL | OA_IPC_FEATURE_CALLER_BUDGET;
 #if defined(_WIN32)||defined(__linux__)
-    return OA_IPC_FEATURE_RUNTIME_ACTIVATION | OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE;
+    return shared | OA_IPC_FEATURE_RUNTIME_ACTIVATION;
 #else
 #ifdef __APPLE__
-    if (oa_xpc_available()) return OA_IPC_FEATURE_XPC | OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE;
+    if (oa_xpc_available()) return shared | OA_IPC_FEATURE_XPC;
 #endif
-    return OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE;
+    return shared;
 #endif
 }
 oa_ipc_status oa_ipc_runtime_endpoint(char* buffer, size_t capacity, size_t* required) {
@@ -168,17 +196,9 @@ oa_ipc_status oa_ipc_open_cancelable(const char* endpoint,size_t length,uint32_t
     if (!out) return OA_IPC_INVALID_ARGUMENT;
     *out = nullptr;
     if (!endpoint || !length) return OA_IPC_INVALID_ARGUMENT;
-    const auto deadline = abstraction::local_stream::Clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = call_deadline(timeout_ms);
     try {
-        std::string path(endpoint, length);
-        if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
-        if (path.compare(0, 4, "xpc:") == 0) return OA_IPC_INVALID_ARGUMENT;
-        auto state=cancellation ? cancellation->state : std::shared_ptr<abstraction::local_stream::Cancellation>{};
-        auto* c = new oa_ipc_connection(path, deadline, std::move(state));
-        const auto result = status(c);
-        if (result != OA_IPC_OK) { delete c; return result; }
-        *out = c;
-        return OA_IPC_OK;
+        return open_stream(std::string(endpoint, length), deadline, cancellation, nullptr, out);
     } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
       catch (...) { return OA_IPC_INTERNAL_ERROR; }
 }
@@ -187,21 +207,9 @@ oa_ipc_status oa_ipc_open_verified(const char* endpoint, size_t length, uint32_t
     if (!out) return OA_IPC_INVALID_ARGUMENT;
     *out = nullptr;
     if (!endpoint || !length || !abstraction::ipc_internal::ServerGuard::valid_input(expectation)) return OA_IPC_INVALID_ARGUMENT;
-    const auto deadline = abstraction::local_stream::Clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = call_deadline(timeout_ms);
     try {
-        std::string path(endpoint, length);
-        if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
-        if (path.compare(0, 4, "xpc:") == 0) return OA_IPC_INVALID_ARGUMENT;
-        auto guard = std::make_unique<abstraction::ipc_internal::ServerGuard>(*expectation);
-        auto state = cancellation ? cancellation->state : std::shared_ptr<abstraction::local_stream::Cancellation>{};
-        auto c = std::make_unique<oa_ipc_connection>(path, deadline, std::move(state));
-        if (status(c.get()) != OA_IPC_OK) return status(c.get());
-        c->trust_status = guard->capture(c->stream);
-        c->server = std::move(guard);
-        const auto result = checked_status(c.get());
-        if (result != OA_IPC_OK) return result;
-        *out = c.release();
-        return OA_IPC_OK;
+        return open_stream(std::string(endpoint, length), deadline, cancellation, expectation, out);
     } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
       catch (...) { return OA_IPC_INTERNAL_ERROR; }
 }
@@ -241,6 +249,7 @@ struct oa_ipc_reply { std::vector<unsigned char> bytes; };
 namespace abstraction { namespace ipc_internal {
 SessionWriteHook session_test_write = nullptr;
 SessionOpenHook session_test_open = nullptr;
+SessionNowHook session_test_now = nullptr;
 std::atomic<int> server_guard_test_opens{0};
 }}
 #endif
@@ -249,16 +258,22 @@ using SessionClock = abstraction::local_stream::Clock;
 constexpr uint32_t kSessionFlag = 0x80000000u, kOneWayFlag = 0x40000000u, kLengthMask = 0x3FFFFFFFu;
 constexpr uint32_t kSessionClosing = 0xFFFFFFFFu, kSessionAccept = kSessionFlag, kSessionDecline = 0,
     kSessionUnsupported = kOneWayFlag, kProofRefusal = 0xFFFFFFFEu;
+constexpr uint32_t kSessionHello = 0xBFFFFFFFu, kHelloTags = 0xE0000000u,
+    kHelloAccept = 0xA0000000u, kHelloDecline = 0x20000000u, kHelloSingle = 0x60000000u,
+    kHelloCapabilities = 0x1FFFFFFFu, kCapabilityTimeout = 1;
 constexpr auto kPoolIdle = std::chrono::seconds(10);
 constexpr size_t kPoolPerEndpoint = 4;
 constexpr auto kSingleMemory = std::chrono::seconds(30);
 constexpr int kSessionAttempts = 3;
 
 struct Idle { oa_ipc_connection* connection; SessionClock::time_point since; };
+enum class TimedPeerMode { probe, plain, single };
+struct TimedPeer { TimedPeerMode mode; SessionClock::time_point until; };
 struct Pool {
     std::mutex mu;
     std::unordered_map<std::string, std::vector<Idle>> idle;
     std::unordered_map<std::string, SessionClock::time_point> single;
+    std::unordered_map<std::string, TimedPeer> timed_peers;
 };
 // Never destroyed: a pooled connection may be in use while the process exits.
 Pool& pool() { static Pool* p = new Pool; return *p; }
@@ -286,16 +301,41 @@ void mark_single(const std::string& key) {
     std::lock_guard<std::mutex> lock(p.mu);
     p.single[key] = SessionClock::now() + kSingleMemory;
 }
-oa_ipc_connection* take(const std::string& key) {
+SessionClock::time_point timed_peer_now() {
+#ifdef ABSTRACTION_IPC_TEST_HOOKS
+    if (abstraction::ipc_internal::session_test_now) return abstraction::ipc_internal::session_test_now();
+#endif
+    return SessionClock::now();
+}
+TimedPeerMode timed_mode(const std::string& key) {
+    auto& p = pool();
+    std::lock_guard<std::mutex> lock(p.mu);
+    auto it = p.timed_peers.find(key);
+    if (it == p.timed_peers.end()) return TimedPeerMode::probe;
+    if (timed_peer_now() < it->second.until) return it->second.mode;
+    p.timed_peers.erase(it);
+    return TimedPeerMode::probe;
+}
+void remember_timed_peer(const std::string& key, TimedPeerMode mode) {
+    auto& p = pool();
+    std::lock_guard<std::mutex> lock(p.mu);
+    p.timed_peers[key] = {mode, timed_peer_now() + kSingleMemory};
+}
+oa_ipc_connection* take(const std::string& key, bool timed = false, bool answered = false) {
     auto& p = pool();
     for (;;) {
         Idle last{};
         {
             std::lock_guard<std::mutex> lock(p.mu);
             auto it = p.idle.find(key);
-            if (it == p.idle.end() || it->second.empty()) return nullptr;
-            last = it->second.back();
-            it->second.pop_back();
+            if (it == p.idle.end()) return nullptr;
+            auto& list = it->second;
+            const auto match = std::find_if(list.rbegin(), list.rend(), [timed, answered](const Idle& entry) {
+                return entry.connection->timed_session == timed && entry.connection->hello_answered == answered;
+            });
+            if (match == list.rend()) return nullptr;
+            last = *match;
+            list.erase(std::prev(match.base()));
         }
         if (SessionClock::now() - last.since < kPoolIdle && last.connection->stream.idle_intact() &&
             last.connection->trust_status == OA_IPC_OK)
@@ -321,8 +361,9 @@ void put(const std::string& key, oa_ipc_connection* c) {
     for (auto* e : expired) oa_ipc_close(e);
 }
 uint32_t remaining_ms(SessionClock::time_point deadline) {
+    if (deadline == abstraction::local_stream::no_deadline) return OA_IPC_NO_BUDGET;
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - SessionClock::now()).count();
-    return left <= 0 ? 0 : static_cast<uint32_t>(std::min<decltype(left)>(left, UINT32_MAX));
+    return left <= 0 ? 0 : static_cast<uint32_t>(std::min<decltype(left)>(left, OA_IPC_NO_BUDGET - 1));
 }
 void put_u32(unsigned char* out, uint32_t v) {
     out[0] = static_cast<unsigned char>(v >> 24); out[1] = static_cast<unsigned char>(v >> 16);
@@ -406,10 +447,7 @@ oa_ipc_status open_for(const std::string& endpoint, SessionClock::time_point dea
     if (abstraction::ipc_internal::session_test_open)
         return abstraction::ipc_internal::session_test_open(endpoint, deadline, cancellation, expectation, out);
 #endif
-    const auto ms = remaining_ms(deadline);
-    return expectation
-        ? oa_ipc_open_verified(endpoint.data(), endpoint.size(), ms, cancellation, expectation, out)
-        : oa_ipc_open_cancelable(endpoint.data(), endpoint.size(), ms, cancellation, out);
+    return open_stream(endpoint, deadline, cancellation, expectation, out);
 }
 // The rest of an exchange on a connection answered with a plain header: one
 // frame, or for one-way the server's close.
@@ -441,6 +479,17 @@ oa_ipc_status finish_single(oa_ipc_connection* c, uint32_t max_reply, bool one_w
     *reply = out.release();
     return OA_IPC_OK;
 }
+oa_ipc_status write_request(oa_ipc_connection* c, uint32_t flags, const void* frame,
+    size_t length, size_t* sent) {
+    std::vector<unsigned char> request(4 + length);
+    put_u32(request.data(), flags | static_cast<uint32_t>(length));
+    if (length) std::memcpy(request.data() + 4, frame, length);
+    size_t moved = 0;
+    const auto status = write_all(c, request.data(), request.size(), &moved);
+    *sent = moved > 4 ? std::min(moved - 4, length) : 0;
+    return status == OA_IPC_OK ? status : refusal_after_write_error(c, status);
+}
+
 oa_ipc_status single_call(const std::string& endpoint, SessionClock::time_point deadline, oa_ipc_cancellation* cancellation,
     const oa_ipc_server_expectation* expectation, const unsigned char* frame, size_t frame_length, uint32_t max_reply,
     bool one_way, oa_ipc_reply** reply, size_t* sent, bool report_open_failure = false) {
@@ -448,14 +497,22 @@ oa_ipc_status single_call(const std::string& endpoint, SessionClock::time_point 
     auto status = open_for(endpoint, deadline, cancellation, expectation, &c.c);
     if (status != OA_IPC_OK)
         return report_open_failure && status == OA_IPC_IO_ERROR ? OA_IPC_OPEN_IO_ERROR : status;
-    std::vector<unsigned char> request(4 + frame_length);
-    put_u32(request.data(), static_cast<uint32_t>(frame_length));
-    if (frame_length) std::memcpy(request.data() + 4, frame, frame_length);
-    size_t moved = 0;
-    status = write_all(c.c, request.data(), request.size(), &moved);
-    *sent = moved > 4 ? moved - 4 : 0;
-    if (status != OA_IPC_OK) return refusal_after_write_error(c.c, status);
+    status = write_request(c.c, 0, frame, frame_length, sent);
+    if (status != OA_IPC_OK) return status;
     return finish_single(c.c, max_reply, one_way, reply);
+}
+
+oa_ipc_status write_budgeted_request(oa_ipc_connection* c, uint32_t flags, const void* frame, size_t length,
+    SessionClock::time_point deadline, oa_ipc_retime_fn retime, void* context, size_t* sent) {
+    if (deadline != abstraction::local_stream::no_deadline && (c->capabilities & kCapabilityTimeout)) {
+        if (!c->stream.check_budget()) return status(c);
+        const auto verified = checked_status(c);
+        if (verified != OA_IPC_OK) return verified;
+        const auto rebuilt = retime(context, remaining_ms(deadline), &frame, &length);
+        if (rebuilt != OA_IPC_OK) return rebuilt;
+        if ((!frame && length) || length >= kLengthMask) return OA_IPC_INVALID_ARGUMENT;
+    }
+    return write_request(c, flags, frame, length, sent);
 }
 
 #ifdef __APPLE__
@@ -490,7 +547,7 @@ oa_ipc_status xpc_call(const std::string& endpoint, SessionClock::time_point dea
     if (cancellation && cancellation->state->requested()) return OA_IPC_CANCELLED;
     const auto ms = remaining_ms(deadline);
     if (!ms) return OA_IPC_TIMEOUT;
-    const uint64_t native_deadline = oa_xpc_now_ns() + uint64_t(ms) * 1000000;
+    const uint64_t native_deadline = ms == OA_IPC_NO_BUDGET ? 0 : oa_xpc_now_ns() + uint64_t(ms) * 1000000;
     const std::string program(expectation->program, expectation->program_length);
     oa_xpc_client* raw = nullptr;
     auto result = oa_xpc_client_open(endpoint.c_str() + 4, program.c_str(), uid,
@@ -530,7 +587,7 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
         (flags & ~uint32_t(OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE | OA_IPC_CALL_REPORT_OPEN_FAILURE)) ||
         (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
         return OA_IPC_INVALID_ARGUMENT;
-    const auto deadline = SessionClock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = call_deadline(timeout_ms);
     try {
         const std::string path(endpoint, length);
         if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
@@ -548,9 +605,12 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
         if (flags & OA_IPC_CALL_SINGLE_EXCHANGE)
             return single_call(path, deadline, cancellation, expectation, frame, frame_length, max_reply, one_way, reply, sent, initial_open);
         const auto key = pool_key(path, expectation);
-        if (is_single(key, SessionClock::now()))
+        // A session request never declares the ceiling length: that header
+        // is the session hello (IPC-S6).
+        if (is_single(key, SessionClock::now()) || frame_length >= kLengthMask)
             return single_call(path, deadline, cancellation, expectation, frame, frame_length, max_reply, one_way, reply, sent, initial_open);
-        const uint32_t request_header = kSessionFlag | (one_way ? kOneWayFlag : 0) | static_cast<uint32_t>(frame_length);
+        const uint32_t request_flags = kSessionFlag | (one_way ? kOneWayFlag : 0);
+        const uint32_t request_header = request_flags | static_cast<uint32_t>(frame_length);
         auto state = cancellation ? cancellation->state : std::shared_ptr<abstraction::local_stream::Cancellation>{};
         for (int attempt = 0; attempt < kSessionAttempts; ++attempt) {
             Owned c;
@@ -593,20 +653,10 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
             } else {
                 initial_open = false; // A reused connection has no initial open.
                 c.c->stream.rearm(deadline, state);
-                std::vector<unsigned char> request(4 + frame_length);
-                put_u32(request.data(), request_header);
-                if (frame_length) std::memcpy(request.data() + 4, frame, frame_length);
-                status = write_all(c.c, request.data(), request.size(), &moved);
-                if (status != OA_IPC_OK) {
-                    *sent = moved > 4 ? std::min(moved - 4, frame_length) : 0;
-                    const auto result = refusal_after_write_error(c.c, status);
-                    // A failed write has an uncertain acceptance boundary. An
-                    // observed response, including a short one, is never a
-                    // replay invitation; zero response bytes cannot prove
-                    // that the peer missed the request either.
-                    return result;
-                }
-                *sent = frame_length;
+                // A failed write is never a replay invitation, even if
+                // the peer sends no bytes back.
+                status = write_request(c.c, request_flags, frame, frame_length, sent);
+                if (status != OA_IPC_OK) return status;
             }
             if ((status = read_exact(c.c, header, 4, &got)) != OA_IPC_OK) return status;
             const uint32_t answer = get_u32(header);
@@ -631,6 +681,120 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
     } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
       catch (...) { return OA_IPC_INTERNAL_ERROR; }
 }
+oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_retime_fn retime, void* retime_context, oa_ipc_reply** reply, size_t* sent) {
+    if (!retime || (flags & (OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE)) || frame_length >= kLengthMask ||
+        (endpoint && length >= 4 && std::memcmp(endpoint, "xpc:", 4) == 0))
+        return oa_ipc_session_call(endpoint, length, timeout_ms, cancellation, expectation,
+            frame, frame_length, max_reply, flags, reply, sent);
+    if (reply) *reply = nullptr;
+    if (sent) *sent = 0;
+    if (!endpoint || !length || !reply || !sent || (!frame && frame_length) ||
+        (flags & ~uint32_t(OA_IPC_CALL_REPORT_OPEN_FAILURE)) ||
+        (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
+        return OA_IPC_INVALID_ARGUMENT;
+    const auto deadline = call_deadline(timeout_ms);
+    try {
+        const std::string path(endpoint, length);
+        if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
+        const auto key = pool_key(path, expectation);
+        const auto original = static_cast<const unsigned char*>(frame);
+        auto state = cancellation ? cancellation->state : std::shared_ptr<abstraction::local_stream::Cancellation>{};
+        bool initial_open = (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0;
+        bool reopen_plain = false;
+        for (int attempt = 0; attempt < kSessionAttempts; ++attempt) {
+            const auto mode = reopen_plain ? TimedPeerMode::plain : timed_mode(key);
+            if (mode == TimedPeerMode::single)
+                return single_call(path, deadline, cancellation, expectation, original, frame_length,
+                    max_reply, false, reply, sent, initial_open);
+            Owned c;
+            c.c = reopen_plain ? nullptr : take(key, true, mode == TimedPeerMode::probe);
+            reopen_plain = false;
+            unsigned char header[4];
+            size_t moved = 0, got = 0;
+            oa_ipc_status status;
+            const bool fresh = c.c == nullptr;
+            if (fresh) {
+                if ((status = open_for(path, deadline, cancellation, expectation, &c.c)) != OA_IPC_OK)
+                    return initial_open && status == OA_IPC_IO_ERROR ? OA_IPC_OPEN_IO_ERROR : status;
+                c.c->timed_session = true;
+                const bool hello = mode == TimedPeerMode::probe;
+                put_u32(header, hello ? kSessionHello : kSessionFlag | static_cast<uint32_t>(frame_length));
+                initial_open = false;
+                if ((status = write_all(c.c, header, 4, &moved)) != OA_IPC_OK)
+                    return refusal_after_write_error(c.c, status, true);
+                status = read_exact(c.c, header, 4, &got);
+                const auto answer = status == OA_IPC_OK ? get_u32(header) : 0;
+                const bool closed_before_answer = got == 0 && (status == OA_IPC_DISCONNECTED || status == OA_IPC_IO_ERROR);
+                const bool old_answer = status == OA_IPC_OK &&
+                    (answer == kSessionAccept || answer == kSessionDecline || answer == kSessionUnsupported);
+                if (hello && (closed_before_answer || old_answer)) {
+                    // This connection has not carried request bytes. A new
+                    // connection starts the ordinary session for this call.
+                    remember_timed_peer(key, TimedPeerMode::plain);
+                    reopen_plain = true;
+                    --attempt;
+                    continue;
+                }
+                if (status != OA_IPC_OK) {
+                    if (!closed_before_answer) return status;
+                    remember_timed_peer(key, TimedPeerMode::single);
+                    return single_call(path, deadline, cancellation, expectation, original, frame_length,
+                        max_reply, false, reply, sent);
+                }
+                if (answer == kProofRefusal) return read_proof_refusal(c.c);
+                if (answer == kSessionClosing) continue;
+                if (hello) {
+                    const auto tag = answer & kHelloTags;
+                    c.c->capabilities = answer & kHelloCapabilities;
+                    if (tag == kHelloDecline || tag == kHelloSingle) {
+                        if (tag == kHelloSingle && !(c.c->capabilities & kCapabilityTimeout))
+                            remember_timed_peer(key, TimedPeerMode::single);
+                        status = write_budgeted_request(c.c, 0, frame, frame_length, deadline, retime, retime_context, sent);
+                        return status == OA_IPC_OK ? finish_single(c.c, max_reply, false, reply) : status;
+                    }
+                    if (tag != kHelloAccept) return OA_IPC_IO_ERROR;
+                    c.c->hello_answered = true;
+                } else {
+                    if (!old_answer) return OA_IPC_IO_ERROR;
+                    if (answer == kSessionUnsupported) remember_timed_peer(key, TimedPeerMode::single);
+                    status = write_all(c.c, original, frame_length, &moved);
+                    *sent = moved;
+                    if (status != OA_IPC_OK) return refusal_after_write_error(c.c, status);
+                    if (answer != kSessionAccept) return finish_single(c.c, max_reply, false, reply);
+                }
+            } else {
+                initial_open = false;
+                c.c->stream.rearm(deadline, state);
+            }
+            if (!fresh || c.c->hello_answered) {
+                status = write_budgeted_request(c.c, kSessionFlag, frame, frame_length, deadline, retime, retime_context, sent);
+                if (status != OA_IPC_OK) return status;
+            }
+            if ((status = read_exact(c.c, header, 4, &got)) != OA_IPC_OK) return status;
+            const auto answer = get_u32(header);
+            if (answer == kProofRefusal) return read_proof_refusal(c.c);
+            if (answer == kSessionClosing) { *sent = 0; continue; }
+            if (answer & kOneWayFlag) return OA_IPC_IO_ERROR;
+            const auto reply_length = answer & kLengthMask;
+            if (reply_length > max_reply) return OA_IPC_INVALID_ARGUMENT;
+            auto out = std::make_unique<oa_ipc_reply>();
+            out->bytes.resize(reply_length);
+            if (reply_length && (status = read_exact(c.c, out->bytes.data(), reply_length, &got)) != OA_IPC_OK) return status;
+            if ((answer & kSessionFlag) && !(state && state->requested())) {
+                put(key, c.c);
+                c.release();
+            }
+            *reply = out.release();
+            return OA_IPC_OK;
+        }
+        return OA_IPC_IO_ERROR;
+    } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
+      catch (...) { return OA_IPC_INTERNAL_ERROR; }
+}
+
 const unsigned char* oa_ipc_reply_data(const oa_ipc_reply* r, size_t* length) {
     if (length) *length = r ? r->bytes.size() : 0;
     return r && !r->bytes.empty() ? r->bytes.data() : nullptr;

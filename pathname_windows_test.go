@@ -97,7 +97,9 @@ func junction(t *testing.T, link, target string) {
 
 // SameFile, Within and FileKey answer by file identity: twins NTFS keeps
 // apart are two files; a junction and its target, and an 8.3 alias and its
-// long name, are one; a missing side answers false with its error.
+// long name, are one; a missing side answers false with its error. A
+// program named through a junction has no ProgramKey and compares with its
+// target by name, while FollowedProgramKey, which serves a deny, follows it.
 func TestPathIdentityOwnerAnswersByFileIdentity(t *testing.T) {
 	dir := t.TempDir()
 	if long, err := filepath.EvalSymlinks(dir); err == nil {
@@ -155,8 +157,14 @@ func TestPathIdentityOwnerAnswersByFileIdentity(t *testing.T) {
 		if kd == "" || kd != kt {
 			t.Errorf("FileKey through the junction %q, direct %q", kt, kd)
 		}
-		if !SameSubjectProgram(through, direct) || !samePath(through, direct) {
-			t.Errorf("a program reached through a junction is not its target")
+		if !samePath(through, direct) {
+			t.Errorf("the file reached through a junction is not its target")
+		}
+		if SameSubjectProgram(through, direct) {
+			t.Errorf("a program named through a junction took its target's subject")
+		}
+		if kf := FollowedProgramKey(through); kf == "" || kf != FollowedProgramKey(direct) {
+			t.Errorf("FollowedProgramKey through the junction %q, direct %q", kf, FollowedProgramKey(direct))
 		}
 	})
 	t.Run("short_name", func(t *testing.T) {

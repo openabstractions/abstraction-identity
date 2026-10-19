@@ -14,6 +14,11 @@ import (
 // could have written into (storage STO-L9), and CheckDir judges the result.
 func Tighten(dir string) error { return tighten(dir) }
 
+// MakeAdmitting is refused: AppContainers exist only on Windows.
+func MakeAdmitting(dir, container string) error {
+	return fmt.Errorf("privatedir: an AppContainer exists only on Windows; %s is not made for %s", dir, container)
+}
+
 // Make creates dir with mode 0700 whatever the umask. Mkdir refuses an
 // existing path, a link included (fs.ErrExist).
 func Make(dir string) error {

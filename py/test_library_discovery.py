@@ -129,14 +129,17 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(seen, [str(self.files["hklm"]), str(self.files["hkcu"])])
         self.assertEqual(self.reads, ["HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER"])
 
-    def test_private_filter_sees_only_absolute_existing_files(self):
+    def test_private_filter_owns_probing_absolute_paths(self):
         for invalid in ("relative.dll", str(Path(self.dir.name) / "missing.dll"), self.dir.name):
             self.recorded["HKEY_LOCAL_MACHINE"] = invalid
             with self.subTest(machine=invalid), patch.object(_native, "registry_reader", self.read):
                 seen = []
-                self.assertEqual(_native.installed_library_path(_accept=lambda path: seen.append(path) or True),
-                                 str(self.files["hkcu"]))
-                self.assertEqual(seen, [str(self.files["hkcu"])])
+                def probe(path):
+                    seen.append(path)
+                    return Path(path).is_file()
+                self.assertEqual(_native.installed_library_path(_accept=probe), str(self.files["hkcu"]))
+                expected = ([invalid] if Path(invalid).is_absolute() else []) + [str(self.files["hkcu"])]
+                self.assertEqual(seen, expected)
 
     def test_service_only_discovery_needs_no_panel_or_shared_folder(self):
         # These files live in independent fixture directories. The only

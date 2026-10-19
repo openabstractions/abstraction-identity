@@ -56,6 +56,9 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		Package:    unknown[string]("package", "not resolved"),
 		Code:       unknown[Code]("code", "not resolved"),
 	}
+	// A box's container names the box only for a member of the box's job,
+	// which only a pinned process proves (bindBoxJob).
+	defer p.unbindOutsideBox()
 
 	// 1. This must be the server end of a named pipe. On the client end
 	// every question below has an answer, and every answer is about the
@@ -201,6 +204,8 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		p.evidenceValidUntil = verifiedAt.Add(codeVerdictLifetime)
 	}
 
+	p.bindBoxJob(proc)
+	p.capLowIntegrity()
 	return p, nil
 }
 

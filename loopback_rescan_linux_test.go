@@ -11,7 +11,8 @@ import (
 
 func TestEmptyHolderRescanDistinguishesTeardownFromMovedConnection(t *testing.T) {
 	// These are second observations after an established captured inode and a
-	// descriptor scan with no holder. TIME_WAIT has no live descriptor inode.
+	// descriptor scan with no holder. TIME_WAIT and an orphaned socket have no
+	// descriptor inode.
 	// State and inode columns follow the kernel's documented /proc/net/tcp row.
 	tests := []struct {
 		name, raw     string
@@ -20,7 +21,11 @@ func TestEmptyHolderRescanDistinguishesTeardownFromMovedConnection(t *testing.T)
 		{"missing row", "", true, false},
 		{"TIME_WAIT zero inode", "0: 0100007F:AD53 0100007F:CCFE 06 00000000:00000000 03:00000019 00000000 1000 0 0", true, false},
 		{"FIN_WAIT zero inode", "0: 0100007F:AD53 0100007F:CCFE 05 00000000:00000000 00:00000000 00000000 1000 0 0", true, false},
-		{"closing row retains inode", "0: 0100007F:AD53 0100007F:CCFE 08 00000000:00000000 00:00000000 00000000 1000 0 183913", true, false},
+		// A half-closed row whose descriptor inode remains is still held by
+		// a descriptor and still carries data one way, so it needs a holder.
+		{"CLOSE_WAIT retains inode", "0: 0100007F:AD53 0100007F:CCFE 08 00000000:00000000 00:00000000 00000000 1000 0 183913", false, false},
+		{"FIN_WAIT2 retains inode", "0: 0100007F:AD53 0100007F:CCFE 05 00000000:00000000 00:00000000 00000000 1000 0 183913", false, false},
+		{"FIN_WAIT2 replacement inode", "0: 0100007F:AD53 0100007F:CCFE 05 00000000:00000000 00:00000000 00000000 1000 0 183914", false, true},
 		{"established zero inode", "0: 0100007F:AD53 0100007F:CCFE 01 00000000:00000000 00:00000000 00000000 1000 0 0", false, true},
 		{"established replacement inode", "0: 0100007F:AD53 0100007F:CCFE 01 00000000:00000000 00:00000000 00000000 1000 0 183914", false, true},
 		{"established same inode lacks holder", "0: 0100007F:AD53 0100007F:CCFE 01 00000000:00000000 00:00000000 00000000 1000 0 183913", false, false},

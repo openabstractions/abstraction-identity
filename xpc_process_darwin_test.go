@@ -65,6 +65,7 @@ func TestXPCProcessPinFixture(t *testing.T) {
 		t.Fatal("invalid fixture namespace")
 	}
 	phase := func(name string) string { return filepath.Join(dir, name) }
+	const receiveLimit = 16
 	if role == "after" {
 		pinFixtureWrite(t, phase("after"), fmt.Sprintf("%d %s", os.Getpid(), xpcPinFixtureVariant))
 		pinFixtureWait(t, phase("finish"))
@@ -80,6 +81,15 @@ func TestXPCProcessPinFixture(t *testing.T) {
 		client, err := OpenXPCClient(ctx, service, program, uint32(os.Geteuid()), 1024)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if action == "alive" {
+			// XPC supplies a complete dictionary. The native listener rejects
+			// this fixture before copying or queuing the request for Accept.
+			fixture := []byte(strings.Repeat(".", receiveLimit+1))
+			reply, sent, err := client.Call(ctx, fixture, false)
+			if !errors.Is(err, ErrNoBinding) || len(reply) != 0 || sent != len(fixture) {
+				t.Fatalf("XPC limit refusal: reply length=%d sent=%d error=%v", len(reply), sent, err)
+			}
 		}
 		_, _, err = client.Call(ctx, []byte("retain"), false)
 		client.Close()
@@ -107,7 +117,7 @@ func TestXPCProcessPinFixture(t *testing.T) {
 	if role != "server" {
 		t.Fatal("unknown fixture role")
 	}
-	listener, err := OpenXPCListener(service, 1024)
+	listener, err := OpenXPCListener(service, receiveLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +127,9 @@ func TestXPCProcessPinFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer request.Close()
+	if string(request.Frame()) != "retain" {
+		t.Fatal("XPC Accept exposed a request other than the allowed fixture")
+	}
 	bound, err := BindMessage(request)
 	if err != nil {
 		t.Fatal(err)

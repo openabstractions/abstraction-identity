@@ -133,12 +133,18 @@ func TestFramedRoundtrip(t *testing.T) {
 
 type refusingFrameConn struct {
 	net.Conn
-	binds atomic.Int32
+	binds  atomic.Int32
+	closes atomic.Int32
 }
 
 var denied = errors.New("test identity refusal")
 
 func (c *refusingFrameConn) Bind() (*identity.Binding, error) { c.binds.Add(1); return nil, denied }
+func (c *refusingFrameConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
 func TestFramedRejectBeforeExposure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -161,6 +167,23 @@ func TestFramedRejectBeforeExposure(t *testing.T) {
 			}
 		})
 	}
+	t.Run("oversize closes without reading payload", func(t *testing.T) {
+		const limit = 16
+		payload := make([]byte, limit+1)
+		var header [4]byte
+		binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
+		input := bytes.NewReader(append(header[:], payload...))
+		wire := &failedDirectWriteConn{response: input}
+		conn := &refusingFrameConn{Conn: wire}
+		call, err := ReceiveFramed(context.Background(), conn, framingNeed, limit)
+		if call != nil || !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("call=%v err=%v", call, err)
+		}
+		if wire.reads != 1 || input.Len() != len(payload) || wire.writes != 0 || conn.binds.Load() != 0 || conn.closes.Load() != 1 {
+			t.Fatalf("oversize refusal used %d reads, left %d bytes, wrote %d times, bound %d times, closed %d times",
+				wire.reads, input.Len(), wire.writes, conn.binds.Load(), conn.closes.Load())
+		}
+	})
 }
 func TestFramedCancellation(t *testing.T) {
 	a, b := net.Pipe()

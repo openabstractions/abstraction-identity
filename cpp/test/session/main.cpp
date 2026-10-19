@@ -2,13 +2,16 @@
 // must use one physical connection and retain their individual frame bounds.
 #include <abstraction/ipc/client.h>
 #include <abstraction/ipc/frame.hpp>
+#include "../../src/local_stream.h"
 #include "../../src/session_test_hooks.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -589,9 +592,360 @@ bool run_real_early_linux(bool pooled, bool one_way) {
     return ok;
 }
 #endif
+using TimedClock = std::chrono::steady_clock;
+namespace stream_detail = abstraction::local_stream::detail;
+constexpr uint32_t timed_call_ms = 2000;
+constexpr auto timed_peer_budget = std::chrono::seconds(3);
+#ifdef _WIN32
+using TimedPeerHandle = HANDLE;
+#else
+using TimedPeerHandle = int;
+#endif
+
+struct TimedPeer {
+    TimedPeerHandle handle;
+    TimedClock::time_point deadline;
+
+    bool read(unsigned char* bytes, size_t length) const {
+        return transfer(bytes, length, false) == IO::complete;
+    }
+    bool write(const unsigned char* bytes, size_t length) const {
+        return transfer(const_cast<unsigned char*>(bytes), length, true) == IO::complete;
+    }
+    bool closed() const {
+        unsigned char byte;
+        return transfer(&byte, 1, false) == IO::closed;
+    }
+
+private:
+    enum class IO { complete, closed, failed };
+
+    IO transfer(unsigned char* bytes, size_t length, bool writing) const {
+        size_t used = 0;
+        while (used < length) {
+            if (TimedClock::now() >= deadline) return IO::failed;
+#ifdef _WIN32
+            DWORD moved = 0;
+            const auto count = static_cast<DWORD>(length - used);
+            const bool ok = writing
+                ? stream_detail::overlapped_io(&::WriteFile, handle, bytes + used, count, deadline, &moved, nullptr)
+                : stream_detail::overlapped_io(&::ReadFile, handle, bytes + used, count, deadline, &moved, nullptr);
+            if (!ok) {
+                const auto error = GetLastError();
+                if (!writing && !used && (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+                    error == ERROR_PIPE_NOT_CONNECTED)) return IO::closed;
+                return IO::failed;
+            }
+#else
+            if (!stream_detail::wait_ready(handle, writing ? POLLOUT : POLLIN, deadline, nullptr)) return IO::failed;
+            const auto moved = writing ? send(handle, bytes + used, length - used, stream_detail::kSendFlags)
+                : recv(handle, bytes + used, length - used, 0);
+            if (moved < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            if (moved == 0 && !writing && !used) return IO::closed;
+#endif
+            if (moved <= 0) return IO::failed;
+            used += static_cast<size_t>(moved);
+        }
+        return IO::complete;
+    }
+};
+
+enum class TimedCase { pooled, repeat, old_peer, no_capability, declined, single_peer, one_way,
+    direct, callback_error, oversized_frame, partial_write, full_write_error, no_budget, cancel_unbudgeted,
+    signed_configuration };
+
+uint32_t read_word(const TimedPeer& peer) {
+    unsigned char bytes[4];
+    if (!peer.read(bytes, 4)) return 0xffffffffu;
+    return (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) | (uint32_t(bytes[2]) << 8) | bytes[3];
+}
+
+bool write_word(const TimedPeer& peer, uint32_t word) {
+    const unsigned char bytes[] = {static_cast<unsigned char>(word >> 24), static_cast<unsigned char>(word >> 16),
+        static_cast<unsigned char>(word >> 8), static_cast<unsigned char>(word)};
+    return peer.write(bytes, 4);
+}
+
+bool timed_request(const TimedPeer& peer, bool session, bool rebuilt, std::string& body) {
+    const auto word = read_word(peer);
+    const auto length = word & 0x3fffffffu;
+    if (length > 128 || (word >> 30) != (session ? 2u : 0u)) return false;
+    body.resize(length);
+    if (!peer.read(reinterpret_cast<unsigned char*>(body.data()), length)) return false;
+    return rebuilt ? body.compare(0, 14, "{\"timeout_ms\":") == 0 : body == "one";
+}
+
+bool timed_echo(const TimedPeer& peer, const std::string& body, bool keep) {
+    if (!write_word(peer, (keep ? 0x80000000u : 0) | static_cast<uint32_t>(body.size())) ||
+        !peer.write(reinterpret_cast<const unsigned char*>(body.data()), body.size())) return false;
+    return keep || peer.closed();
+}
+
+bool timed_peer(const TimedPeer& peer, TimedCase scenario, int connection, oa_ipc_cancellation* cancellation) {
+    const bool old_plain = scenario == TimedCase::old_peer && (connection == 1 || connection == 2);
+    const bool direct = scenario == TimedCase::direct;
+    const bool one_way = scenario == TimedCase::one_way;
+    const auto first = read_word(peer);
+    uint32_t expected = 0xbfffffffu;
+    if (old_plain) expected = 0x80000003u;
+    if (direct) expected = 3;
+    if (one_way) expected = 0xc0000003u;
+    if (first != expected) return false;
+    if (scenario == TimedCase::old_peer && connection == 0) {
+        return write_word(peer, 0x80000000u) && peer.closed();
+    }
+    if (old_plain || direct || one_way) {
+        unsigned char original[3];
+        if ((!direct && !write_word(peer, 0x80000000u)) ||
+            !peer.read(original, 3) || std::memcmp(original, "one", 3)) return false;
+        return timed_echo(peer, one_way ? "" : "one", false);
+    }
+    auto answer = 0xa0000201u;
+    if (scenario == TimedCase::no_capability) answer = 0xa0000200u;
+    if (scenario == TimedCase::declined) answer = 0x20000001u;
+    if (scenario == TimedCase::single_peer) answer = 0x60000001u;
+    if (!write_word(peer, answer)) return false;
+    if (scenario == TimedCase::callback_error || scenario == TimedCase::oversized_frame) return peer.closed();
+    if (scenario == TimedCase::partial_write) {
+        const auto header = read_word(peer);
+        unsigned char prefix[2];
+        return (header >> 30) == 2 && (header & 0x3fffffffu) > 3 &&
+            peer.read(prefix, 2) && !std::memcmp(prefix, "{\"", 2) && peer.closed();
+    }
+    const bool session = scenario != TimedCase::declined && scenario != TimedCase::single_peer;
+    std::string body;
+    const bool rebuilt = scenario != TimedCase::no_capability && scenario != TimedCase::no_budget &&
+        scenario != TimedCase::cancel_unbudgeted;
+    if (!timed_request(peer, session, rebuilt, body)) return false;
+    if (scenario == TimedCase::cancel_unbudgeted) {
+        oa_ipc_cancellation_signal(cancellation);
+        return peer.closed();
+    }
+    if (scenario == TimedCase::full_write_error) return peer.closed();
+    if (scenario == TimedCase::repeat && connection == 0) {
+        // Cross at least one millisecond boundary within the same call.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return write_word(peer, 0xffffffffu) && peer.closed();
+    }
+    if (scenario == TimedCase::pooled) {
+        return timed_echo(peer, body, true) && timed_request(peer, true, true, body) && timed_echo(peer, body, false);
+    }
+    return timed_echo(peer, body, false);
+}
+
+struct RetimeRecord {
+    std::deque<std::string> frames;
+    std::vector<uint32_t> remainders;
+    oa_ipc_status failure = OA_IPC_OK;
+    bool oversized = false;
+};
+
+oa_ipc_status rebuild_test_frame(void* opaque, uint32_t remaining, const void** frame, size_t* length) {
+    auto& record = *static_cast<RetimeRecord*>(opaque);
+    record.remainders.push_back(remaining);
+    if (record.failure != OA_IPC_OK) return record.failure;
+    const auto& text = record.frames.emplace_back("{\"timeout_ms\":" + std::to_string(remaining) + "}");
+    *frame = text.data();
+    *length = record.oversized ? 0x3fffffffu : text.size();
+    return OA_IPC_OK;
+}
+
+TimedClock::time_point peer_memory_time;
+TimedClock::time_point test_peer_memory_time() { return peer_memory_time; }
+bool inject_timed_partial;
+
+oa_ipc_status timed_write_then_error(oa_ipc_connection* c, const unsigned char* bytes, size_t length, size_t* moved) {
+    const auto count = inject_timed_partial && length > 4 ? 6 : length;
+    const auto status = oa_ipc_write(c, bytes, count, moved);
+    return status == OA_IPC_OK && length > 4 ? OA_IPC_IO_ERROR : status;
+}
+
+#ifndef _WIN32
+bool timed_nonblocking(int fd) {
+    const auto flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+#endif
+
+bool signed_configured_budget(const std::string& endpoint) {
+    namespace ipc = abstraction::ipc;
+    const auto outside = static_cast<int64_t>(UINT32_MAX) + 1;
+    try {
+        ipc::FrameTransport too_large(endpoint, outside);
+        return false;
+    } catch (const ipc::FrameError& error) {
+        if (error.status != ipc::Status::InvalidArgument) return false;
+    }
+
+    auto expired = ipc::FrameTransport(endpoint, -1).with_sessions();
+    try {
+        expired.exchange_frame("one");
+        return false;
+    } catch (const ipc::FrameError& error) {
+        if (error.status != ipc::Status::Timeout) return false;
+    }
+
+    // The listener's first request must be this scoped call. It rejects a
+    // connection made by an expired configuration before this call begins.
+    auto scoped = expired.with_call_deadline(TimedClock::now() + std::chrono::milliseconds(timed_call_ms));
+    uint32_t remaining = 0;
+    std::string rebuilt;
+    try {
+        const auto reply = ipc::detail::GeneratedFrameCall::exchange(scoped, "one", [&](uint32_t ms, std::string& frame) {
+            remaining = ms;
+            rebuilt = "{\"timeout_ms\":" + std::to_string(ms) + "}";
+            frame = rebuilt;
+        });
+        return remaining > 0 && remaining < timed_call_ms && reply == rebuilt;
+    } catch (const ipc::FrameError&) {
+        return false;
+    }
+}
+
+bool run_timed_case(TimedCase scenario) {
+    oa_ipc_cancellation* signal = nullptr;
+    if (scenario == TimedCase::cancel_unbudgeted && oa_ipc_cancellation_create(&signal) != OA_IPC_OK)
+        return false;
+    std::unique_ptr<oa_ipc_cancellation, decltype(&oa_ipc_cancellation_release)> cancellation(signal, oa_ipc_cancellation_release);
+    const auto suffix = std::to_string(TimedClock::now().time_since_epoch().count()) +
+        "-" + std::to_string(static_cast<int>(scenario));
+#ifdef _WIN32
+    const std::string endpoint = "\\\\.\\pipe\\oa-ipc-timed-" + suffix;
+    const std::wstring wide(endpoint.begin(), endpoint.end());
+    const auto listener = CreateNamedPipeW(wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT,
+        1, 4096, 4096, 0, nullptr);
+    if (listener == INVALID_HANDLE_VALUE) return false;
+#else
+    const std::string endpoint = "/tmp/oa-ipc-timed-" + suffix;
+    const auto listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0) return false;
+    if (!timed_nonblocking(listener)) { close(listener); return false; }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, endpoint.c_str(), endpoint.size());
+    if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr)) { close(listener); return false; }
+    if (listen(listener, 1)) { close(listener); unlink(endpoint.c_str()); return false; }
+#endif
+    const int connections = scenario == TimedCase::old_peer ? 4 : scenario == TimedCase::repeat ? 2 : 1;
+    bool served = false;
+    const auto deadline = TimedClock::now() + timed_peer_budget;
+    std::thread server([&] {
+        for (int i = 0; i < connections; ++i) {
+#ifdef _WIN32
+            const auto connect = [](HANDLE pipe, void*, DWORD, DWORD*, OVERLAPPED* pending) {
+                return ConnectNamedPipe(pipe, pending) || GetLastError() == ERROR_PIPE_CONNECTED;
+            };
+            DWORD moved = 0;
+            if (!stream_detail::overlapped_io(connect, listener, nullptr, 0, deadline, &moved, nullptr)) return;
+            const bool ok = timed_peer({listener, deadline}, scenario, i, signal);
+            DisconnectNamedPipe(listener);
+#else
+            if (!stream_detail::wait_ready(listener, POLLIN, deadline, nullptr)) return;
+            const auto peer = accept(listener, nullptr, nullptr);
+            if (peer < 0) return;
+            stream_detail::suppress_sigpipe(peer);
+            const bool ok = timed_nonblocking(peer) && timed_peer({peer, deadline}, scenario, i, signal);
+            close(peer);
+#endif
+            if (!ok) return;
+        }
+        served = true;
+    });
+    peer_memory_time = TimedClock::now();
+    abstraction::ipc_internal::session_test_now = test_peer_memory_time;
+    if (scenario == TimedCase::partial_write || scenario == TimedCase::full_write_error) {
+        inject_timed_partial = scenario == TimedCase::partial_write;
+        abstraction::ipc_internal::session_test_write = timed_write_then_error;
+    }
+    RetimeRecord record;
+    if (scenario == TimedCase::callback_error) record.failure = OA_IPC_NO_MEMORY;
+    record.oversized = scenario == TimedCase::oversized_frame;
+    const bool signed_case = scenario == TimedCase::signed_configuration;
+    bool calls_ok = !signed_case || signed_configured_budget(endpoint);
+    const int calls = signed_case ? 0 : scenario == TimedCase::old_peer ? 3 : scenario == TimedCase::pooled ? 2 : 1;
+    for (int i = 0; i < calls && calls_ok; ++i) {
+        if (scenario == TimedCase::old_peer && i > 0) peer_memory_time += std::chrono::seconds(i == 1 ? 29 : 1);
+        const auto count_before = record.remainders.size();
+        const uint32_t flags = scenario == TimedCase::direct ? OA_IPC_CALL_SINGLE_EXCHANGE :
+            scenario == TimedCase::one_way ? OA_IPC_CALL_ONE_WAY : 0;
+        oa_ipc_reply* reply = nullptr;
+        size_t sent = 99, reply_size = 0;
+        const auto budget = scenario == TimedCase::no_budget || scenario == TimedCase::cancel_unbudgeted ?
+            OA_IPC_NO_BUDGET : timed_call_ms;
+        const auto status = oa_ipc_session_call_timed(endpoint.data(), endpoint.size(), budget, signal, nullptr,
+            "one", 3, 128, flags, rebuild_test_frame, &record, &reply, &sent);
+        const size_t count = record.remainders.size() - count_before;
+        const auto* bytes = oa_ipc_reply_data(reply, &reply_size);
+        const std::string result(bytes ? reinterpret_cast<const char*>(bytes) : "", reply_size);
+        const auto expected = count > 0 && !record.frames.empty() ? record.frames.back() : std::string("one");
+        const size_t expected_count = scenario == TimedCase::repeat ? 2 :
+            scenario == TimedCase::pooled || scenario == TimedCase::declined || scenario == TimedCase::single_peer ||
+            scenario == TimedCase::callback_error || scenario == TimedCase::oversized_frame ||
+            scenario == TimedCase::partial_write || scenario == TimedCase::full_write_error ||
+            (scenario == TimedCase::old_peer && i == 2) ? 1 : 0;
+        calls_ok = calls_ok && count == expected_count;
+        if (scenario == TimedCase::callback_error)
+            calls_ok = calls_ok && status == OA_IPC_NO_MEMORY && sent == 0 && !reply;
+        else if (scenario == TimedCase::cancel_unbudgeted)
+            calls_ok = calls_ok && status == OA_IPC_CANCELLED && !reply;
+        else if (scenario == TimedCase::oversized_frame)
+            calls_ok = calls_ok && status == OA_IPC_INVALID_ARGUMENT && sent == 0 && !reply;
+        else if (scenario == TimedCase::partial_write || scenario == TimedCase::full_write_error)
+            calls_ok = calls_ok && status == OA_IPC_IO_ERROR && !reply &&
+                sent == (scenario == TimedCase::partial_write ? 2 : expected.size());
+        else
+            calls_ok = calls_ok && status == OA_IPC_OK && sent == expected.size() &&
+                (flags == OA_IPC_CALL_ONE_WAY ? !reply : result == expected);
+        oa_ipc_reply_release(reply);
+    }
+    abstraction::ipc_internal::session_test_now = nullptr;
+    abstraction::ipc_internal::session_test_write = nullptr;
+    server.join();
+#ifdef _WIN32
+    CloseHandle(listener);
+#else
+    close(listener);
+    unlink(endpoint.c_str());
+#endif
+    for (auto remainder : record.remainders) calls_ok = calls_ok && remainder > 0 && remainder < timed_call_ms;
+    if (scenario == TimedCase::repeat && record.remainders.size() == 2)
+        calls_ok = calls_ok && record.remainders[1] < record.remainders[0];
+    if (!calls_ok || !served)
+        std::fprintf(stderr, "timed session case %d: calls %d, peer %d\n", static_cast<int>(scenario), calls_ok, served);
+    return calls_ok && served;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 5 && std::string(argv[1]) == "budget-vector") {
+        namespace ipc = abstraction::ipc;
+        auto client = ipc::FrameTransport(argv[2], static_cast<uint32_t>(std::stoul(argv[3]))).with_sessions();
+        const auto started = ipc::Clock::now();
+        if (std::string(argv[4]) != "none")
+            client = client.with_call_deadline(started + std::chrono::milliseconds(std::stoll(argv[4])));
+        try {
+            auto reply = ipc::detail::GeneratedFrameCall::exchange(client, "{}", [](uint32_t remaining, std::string& frame) {
+                frame = "{\"timeout_ms\":" + std::to_string(remaining) + "}";
+            });
+            std::printf("reply %s\n", reply.c_str());
+            return 0;
+        } catch (const ipc::FrameError& error) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(ipc::Clock::now() - started);
+            std::printf("error %d %lld\n", static_cast<int>(error.status), static_cast<long long>(elapsed.count()));
+            return 0;
+        }
+    }
+    if (argc != 1) return 1;
+    if (oa_ipc_version() != 1 || !(oa_ipc_features() & OA_IPC_FEATURE_CALLER_BUDGET)) return 1;
+    oa_ipc_connection* expired = nullptr;
+    if (oa_ipc_open("x", 1, 0, &expired) != OA_IPC_TIMEOUT || expired) return 1;
+    if (!(oa_ipc_features() & OA_IPC_FEATURE_TIMED_CALL)) return 1;
+    for (auto scenario : {TimedCase::pooled, TimedCase::repeat, TimedCase::old_peer, TimedCase::no_capability,
+            TimedCase::declined, TimedCase::single_peer, TimedCase::one_way, TimedCase::direct,
+            TimedCase::callback_error, TimedCase::oversized_frame, TimedCase::partial_write,
+            TimedCase::full_write_error, TimedCase::no_budget, TimedCase::cancel_unbudgeted, TimedCase::signed_configuration})
+        if (!run_timed_case(scenario)) return 1;
     if (!(oa_ipc_features() & OA_IPC_FEATURE_SINGLE_EXCHANGE)) return 1;
     if (!(oa_ipc_features() & OA_IPC_FEATURE_OPEN_FAILURE) || !initial_open_classification()) return 1;
     oa_ipc_reply* oversized_reply = nullptr;

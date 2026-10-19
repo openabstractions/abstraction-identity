@@ -62,7 +62,9 @@ func TestDotDotAfterALinkWalksFromTheTarget(t *testing.T) {
 // refused with ErrLink, for an identity open (Linux: O_PATH, which opens the
 // link itself) and for a read: the link's FileID is never the file's.
 func TestANameThatBecomesALinkWhileOpenedIsRefused(t *testing.T) {
-	dir := t.TempDir()
+	// The hook matches the walk's physical spelling; macOS's temporary
+	// folder lies below the /var link.
+	dir := physicalTempDir(t)
 	f := writeFile(t, filepath.Join(dir, "f.txt"), "x")
 	other := writeFile(t, filepath.Join(dir, "other.txt"), "y")
 	for _, opt := range []Options{{}, {Read: true}} {

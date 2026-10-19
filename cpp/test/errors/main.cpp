@@ -3,9 +3,19 @@
 #include <abstraction/ipc/client.h>
 static bool older_native = false;
 static uint32_t wrapper_features() { return older_native ? 0 : oa_ipc_features(); }
+static oa_ipc_status unexpected_timed_call(const char*, size_t, uint32_t, oa_ipc_cancellation*,
+        const oa_ipc_server_expectation*, const void*, size_t, uint32_t, uint32_t,
+        oa_ipc_retime_fn, void*, oa_ipc_reply**, size_t*) {
+    return OA_IPC_INTERNAL_ERROR;
+}
+#ifndef ABSTRACTION_IPC_DETAIL_LINK_TIMED
+#define ABSTRACTION_IPC_DETAIL_LINK_TIMED
+#endif
 #define oa_ipc_features wrapper_features
+#define oa_ipc_session_call_timed unexpected_timed_call
 #include <abstraction/ipc/frame.hpp>
 #undef oa_ipc_features
+#undef oa_ipc_session_call_timed
 #include <iostream>
 #include <stdexcept>
 #include <string>

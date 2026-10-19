@@ -46,6 +46,12 @@ typedef struct oa_xpc_identity {
     uint8_t message_code_valid;
     uint8_t connection_path_matches_message;
     uint8_t connection_principal_message_coherent;
+    /* ID-M6: the message's code proves a program (hardened runtime, library
+       validation, no debugger or dyld exceptions, and the requirement of the
+       static code at its path). Otherwise program_refusal names the failed
+       condition. */
+    uint8_t program_code;
+    const char *program_refusal;
 } oa_xpc_identity;
 
 const char *oa_xpc_error_text(oa_xpc_status status);
@@ -63,12 +69,41 @@ oa_xpc_status oa_xpc_listener_next(oa_xpc_listener *listener,
                                    oa_xpc_cancel *cancel,
                                    oa_xpc_request **out);
 void oa_xpc_listener_close(oa_xpc_listener *listener);
+
+/* Provider handoff (macOS ruling A4). A provider opens an anonymous listener
+   and hands its endpoint to the runtime's Mach service under a handoff id.
+   The provider then admits only its parent process under its own effective
+   user. The runtime accepts a handoff only for an id it expects and records
+   the sender's audit-token identity. A handoff client requires that sender to
+   be the expected program and user, then runs the ordinary bootstrap, which
+   checks the server again on every reply. */
+oa_xpc_status oa_xpc_listener_open_anonymous(size_t max_frame,
+                                             oa_xpc_listener **out);
+oa_xpc_status oa_xpc_listener_handoff(oa_xpc_listener *listener,
+                                      const char *service, const char *id,
+                                      uint64_t deadline_ns,
+                                      oa_xpc_cancel *cancel);
+oa_xpc_status oa_xpc_handoff_expect(const char *id, const char *program);
+oa_xpc_status oa_xpc_handoff_started(const char *id, int32_t pid);
+void oa_xpc_handoff_forget(const char *id);
+oa_xpc_status oa_xpc_client_open_handoff(const char *id,
+                                         const char *expected_program,
+                                         uint32_t expected_euid,
+                                         size_t max_reply,
+                                         uint64_t deadline_ns,
+                                         oa_xpc_cancel *cancel,
+                                         oa_xpc_client **out);
 void oa_xpc_listener_free(oa_xpc_listener *listener);
 
 oa_xpc_status oa_xpc_request_bytes(oa_xpc_request *request,
                                    const void **bytes, size_t *length);
 oa_xpc_status oa_xpc_request_identity(oa_xpc_request *request,
                                       oa_xpc_identity *identity);
+/* Checks the exact message's dynamic code against a code requirement string.
+   OA_XPC_OK with *status errSecSuccess means the requirement holds. */
+oa_xpc_status oa_xpc_request_check_requirement(oa_xpc_request *request,
+                                               const char *requirement,
+                                               int32_t *status);
 oa_xpc_status oa_xpc_request_reply(oa_xpc_request *request,
                                    const void *bytes, size_t length);
 oa_xpc_status oa_xpc_request_refuse_unmet_proof(oa_xpc_request *request,
@@ -112,6 +147,11 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *client,
                                  void **reply, size_t *reply_length,
                                  uint8_t *proof_attribute,
                                  uint8_t *proof_required);
+/* The pid of the bootstrap reply's coherent sender connection (ID-M3). */
+int32_t oa_xpc_client_server_pid(oa_xpc_client *client);
+/* From now on, refuse a call reply whose coherent sender pid is not the
+   bootstrap reply's (ID-M8). */
+void oa_xpc_client_pin_server(oa_xpc_client *client);
 void oa_xpc_client_close(oa_xpc_client *client);
 void oa_xpc_client_free(oa_xpc_client *client);
 void oa_xpc_bytes_free(void *bytes);

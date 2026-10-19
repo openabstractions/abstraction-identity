@@ -14,12 +14,13 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	api "github.com/openabstractions/abstraction-identity/go/abstraction/identity/api"
+	"github.com/openabstractions/abstraction-identity/go/peerclose"
 )
 
-// DefaultMaxFrame is abstraction-ipc IPC-F1's default maximum frame and
-// DefaultFrameTimeout IPC-D1's budget of a call that names none, both read
-// from identity.thrift's generated transport constants.
+// DefaultMaxFrame is abstraction-ipc IPC-F1's default maximum frame.
 const DefaultMaxFrame = uint32(api.IPCDefaultMaxFrame)
+
+// DefaultFrameTimeout is the receiver's fallback framing budget.
 const DefaultFrameTimeout = time.Duration(api.IPCDefaultCallBudgetMs) * time.Millisecond
 
 var ErrFrameTooLarge = errors.New("listen: frame exceeds limit")
@@ -201,8 +202,8 @@ func waitFrameEOF(r io.Reader) error {
 	return err
 }
 func frameContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout == 0 {
-		timeout = DefaultFrameTimeout
+	if _, hasDeadline := ctx.Deadline(); hasDeadline || timeout == 0 {
+		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, timeout)
 }
@@ -220,11 +221,12 @@ func frameError(ctx context.Context, err error) error {
 	return err
 }
 
-// FrameClient opens a fresh connection per call. Timeout spans all phases.
-// Zero-valued Timeout and MaxFrame use the safe defaults.
+// FrameClient exchanges framed calls. The call budget spans every phase.
 type FrameClient struct {
 	Endpoint string
-	Timeout  time.Duration
+	// Timeout applies when the call has no deadline. Zero leaves the call undated.
+	Timeout time.Duration
+	// MaxFrame uses the default frame size when zero.
 	MaxFrame uint32
 	// Server is independent caller-supplied trust evidence. Nil preserves the
 	// legacy unverified-server mode; endpoint selection alone proves no identity.
@@ -245,7 +247,7 @@ type FrameClient struct {
 
 // WithContext adapts generated context-free transport interfaces for one call.
 // The adapter retains ctx; create it per operation and keep the FrameClient for
-// reuse with fresh contexts. The earlier context/configured deadline wins.
+// reuse with fresh contexts. A deadline on ctx supplies the call budget.
 func (c FrameClient) WithContext(ctx context.Context) contextFrameClient {
 	return contextFrameClient{client: c, ctx: ctx}
 }
@@ -267,12 +269,21 @@ func (c contextFrameClient) ExchangeFrame(frame []byte) ([]byte, error) {
 	}
 	return c.client.ExchangeFrameContext(c.ctx, frame)
 }
+func (c contextFrameClient) ExchangeFrameTimed(frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, c.client.requestError(err, false)
+	}
+	return c.client.ExchangeFrameTimedContext(c.ctx, frame, timed)
+}
 
 func (c FrameClient) WriteFrame(frame []byte) error {
 	return c.WriteFrameContext(context.Background(), frame)
 }
 func (c FrameClient) ExchangeFrame(frame []byte) ([]byte, error) {
 	return c.ExchangeFrameContext(context.Background(), frame)
+}
+func (c FrameClient) ExchangeFrameTimed(frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	return c.ExchangeFrameTimedContext(context.Background(), frame, timed)
 }
 func (c FrameClient) connect(ctx context.Context) (net.Conn, func(), error) {
 	if c.Dialer != nil && c.Server != nil {
@@ -291,6 +302,10 @@ func (c FrameClient) connect(ctx context.Context) (net.Conn, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if c.Dialer != nil {
+		// An engine's inherited endpoint is AF_UNIX, whose close Windows can lose.
+		conn = peerclose.Watch(conn)
+	}
 	connectedAt := time.Now() // successful dial, after any activation/retry wait
 	deadline, _ := ctx.Deadline()
 	if err = conn.SetDeadline(deadline); err != nil {
@@ -307,6 +322,7 @@ func (c FrameClient) connect(ctx context.Context) (net.Conn, func(), error) {
 	return guard, func() { stop(); guard.Close() }, nil
 }
 func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) error {
+	c = c.withRoute()
 	if err := checkOutgoing(parent, frame); err != nil {
 		return err
 	}
@@ -324,7 +340,7 @@ func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) err
 		return frameError(ctx, err)
 	}
 	if c.sessions(len(frame)) {
-		_, err := c.sessionCall(ctx, frame, limit, true)
+		_, err := c.sessionCall(ctx, frame, limit, true, nil)
 		if !errors.Is(err, errNoSession) {
 			return frameError(ctx, err)
 		}
@@ -345,10 +361,23 @@ func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) err
 // sessions reports whether a call asks for a session: Sessions, the local
 // dialer, and an endpoint not known to refuse them.
 func (c FrameClient) sessions(length int) bool {
-	return c.Sessions && c.Dialer == nil && uint64(length) <= uint64(lengthMask) &&
+	return c.Sessions && c.Dialer == nil && uint64(length) < uint64(lengthMask) &&
 		!frames.isSingle(c.poolKey(), time.Now())
 }
 func (c FrameClient) ExchangeFrameContext(parent context.Context, frame []byte) ([]byte, error) {
+	return c.exchange(parent, frame, nil)
+}
+
+// ExchangeFrameTimedContext is ExchangeFrameContext for a generated client's
+// request. On a session whose server reads timeout_ms (IPC-S6), the frame
+// sent is timed's, built with the call's remaining milliseconds as it is
+// written; every other path sends frame.
+func (c FrameClient) ExchangeFrameTimedContext(parent context.Context, frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	return c.exchange(parent, frame, timed)
+}
+
+func (c FrameClient) exchange(parent context.Context, frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	c = c.withRoute()
 	if err := checkOutgoing(parent, frame); err != nil {
 		return nil, err
 	}
@@ -365,7 +394,7 @@ func (c FrameClient) ExchangeFrameContext(parent context.Context, frame []byte) 
 		return reply, frameError(ctx, err)
 	}
 	if c.sessions(len(frame)) {
-		reply, err := c.sessionCall(ctx, frame, limit, false)
+		reply, err := c.sessionCall(ctx, frame, limit, false, timed)
 		if !errors.Is(err, errNoSession) {
 			return reply, frameError(ctx, err)
 		}
@@ -404,6 +433,8 @@ type FramedCall struct {
 	waitCtx       context.Context
 	waitCancel    context.CancelFunc
 	watchStopping atomic.Bool
+	park          *parkedFramedCall
+	receivedAt    time.Time
 }
 
 // WaitContext ends when the caller closes, sends unexpected trailing bytes,
@@ -414,34 +445,63 @@ type FramedCall struct {
 func (k *FramedCall) WaitContext() context.Context {
 	k.watchOnce.Do(func() {
 		k.initWait()
-		k.watchDone = make(chan struct{})
-		go func() {
-			if k.message != nil {
-				select {
-				case <-k.message.done:
-				case <-k.ctx.Done():
-				}
-				k.waitCancel()
-			} else {
-				k.watchErr = waitFrameEOF(k.conn)
-				if !k.watchStopping.Load() || !os.IsTimeout(k.watchErr) {
-					k.waitCancel()
-				}
-			}
-			close(k.watchDone)
-		}()
+		k.startWaitWatch()
 	})
 	return k.waitCtx
 }
 
-func (k *FramedCall) initWait() { k.waitCtx, k.waitCancel = context.WithCancel(k.ctx) }
+func (k *FramedCall) startWaitWatch() {
+	k.watchDone = make(chan struct{})
+	go func() {
+		if k.message != nil {
+			select {
+			case <-k.message.done:
+			case <-k.ctx.Done():
+			}
+			k.waitCancel()
+		} else {
+			if k.park != nil {
+				k.watchErr = waitParkedPeer(k.conn)
+			} else {
+				k.watchErr = waitFrameEOF(k.conn)
+			}
+			if !k.watchStopping.Load() || !os.IsTimeout(k.watchErr) {
+				k.waitCancel()
+			}
+		}
+		close(k.watchDone)
+	}()
+}
+
+// SessionDone closes when the authenticated physical session ends. It is nil
+// for a single-exchange call. A reply ends this call's WaitContext while the
+// physical session remains available for later calls.
+func (k *FramedCall) SessionDone() <-chan struct{} {
+	if k != nil {
+		if c, ok := k.conn.(*sessionCall); ok {
+			return c.s.done
+		}
+	}
+	return nil
+}
+
+func (k *FramedCall) initWait() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.waitCtx, k.waitCancel = context.WithCancel(k.ctx)
+}
 
 // End the observation phase before writing the reply. Go's Windows os.File
 // shares pipe offset bookkeeping across Read and Write, so a pending EOF read
 // must finish before reply I/O starts. Existing deadline cancellation supplies
 // the barrier; the original call deadline is restored before the write.
 func (k *FramedCall) finishWatching() error {
-	k.watchOnce.Do(k.initWait)
+	k.watchOnce.Do(func() {
+		k.initWait()
+		if k.park != nil {
+			k.startWaitWatch()
+		}
+	})
 	if k.message != nil {
 		return k.ctx.Err()
 	}
@@ -461,9 +521,11 @@ func (k *FramedCall) finishWatching() error {
 		return err
 	}
 	<-k.watchDone
-	deadline, _ := k.ctx.Deadline()
-	if err := d.SetDeadline(deadline); err != nil {
-		return err
+	if k.park == nil {
+		deadline, _ := k.ctx.Deadline()
+		if err := d.SetDeadline(deadline); err != nil {
+			return err
+		}
 	}
 	if os.IsTimeout(k.watchErr) {
 		return k.ctx.Err()
@@ -483,7 +545,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	k := &FramedCall{conn: c, ctx: ctx, cancel: cancel, limit: frameLimit(maxFrame)}
 	// Close and binding checks serialize: Unix Conn.Close also releases binding.
 	k.mu.Lock()
-	k.stop = context.AfterFunc(ctx, k.abort)
+	k.stop = context.AfterFunc(ctx, func() { k.abort(nil) })
 	k.mu.Unlock()
 	canRefuse := false
 	fail := func(err error) (*FramedCall, error) {
@@ -567,7 +629,19 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	canRefuse = true
 	n := binary.BigEndian.Uint32(h[:])
-	if n&sessionFlag != 0 && n != sessionClosing {
+	if n == sessionHello {
+		// A hello to a connection served once: say so, with no capabilities,
+		// and read the one exchange's plain header (IPC-S6).
+		if err := writeUint32(c, sessionUnsupported|helloAnswered); err != nil {
+			return fail(err)
+		}
+		if _, err := io.ReadFull(c, h[:]); err != nil {
+			return fail(err)
+		}
+		if n = binary.BigEndian.Uint32(h[:]); n&sessionFlag != 0 {
+			return fail(ErrSessionProtocol)
+		}
+	} else if n&sessionFlag != 0 && n != sessionClosing {
 		// A session request to a connection served once: say so, and serve
 		// this one exchange (FRAMING.md "Sessions").
 		if err := writeUint32(c, sessionUnsupported); err != nil {
@@ -600,10 +674,16 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	if err != nil {
 		return fail(err)
 	}
+	k.receivedAt = time.Now()
 	// A session may cross its binding-age limit between the final Read and
 	// admission of the decoded frame. Refuse that request before dispatch.
 	if current, ok := c.(interface{ requestValid() error }); ok {
 		if err := current.requestValid(); err != nil {
+			return fail(err)
+		}
+	}
+	if k.linuxUnixPeer() {
+		if err := k.Recheck(); err != nil {
 			return fail(err)
 		}
 	}
@@ -612,6 +692,13 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	k.Frame = frame
 	return k, nil
+}
+
+// Read the transport from Identity's original capture so replay and session
+// wrappers cannot change the rule for the physical connection.
+func (k *FramedCall) linuxUnixPeer() bool {
+	peer := k.binding.Captured()
+	return peer.Platform == "linux" && peer.Transport == "unix"
 }
 
 // Peer returns the typed identity after the binding's recheck, serialized with
@@ -674,7 +761,10 @@ func (k *FramedCall) Reply(frame []byte) error {
 			k.replyErr = frameError(k.ctx, err)
 			return
 		}
-		if err := k.Recheck(); err != nil {
+		// The complete frame passed its connection check before admission.
+		// An exited Linux AF_UNIX peer can receive that frame's reply on a
+		// still-open socket. Every later frame is checked independently.
+		if err := k.Recheck(); err != nil && !(k.linuxUnixPeer() && errors.Is(err, identity.ErrPeerGone)) {
 			k.replyErr = err
 			return
 		}
@@ -682,6 +772,8 @@ func (k *FramedCall) Reply(frame []byte) error {
 			k.replyErr = ErrFrameTooLarge
 		} else if k.message != nil {
 			k.replyErr = k.message.reply(k.ctx, frame)
+		} else if k.park != nil {
+			k.replyErr = k.writeParkedReply(frame)
 		} else {
 			k.replyErr = writeFrame(k.conn, frame, k.limit)
 			if k.replyErr == nil {
@@ -696,10 +788,17 @@ func (k *FramedCall) Reply(frame []byte) error {
 // abort ends a cancelled call's I/O. A connection that holds a listener slot
 // (a session exchange) keeps that slot until the handler's own Close, so a
 // cancelled call cannot free capacity while its handler still runs (IPC-A11).
-func (k *FramedCall) abort() {
+func (k *FramedCall) abort(owner *parkedFramedCall) {
 	k.mu.Lock()
+	if k.closed || owner != k.park {
+		k.mu.Unlock()
+		return
+	}
+	if owner != nil {
+		owner.interruptIO()
+	}
 	a, ok := k.conn.(interface{ abort() })
-	if !ok || k.closed {
+	if !ok {
 		k.mu.Unlock()
 		//unchecked: best-effort teardown triggered by context cancellation, no caller left to report a close failure to
 		k.Close()
@@ -716,6 +815,9 @@ func (k *FramedCall) Close() error {
 		return nil
 	}
 	k.closed = true
+	if k.park != nil {
+		k.park.interruptIO()
+	}
 	if k.stop != nil {
 		k.stop()
 	}

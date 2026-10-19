@@ -1,8 +1,10 @@
 package identity
 
 import (
+	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +31,7 @@ func (p *retainFixturePin) recheck() error {
 	return nil
 }
 func (p *retainFixturePin) alive() (bool, error)           { return p.process.live.Load(), nil }
+func (p *retainFixturePin) retainedAlive() (bool, error)   { return p.alive() }
 func (p *retainFixturePin) release() error                 { p.process.closed.Add(1); return nil }
 func (p *retainFixturePin) retainProcess() (binder, error) { return &retainFixturePin{p.process}, nil }
 
@@ -126,5 +129,93 @@ func TestRetainProcessConcurrentClose(t *testing.T) {
 	wg.Wait()
 	if p.closed.Load() != 33 {
 		t.Fatalf("released %d pins, want 33", p.closed.Load())
+	}
+}
+
+type heldLivenessProbe struct {
+	unsupportedRetainFixture
+	entered, finish chan struct{}
+}
+
+func (p *heldLivenessProbe) retainedAlive() (bool, error) {
+	close(p.entered)
+	<-p.finish
+	return true, nil
+}
+
+func TestRetainedLivenessBorrowsWithoutTheBindingLock(t *testing.T) {
+	const fixtureBudget = 4 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), fixtureBudget)
+	defer cancel()
+	pin := &heldLivenessProbe{entered: make(chan struct{}), finish: make(chan struct{})}
+	state := &bindingState{inner: pin, retained: newRetainedLiveness(pin)}
+	finished := false
+	defer func() {
+		if !finished {
+			close(pin.finish)
+		}
+	}()
+	binding := &Binding{inner: state}
+	answer := make(chan error, 1)
+	state.mu.Lock()
+	go func() {
+		live, err := binding.Alive()
+		if live {
+			err = errors.New("retired query returned a live result")
+		}
+		answer <- err
+	}()
+	select {
+	case <-pin.entered:
+		state.mu.Unlock()
+	case <-ctx.Done():
+		state.mu.Unlock()
+		t.Fatal("retained query waited for the binding lock")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- binding.Close() }()
+	for state.retained.active.Load()&retiredProbe == 0 && ctx.Err() == nil {
+		runtime.Gosched()
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Close did not retire the probe")
+	}
+	if state.retained.borrow() {
+		state.retained.leave()
+		t.Fatal("retirement admitted another borrow while draining")
+	}
+	for range 8 {
+		if live, err := binding.Alive(); live || !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("query during Close answered %t, %v", live, err)
+		}
+	}
+	if active := state.retained.active.Load(); active != retiredProbe+1 {
+		t.Fatalf("retirement is draining %d admitted queries, want one", active-retiredProbe)
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("Close released the handle while queried: %v", err)
+	default:
+	}
+	close(pin.finish)
+	finished = true
+	select {
+	case err := <-answer:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("retired query returned %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("retained query did not finish")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Close did not drain the retained query")
+	}
+	if live, err := binding.Alive(); live || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed pin answered %t, %v", live, err)
 	}
 }

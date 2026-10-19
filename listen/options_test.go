@@ -22,7 +22,7 @@ func TestFrameClientDefaultsRetainOptions(t *testing.T) {
 		t.Fatal("dialer lost")
 	}
 	defaults := (FrameClient{}).WithDefaults(time.Second, 123)
-	if defaults.Timeout != time.Second || defaults.MaxFrame != 123 || defaults.Server != nil {
+	if defaults.Timeout != 0 || defaults.MaxFrame != 123 || defaults.Server != nil {
 		t.Fatal(defaults)
 	}
 }

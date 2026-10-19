@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -207,5 +208,86 @@ func TestSignedSharedInterpreterFileRetriesAFailedRead(t *testing.T) {
 	}
 	if !signedSharedInterpreterFile(program) || reads != 2 {
 		t.Fatalf("a successful read is not remembered: reads=%d", reads)
+	}
+}
+
+// Ruling 40 (2026-11-24) and its second addendum: the reviewed list's second
+// section holds the shared command-line clients a script drives, curl and
+// wget. ScriptHostProgram reads both sections, by signed original name on
+// Windows and by file name everywhere; SharedInterpreterProgram and the
+// signed-name and file-name lookups of TD83 read the interpreters alone.
+func TestScriptHostProgramCoversBothSections(t *testing.T) {
+	for _, name := range []string{"curl.exe", "CURL.EXE", "wget.exe", "Wget.exe"} {
+		if SharedInterpreterName(name) {
+			t.Errorf("%s is a client, not an interpreter", name)
+		}
+		if !sharedClientName(name) || !scriptHostName(name) {
+			t.Errorf("%s must be on the client section", name)
+		}
+	}
+	for name := range sharedClientNames {
+		if !sharedClientFileName(name) {
+			t.Errorf("%s is a signed shared client but not one by file name", name)
+		}
+	}
+	for program, host := range map[string]bool{
+		`C:\Windows\System32\curl.exe`: true, `C:\tools\wget.exe`: true, "/usr/bin/curl": true,
+		"/opt/homebrew/bin/wget": true, "/usr/bin/wget2": true, `C:\Python312\python.exe`: true, "/usr/bin/python3.12": true,
+		"/usr/bin/curl-config": false, `C:\tools\curlie.exe`: false, `C:\Windows\notepad.exe`: false, "": false,
+	} {
+		if got := ScriptHostProgram(program, Code{}); got != host {
+			t.Errorf("ScriptHostProgram(%q) = %t, want %t", program, got, host)
+		}
+		client := host && (strings.Contains(program, "curl") || strings.Contains(program, "wget"))
+		if got := SharedInterpreterProgram(program, Code{}); got != (host && !client) {
+			t.Errorf("SharedInterpreterProgram(%q) = %t, want %t", program, got, host && !client)
+		}
+		if got := SharedInterpreterFileName(program); got != (host && !client) {
+			t.Errorf("SharedInterpreterFileName(%q) = %t, want %t", program, got, host && !client)
+		}
+	}
+	// A renamed copy is named by its trusted signed original name, and an
+	// untrusted name is no evidence.
+	renamed := `C:\tools\fetch.exe`
+	for _, name := range []string{"curl.exe", "wget.exe", "python.exe", "PYTHON.EXE"} {
+		if !ScriptHostProgram(renamed, Code{Trusted: true, OriginalName: name}) {
+			t.Errorf("a renamed %s is not a script host", name)
+		}
+		if ScriptHostProgram(renamed, Code{OriginalName: name}) {
+			t.Errorf("an untrusted %s name made a script host", name)
+		}
+	}
+	if SharedInterpreterProgram(renamed, Code{Trusted: true, OriginalName: "curl.exe"}) {
+		t.Error("a renamed curl.exe reads as a shared interpreter")
+	}
+	if !SharedInterpreterProgram(renamed, Code{Trusted: true, OriginalName: "python.exe"}) {
+		t.Error("a renamed python.exe is not a shared interpreter")
+	}
+}
+
+// Ruling 40's second addendum: a packaged python.exe is a script host by its
+// signed original name whatever its family is called, as the reviewed
+// Microsoft Store family is by its name; a packaged image named as Bun is
+// its application's own.
+func TestPackagedScriptHostBySignedName(t *testing.T) {
+	store := PackagedProgramPrefix + "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0"
+	other := PackagedProgramPrefix + "Contoso.Tools_1234567890abc"
+	for _, c := range []struct {
+		program string
+		code    Code
+		want    bool
+	}{
+		{store, Code{}, true},
+		{store, Code{Trusted: true, OriginalName: "python.exe"}, true},
+		{other, Code{Trusted: true, OriginalName: "python.exe"}, true},
+		{other, Code{Trusted: true, OriginalName: "curl.exe"}, true},
+		{other, Code{OriginalName: "python.exe"}, false},
+		{other, Code{Trusted: true, OriginalName: "bun.exe"}, false},
+		{other, Code{Trusted: true, OriginalName: "contoso.exe"}, false},
+		{other, Code{}, false},
+	} {
+		if got := ScriptHostProgram(c.program, c.code); got != c.want {
+			t.Errorf("ScriptHostProgram(%s, %+v) = %t, want %t", c.program, c.code, got, c.want)
+		}
 	}
 }

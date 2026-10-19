@@ -15,3 +15,10 @@ func TestVerifyFileIsUnimplementedOffWindows(t *testing.T) {
 		t.Fatalf("VerifyFile = %+v %v %v", code, proof, err)
 	}
 }
+
+func TestVerifyHeldFilePublisherIsUnimplementedOffWindows(t *testing.T) {
+	code, proof, key, err := VerifyHeldFilePublisher(nil, nil)
+	if !errors.Is(err, ErrUnimplemented) || proof != ProofNone || code != (Code{}) || key != "" {
+		t.Fatalf("VerifyHeldFilePublisher = %+v %v %q %v", code, proof, key, err)
+	}
+}

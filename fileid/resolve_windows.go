@@ -23,8 +23,9 @@ import (
 // symbolic link) is read and its target checked with localPath before the
 // walk goes on from the target: a link to a share is refused before the
 // share is contacted, and a link to a network drive letter likewise. Every
-// open carries an identification-level security quality of service and
-// FILE_OPEN_NO_RECALL. The walk keeps no answer from RedirectionGuard,
+// open carries an identification-level security quality of service. A
+// metadata-only open also carries FILE_OPEN_NO_RECALL. The walk keeps no
+// answer from RedirectionGuard,
 // which a process opts into and whose earliest documented build is Windows
 // 11 22H2 (W0-07(s) fact 4, research/release-0.8.0/probes/w0-07s-path-facts.md):
 // it reads each link itself on every build.
@@ -91,15 +92,11 @@ func ntCreate(parent windows.Handle, name string, access, disposition, options u
 		Attributes:    windows.OBJ_CASE_INSENSITIVE,
 		SecurityQoS:   &qos,
 	}
-	if access&windows.FILE_READ_DATA == 0 {
-		// An open that reads no data recalls nothing from remote storage.
-		options |= fileOpenNoRecall
-	}
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
 	err = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &oa, &iosb, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, disposition,
-		options|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT, 0, 0)
+		ntCreateNameOptions(name, access, options), 0, 0)
 	if err != nil {
 		var st windows.NTStatus
 		if errors.As(err, &st) {
@@ -108,6 +105,27 @@ func ntCreate(parent windows.Handle, name string, access, disposition, options u
 		return 0, err
 	}
 	return h, nil
+}
+
+// ntCreateNameOptions is ntCreateOptions for one native name. An empty name
+// reopens the held object itself. NtCreateFile refuses a directory reopen
+// that carries FILE_OPEN_NO_RECALL with STATUS_INVALID_PARAMETER (Windows
+// 10.0.26300; a file reopen accepts it). The directory is already open, and
+// its metadata open reads no data, so nothing is recalled.
+func ntCreateNameOptions(name string, access, options uint32) uint32 {
+	options = ntCreateOptions(access, options)
+	if name == "" && options&windows.FILE_DIRECTORY_FILE != 0 {
+		options &^= fileOpenNoRecall
+	}
+	return options
+}
+
+func ntCreateOptions(access, options uint32) uint32 {
+	if access&windows.FILE_READ_DATA == 0 {
+		// An open that reads no data recalls nothing from remote storage.
+		options |= fileOpenNoRecall
+	}
+	return options | windows.FILE_SYNCHRONOUS_IO_NONALERT | windows.FILE_OPEN_FOR_BACKUP_INTENT
 }
 
 // openVolumeRoot opens a drive root such as `C:\`, or a volume GUID root

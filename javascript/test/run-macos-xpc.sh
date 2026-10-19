@@ -63,7 +63,7 @@ CAFFEINATE_PID=$!
 "$CMAKE" --install "$WORK/cpp" --config Release
 
 (cd "$IDENTITY_DIR" && "$GO" build -o "$SERVER" ./listen/testdata/xpcserver)
-codesign --force --sign - "$SERVER" >/dev/null
+codesign --force --sign - --options runtime,library "$SERVER" >/dev/null
 
 cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

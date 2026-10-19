@@ -5,6 +5,7 @@ package fileid
 import (
 	"context"
 	"errors"
+	"os"
 )
 
 var errNoWalk = errors.New("fileid: no file identity walk on this platform")
@@ -24,3 +25,8 @@ func createExclusive(Handle, string) (Handle, error) { return Handle{}, errNoWal
 func leafName(Handle, string) (string, bool, error) { return "", false, errNoWalk }
 
 func openByID(context.Context, StoredFileID) (FileID, bool) { return FileID{}, false }
+
+func localHandle(context.Context, Handle) error { return errNoWalk }
+
+// FromFile has no descriptor walk on this platform.
+func FromFile(context.Context, *os.File) (Handle, error) { return Handle{}, errNoWalk }

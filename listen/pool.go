@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"sync"
 	"syscall"
@@ -33,6 +32,9 @@ type framePool struct {
 	mu     sync.Mutex
 	idle   map[string][]pooled
 	single map[string]time.Time
+	// plain holds endpoints that answered a session hello as an older
+	// server does, until when they are opened with the plain header.
+	plain map[string]time.Time
 }
 
 type pooled struct {
@@ -40,14 +42,14 @@ type pooled struct {
 	since time.Time
 }
 
-var frames = &framePool{idle: map[string][]pooled{}, single: map[string]time.Time{}}
+var frames = &framePool{idle: map[string][]pooled{}, single: map[string]time.Time{}, plain: map[string]time.Time{}}
 
 func (c FrameClient) poolKey() string {
 	key := c.Endpoint
 	if s := c.Server; s != nil {
 		key += "\x00" + s.Principal.Kind + "\x00" + s.Principal.SID + "\x00" + strconv.Itoa(s.Principal.UID) + "\x00" + s.Program
 		if s.Process != nil {
-			key += "\x00" + strconv.Itoa(s.Process.PID) + "\x00" + s.Process.StartTime.String()
+			key += "\x00" + strconv.Itoa(s.Process.PID) + "\x00" + s.Process.StartTime.String() + "\x00" + strconv.FormatUint(uint64(s.Process.Generation), 10)
 		}
 	}
 	return key
@@ -62,6 +64,25 @@ func (p *framePool) isSingle(key string, now time.Time) bool {
 		return false
 	}
 	return ok
+}
+
+// isPlain reports whether key answered a session hello as an older server
+// does within singleMemory.
+func (p *framePool) isPlain(key string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until, ok := p.plain[key]
+	if ok && now.After(until) {
+		delete(p.plain, key)
+		return false
+	}
+	return ok
+}
+
+func (p *framePool) markPlain(key string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.plain[key] = now.Add(singleMemory)
 }
 
 func (p *framePool) markSingle(key string, now time.Time) {
@@ -171,13 +192,50 @@ func writeFreshSessionHeader(ctx context.Context, conn io.ReadWriter, flags uint
 // session request: nothing was sent that it could act on.
 var errNoSession = errors.New("listen: the endpoint does not serve sessions")
 
-// sessionCall makes one exchange (or one one-way write) through the pool.
-func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32, oneWay bool) ([]byte, error) {
-	key := c.poolKey()
+// A legacy local receiver may close without acknowledging the session hello.
+// Partial replies, lost server proof and expired callers carry their own errors.
+func helloClosedBeforeReply(ctx context.Context, bytesRead int, err error) bool {
+	if bytesRead != 0 || ctx.Err() != nil || errors.Is(err, ErrServerUntrusted) {
+		return false
+	}
+	return errors.Is(err, io.EOF) || writeSignalsClosedPeer(err)
+}
+
+// timedFrame is the frame a call sends on a connection whose server answered
+// capabilities: timed's frame with the call's remaining milliseconds when the
+// server reads timeout_ms (IPC-S6) and the call has a budget, otherwise frame.
+func timedFrame(ctx context.Context, frame []byte, timed func(int64) ([]byte, error), capabilities uint32, limit uint32) ([]byte, error) {
+	deadline, hasDeadline := ctx.Deadline()
+	if timed == nil || capabilities&CapabilityTimeout == 0 || !hasDeadline {
+		return frame, nil
+	}
+	remaining := max(time.Until(deadline).Milliseconds(), 0)
+	out, err := timed(remaining)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(out)) > uint64(limit) || uint64(len(out)) >= uint64(lengthMask) {
+		// The member would carry the frame over its bound: the call goes
+		// without it, under the server's own budget.
+		return frame, nil
+	}
+	return out, nil
+}
+
+// sessionFlags is a session request header for frame.
+func sessionFlags(frame []byte, oneWay bool) uint32 {
 	flags := sessionFlag | uint32(len(frame))
 	if oneWay {
 		flags |= oneWayFlag
 	}
+	return flags
+}
+
+// sessionCall makes one exchange (or one one-way write) through the pool.
+// timed, when set, rebuilds the frame with the call's remaining time for a
+// server that reads timeout_ms; a new connection then opens with the hello.
+func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32, oneWay bool, timed func(int64) ([]byte, error)) ([]byte, error) {
+	key := c.poolKey()
 	for attempt := 0; attempt < sessionAttempts; attempt++ {
 		conn := frames.take(key, time.Now())
 		fresh := conn == nil
@@ -187,6 +245,17 @@ func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32
 				return nil, err
 			}
 		}
+		hello := fresh && timed != nil && !frames.isPlain(key, time.Now())
+		send := frame
+		if !fresh {
+			var err error
+			if send, err = timedFrame(ctx, frame, timed, conn.capabilities, limit); err != nil {
+				//unchecked: best-effort return to the pool is skipped; the connection carried nothing of this call
+				conn.Close()
+				return nil, err
+			}
+		}
+		flags := sessionFlags(send, oneWay)
 		stop, err := conn.use(ctx)
 		if err != nil {
 			//unchecked: best-effort cleanup on an error path that already returns the conn.use failure
@@ -202,7 +271,73 @@ func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32
 			//unchecked: best-effort close of a connection not returned to the pool; callers already report the exchange's own error
 			conn.Close()
 		}
-		if fresh {
+		if hello {
+			if err := writeFreshSessionHeader(ctx, conn, sessionHello); err != nil {
+				finish()
+				return nil, err
+			}
+			ack, n, err := readUint32(conn)
+			switch {
+			case err == nil && ack == proofRefusalHeader:
+				refusal := readProofRefusal(conn)
+				finish()
+				return nil, refusal
+			case helloClosedBeforeReply(ctx, n, err):
+				finish()
+				return nil, errNoSession
+			case err != nil:
+				finish()
+				return nil, err
+			case ack == sessionClosing:
+				finish()
+				continue
+			case ack == sessionAccept, ack == sessionDecline, ack == sessionUnsupported:
+				// A server that predates the hello read it as a request of the
+				// ceiling length, which it refuses without dispatching; this
+				// connection carries nothing more. Open a plain session.
+				frames.markPlain(key, time.Now())
+				finish()
+				attempt--
+				continue
+			case ack&helloAnswered == 0 || ack&oneWayFlag != 0 && ack&sessionFlag != 0:
+				finish()
+				return nil, ErrSessionProtocol
+			}
+			capabilities := ack & capabilityMask
+			var err2 error
+			if send, err2 = timedFrame(ctx, frame, timed, capabilities, limit); err2 != nil {
+				finish()
+				return nil, err2
+			}
+			flags = sessionFlags(send, oneWay)
+			if ack&sessionFlag == 0 {
+				// Declined for now, or served once: this call is one plain
+				// exchange on this connection.
+				if ack&oneWayFlag != 0 {
+					frames.markSingle(key, time.Now())
+				}
+				if err := writeFrame(conn, send, limit); err != nil {
+					err = refusalAfterWriteError(ctx, conn, err, false)
+					finish()
+					return nil, err
+				}
+				var reply []byte
+				var err error
+				if oneWay {
+					err = waitFrameEOF(conn)
+				} else {
+					reply, err = readFrame(conn, limit)
+				}
+				finish()
+				return reply, err
+			}
+			conn.capabilities = capabilities
+			if _, err := writeHeadedCount(conn, flags, send); err != nil {
+				err = refusalAfterWriteError(ctx, conn, err, false)
+				finish()
+				return nil, err
+			}
+		} else if fresh {
 			if err := writeFreshSessionHeader(ctx, conn, flags); err != nil {
 				finish()
 				return nil, err
@@ -213,7 +348,7 @@ func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32
 				refusal := readProofRefusal(conn)
 				finish()
 				return nil, refusal
-			case err != nil && n == 0 && ctx.Err() == nil && !os.IsTimeout(err):
+			case helloClosedBeforeReply(ctx, n, err):
 				finish()
 				return nil, errNoSession
 			case err != nil:
@@ -226,19 +361,19 @@ func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32
 				if ack == sessionUnsupported {
 					frames.markSingle(key, time.Now())
 				}
-				reply, err := singleOnSession(ctx, conn, frame, limit, oneWay)
+				reply, err := singleOnSession(ctx, conn, send, limit, oneWay)
 				finish()
 				return reply, err
 			case ack != sessionAccept:
 				finish()
 				return nil, ErrSessionProtocol
 			}
-			if err := writeAll(conn, frame); err != nil {
+			if err := writeAll(conn, send); err != nil {
 				err = refusalAfterWriteError(ctx, conn, err, false)
 				finish()
 				return nil, err
 			}
-		} else if _, err := writeHeadedCount(conn, flags, frame); err != nil {
+		} else if _, err := writeHeadedCount(conn, flags, send); err != nil {
 			// The header may have reached a receiver that sent a terminal
 			// refusal. A failed write never authorizes replay of this call.
 			err = refusalAfterWriteError(ctx, conn, err, false)

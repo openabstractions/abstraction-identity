@@ -54,7 +54,7 @@ static int activation_child_fixture(int argc,char** argv){
         char output[4096]{};
         for(;;)if(!::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE),output,sizeof output,&moved,nullptr))return 26;
     }
-    return mode==L"upgrade"?3:mode==L"refused"?4:0;
+    return mode==L"upgrade"?1:mode==L"refused"?3:0;
 }
 static void windows_activation_children(){
     using namespace abstraction;
@@ -122,7 +122,7 @@ static void windows_activation_children(){
         require(local_stream::Clock::now()-start<std::chrono::seconds(3),"owned child did not extend budget");
         if(bounded)require(result==OA_IPC_TIMEOUT,"stall/flood bounded deadline");
         else if(!wcscmp(mode,L"cancel"))require(result==OA_IPC_CANCELLED,"owned child cancellation");
-        else require(result==OA_IPC_OK&&code==(!wcscmp(mode,L"upgrade")?3:!wcscmp(mode,L"refused")?4:0),"owned child exit status");
+        else require(result==OA_IPC_OK&&code==(!wcscmp(mode,L"upgrade")?1:!wcscmp(mode,L"refused")?3:0),"owned child exit status");
         HANDLE file=::CreateFileW(pidfile.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         require(file!=INVALID_HANDLE_VALUE,"child identity receipt");ActivationChildIdentity identity{};DWORD moved=0;
         const bool read=::ReadFile(file,&identity,sizeof identity,&moved,nullptr)&&moved==sizeof identity;::CloseHandle(file);require(read,"child receipt bytes");
@@ -163,10 +163,13 @@ struct ActivationFixture {
     bool unchanged(const Held&,const std::string&){return stable;}
     oa_ipc_status absent(bool& value){++probes;value=!present;if(cancel_on_probe)cancel_on_probe->signal();return OA_IPC_OK;}
     oa_ipc_status run(const Held&,const std::string& program,const std::vector<std::string>& args,
-        abstraction::local_stream::Deadline,abstraction::local_stream::Cancellation*,int& result) {
+        abstraction::local_stream::Deadline deadline,abstraction::local_stream::Cancellation*,int& result) {
         ++runs;require(program==identity.program,"activation executable changed");
-        require(args.size()==3&&args[0]=="start"&&args[1]=="--timeout"&&args[2].size()>2&&
-            args[2].substr(args[2].size()-2)=="ms","activation fixed arguments");
+        if (deadline == abstraction::local_stream::no_deadline)
+            require(args==std::vector<std::string>{"start"},"unbudgeted activation leaves the start operation limit to its owner");
+        else
+            require(args.size()==3&&args[0]=="start"&&args[1]=="--timeout"&&args[2].size()>2&&
+                args[2].substr(args[2].size()-2)=="ms","activation fixed arguments");
         result=code;return run_status;
     }
 };
@@ -174,17 +177,20 @@ void activation_recipe_tests() {
     using namespace abstraction;
     using namespace ipc_internal;
     auto deadline=[](){return local_stream::Clock::now()+std::chrono::seconds(1);};
-    for(auto code:{0,3,4,7}) {
+    for(auto code:{0,1,3,7}) {
         ActivationFixture env;env.code=code;int32_t outcome=99;
         auto status=activate_runtime_with(env.identity,deadline(),nullptr,outcome,env);
         require(status==(code==7?OA_IPC_IO_ERROR:OA_IPC_OK),"activation exit status");
-        require(outcome==(code==0?OA_IPC_ACTIVATION_REQUEST_COMPLETED:code==3?OA_IPC_ACTIVATION_UPGRADE_IN_PROGRESS:
-            code==4?OA_IPC_ACTIVATION_REFUSED:OA_IPC_ACTIVATION_NONE),"activation outcome");
+        require(outcome==(code==0?OA_IPC_ACTIVATION_REQUEST_COMPLETED:code==1?OA_IPC_ACTIVATION_UPGRADE_IN_PROGRESS:
+            code==3?OA_IPC_ACTIVATION_REFUSED:OA_IPC_ACTIVATION_NONE),"activation outcome");
         require(env.runs==1&&env.selections==3&&env.probes==2,"activation finite recipe");
     }
     ActivationFixture present;present.present=true;int32_t outcome=99;
     require(activate_runtime_with(present.identity,deadline(),nullptr,outcome,present)==OA_IPC_OK&&
         outcome==OA_IPC_ACTIVATION_ENDPOINT_PRESENT&&present.runs==0,"present endpoint never starts");
+    ActivationFixture unbudgeted;outcome=99;
+    require(activate_runtime_with(unbudgeted.identity,local_stream::no_deadline,nullptr,outcome,unbudgeted)==OA_IPC_OK&&
+        outcome==OA_IPC_ACTIVATION_REQUEST_COMPLETED&&unbudgeted.runs==1,"unbudgeted activation runs the owned start");
     for(int change:{1,2,3}) {
         ActivationFixture env;env.change_at=change;outcome=99;
         require(activate_runtime_with(env.identity,deadline(),nullptr,outcome,env)==OA_IPC_UNTRUSTED&&
@@ -257,9 +263,11 @@ int main(int argc,char** argv) { try {
     oa_ipc_cancellation* cancellation=nullptr;
     require(oa_ipc_cancellation_create(&cancellation)==OA_IPC_OK,"cancellation allocation");
     oa_ipc_cancellation_signal(cancellation);
-    require(oa_ipc_select_runtime(1000,cancellation,&selected)==OA_IPC_CANCELLED && selected==nullptr,"pre-cancelled selection");
-    require(oa_ipc_activate_runtime(&activation_expected,1000,cancellation,&activation_outcome)==OA_IPC_CANCELLED&&
-        activation_outcome==OA_IPC_ACTIVATION_NONE,"pre-cancelled native activation has no platform effects");
+    for (auto budget : {1000u, OA_IPC_NO_BUDGET}) {
+        require(oa_ipc_select_runtime(budget,cancellation,&selected)==OA_IPC_CANCELLED && selected==nullptr,"pre-cancelled selection");
+        require(oa_ipc_activate_runtime(&activation_expected,budget,cancellation,&activation_outcome)==OA_IPC_CANCELLED&&
+            activation_outcome==OA_IPC_ACTIVATION_NONE,"pre-cancelled native activation has no platform effects");
+    }
     oa_ipc_cancellation_release(cancellation);
 #ifdef _WIN32
     using namespace abstraction;

@@ -261,18 +261,18 @@ func TestPeerImageNamesTheProgramByItsVersionResource(t *testing.T) {
 func TestParseVersionInfoChoosesTheTranslatedTable(t *testing.T) {
 	tables := []versionNode{
 		node("040704b0", nil, node("FileDescription", text("Erste")), node("OriginalFilename", text("erste.exe"))),
-		node("040904b0", nil, node("FileDescription", text(" Second ")), node("OriginalFilename", text("second.exe"))),
+		node("040904b0", nil, node("FileDescription", text(" Second ")), node("OriginalFilename", text("second.exe")), node("ProductName", text(" Second Product "))),
 	}
 	translated := node("VS_VERSION_INFO", make([]byte, 52),
 		node("StringFileInfo", nil, tables...),
 		node("VarFileInfo", nil, node("Translation", []byte{0x09, 0x04, 0xb0, 0x04})))
 	v, err := parseVersionInfo(translated.encode())
-	if err != nil || v != (imageVersion{"Second", "second.exe"}) {
+	if err != nil || v != (imageVersion{"Second", "second.exe", "Second Product"}) {
 		t.Fatalf("translated table: %+v %v", v, err)
 	}
 	untranslated := node("VS_VERSION_INFO", make([]byte, 52), node("StringFileInfo", nil, tables...))
 	v, err = parseVersionInfo(untranslated.encode())
-	if err != nil || v != (imageVersion{"Erste", "erste.exe"}) {
+	if err != nil || v != (imageVersion{"Erste", "erste.exe", ""}) {
 		t.Fatalf("first table: %+v %v", v, err)
 	}
 	if _, err := parseVersionInfo(node("SOMETHING_ELSE", nil).encode()); err == nil {

@@ -11,8 +11,9 @@ import (
 // Limits.Transport.
 const TransportLoopback = "tcp-loopback"
 
-// BindLoopback binds the process on the other end of an accepted IPv4 loopback
-// TCP connection, through the operating system's socket-owner table.
+// BindLoopback binds the process on the other end of an accepted loopback TCP
+// connection, on 127.0.0.0/8 or ::1, through the operating system's
+// socket-owner table.
 //
 // A loopback socket carries no peer credentials: the kernel stamps nothing onto
 // the connection that names the process at the other end. What it does keep is
@@ -20,16 +21,20 @@ const TransportLoopback = "tcp-loopback"
 // of this connection up in that table, pins the process it names, and refuses
 // afterwards when the table stops agreeing:
 //
-//   - Windows: GetExtendedTcpTable with TCP_TABLE_OWNER_PID_CONNECTIONS names
-//     the process that created the client socket. The binding opens that
-//     process, requires its creation time to predate the connection, and
-//     refuses with [ErrPeerMoved] once the process has exited while the
-//     connection is still established, because another process then holds
-//     the socket.
-//   - Linux: /proc/net/tcp names the socket inode and its owning uid, and the
-//     binding finds the one same-uid process whose descriptor table holds that
-//     inode, pins it with pidfd_open and captures its image path. A socket held
-//     by two processes, or later held by a different one, is [ErrPeerMoved].
+//   - Windows: GetExtendedTcpTable with TCP_TABLE_OWNER_PID_CONNECTIONS, for
+//     the connection's address family, names the process that created the
+//     client socket. The binding opens that process, requires its creation
+//     time to predate the connection, and refuses with [ErrPeerMoved] once
+//     the process has exited while the connection is still established,
+//     because another process then holds the socket. A connection that is
+//     half-closed once the process has exited is refused with [ErrPeerGone]:
+//     the table cannot tell a client that closed and left from another
+//     process holding the socket.
+//   - Linux: /proc/net/tcp, or /proc/net/tcp6 on ::1, names the socket inode
+//     and its owning uid, and the binding finds the one same-uid process
+//     whose descriptor table holds that inode, pins it with pidfd_open and
+//     captures its image path. A socket held by two processes, or later held
+//     by a different one, is [ErrPeerMoved], established or half-closed.
 //   - macOS: [ErrNoBinding]. The recorded identity refusal stands; see
 //     [LoopbackCeiling].
 //
@@ -58,9 +63,9 @@ func BindLoopback(c net.Conn, opts *Options) (*Binding, error) {
 }
 
 // BindLoopbackServer binds the listening process at the remote end of a
-// dialed IPv4 loopback connection. Call it before sending request bytes, check
-// its captured process against the child the caller started, and re-check with
-// Binding.Peer before trusting a reply. It uses the same pinned socket-owner
+// dialed loopback connection, on 127.0.0.0/8 or ::1. Call it before sending
+// request bytes, check its captured process against the child the caller
+// started, and re-check with Binding.Peer before trusting a reply. It uses the same pinned socket-owner
 // proof as BindLoopback; the endpoint order is already correct for a dialed
 // connection because its remote end is the server socket.
 func BindLoopbackServer(c net.Conn, opts *Options) (*Binding, error) {
@@ -87,9 +92,11 @@ func loopbackAddr(a net.Addr) (netip.AddrPort, error) {
 	if !ok {
 		return netip.AddrPort{}, fmt.Errorf("%w: unreadable address %s", ErrUnsupportedConn, tcp.IP)
 	}
+	// An IPv4-mapped address is its IPv4 address; ::1, with no zone, is the
+	// one IPv6 loopback address.
 	addr = addr.Unmap()
-	if !addr.Is4() || !addr.IsLoopback() {
-		return netip.AddrPort{}, fmt.Errorf("%w: %s is not an IPv4 loopback address", ErrRemotePeer, addr)
+	if !addr.IsLoopback() || tcp.Zone != "" {
+		return netip.AddrPort{}, fmt.Errorf("%w: %s is not a loopback address (127.0.0.0/8 or ::1)", ErrRemotePeer, addr)
 	}
 	return netip.AddrPortFrom(addr, uint16(tcp.Port)), nil
 }

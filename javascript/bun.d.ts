@@ -26,5 +26,7 @@ export declare class BunFrameTransport implements FrameTransport {
   callScope(): BunFrameTransport;
   withWaiting(options?: {deadline?: number | null; cancellation?: AbortSignal | null}): BunFrameTransport;
   exchangeFrame(frame: Uint8Array): Promise<Uint8Array>;
+  /** A timed peer receives the remaining milliseconds in decimal between the given parts. Other paths send frame unchanged. */
+  exchangeFrameTimed?(frame: Uint8Array, timedHead: Uint8Array, timedTail: Uint8Array): Promise<Uint8Array>;
   writeFrame(frame: Uint8Array): Promise<void>;
 }

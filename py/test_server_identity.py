@@ -18,7 +18,7 @@ import unittest
 
 from abstraction.ipc import FrameError, FrameTransport, Library, ServerExpectation, UNTRUSTED, IO_ERROR, OPEN_IO_ERROR
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
 from personfolders import setUpModule, tearDownModule  # noqa: E402,F401 (per-user folders in a stand-in)
 
 CONFIGURED = bool(os.environ.get("ABSTRACTION_IPC_LIBRARY") or os.environ.get("ABSTRACTION_IPC_PREFIX"))

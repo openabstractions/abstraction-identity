@@ -112,14 +112,14 @@ func TestBindingSurvivesAnHonestPeer(t *testing.T) {
 	}
 }
 
-// TestTheBindingOutlivesThePeerItNamed is the reuse half, and the reason the
-// pidfd is held rather than fetched again.
+// TestAnExitedPeerAdmitsNoFurtherFrame is the reuse half: the connection's
+// binding stops answering once the process it pinned has exited.
 //
-// A pid lookup after the peer exits reaches nothing, or a successor. The pidfd
-// keeps the number reserved, so the captured answer stays available and stays
-// true - and liveness is reported as the separate question it is, rather than
-// as a reason to refuse an identity that has not been contradicted.
-func TestTheBindingOutlivesThePeerItNamed(t *testing.T) {
+// Ruling RULING-2026-12-02-outside-review-fixes section R and contract ID-T9:
+// a process that inherited or was passed the socket must not send frames
+// under the exited caller's identity, so a recheck answers ErrPeerGone. The
+// capture stays readable for logs and still names the exited process.
+func TestAnExitedPeerAdmitsNoFurtherFrame(t *testing.T) {
 	if ok, why := pidfdSupport(); !ok {
 		t.Skipf("this kernel cannot bind a peer at all: %s", why)
 	}
@@ -147,18 +147,15 @@ func TestTheBindingOutlivesThePeerItNamed(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	p, err := b.Peer()
-	if err != nil {
-		t.Fatalf("an exited peer invalidated the binding: %v", err)
+	if _, err := b.Peer(); !errors.Is(err, ErrPeerGone) || errors.Is(err, ErrPeerMoved) {
+		t.Fatalf("an exited peer's binding answered %v; want ErrPeerGone", err)
 	}
-	got, proof := p.Path.Get()
-	if got != want {
-		t.Fatalf("the binding now says %q; it captured %q", got, want)
+	if err := b.Check(Need{Path: ProofBound}); !errors.Is(err, ErrPeerGone) {
+		t.Fatalf("Check after the peer exited answered %v; want ErrPeerGone", err)
 	}
-	if proof < ProofBound {
-		t.Fatalf("the captured path came back at %s", proof)
+	if got, proof := b.Captured().Path.Get(); got != want || proof < ProofBound {
+		t.Fatalf("the capture now says %q at %s; it captured %q", got, proof, want)
 	}
-	t.Logf("after the peer exited the binding still says path=%q at %s", got, proof)
 }
 
 // TestLinuxCeilingNamesItsBinding is the Ceiling half of the contract: a

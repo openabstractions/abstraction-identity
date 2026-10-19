@@ -18,8 +18,11 @@ package identity
 // Everything else - the image path, the sandbox application id - is read out of
 // /proc after the fact and is therefore a question asked about a *number*. That
 // is racy by construction: the peer may be gone and its pid reused. The pidfd
-// is what closes it, so this file has two modes, and the difference is visible
-// in the Proof rather than hidden:
+// is what closes it. A pid belongs to its process until the process is reaped,
+// and the pidfd keeps naming that process afterwards. A pidfd whose process is
+// not yet reaped after the reads proves the number still belonged to the peer
+// during them. This file has two modes, and the difference is visible in the
+// Proof rather than hidden:
 //
 //	with SO_PEERPIDFD:    path ProofBound,  package ProofBound
 //	without SO_PEERPIDFD: path ProofPID,    package ProofPID
@@ -42,7 +45,7 @@ const (
 
 	whyPidKernel = "the pid is the one the kernel recorded at connect(2); the number is a fact about the connection, but what it refers to now is a separate question - see path"
 
-	whyPidfdBound = "read from /proc through a pid held open by the pidfd the kernel handed out for this connection, so the number cannot have been reassigned to a different process"
+	whyPidfdBound = "read from /proc by the pid SO_PEERCRED reported, and checked through the pidfd the kernel handed out for this connection both before and after the read; a pid belongs to its process until the process is reaped, and a pidfd whose process is not yet reaped afterwards proves the number had not been reassigned to a different process"
 
 	whyNoPidfd = "read from /proc by pid, after the fact: this kernel has no SO_PEERPIDFD (Linux 6.5) to pin the process, so a pid reused between connect and now would answer instead"
 
@@ -112,7 +115,7 @@ func ceiling() Limits {
 
 	binding := whyNoPidfd + " (" + pidfdWhy + "), so this machine cannot bind a peer: Bind refuses rather than answering from a number"
 	if pidfd {
-		binding = "SO_PEERPIDFD: the kernel derives a pidfd from the connection itself, so it names a process instance that cannot be reassigned and cannot follow a later writer. It does follow execve, which Bind captures the image path to refuse"
+		binding = "SO_PEERPIDFD: the kernel derives a pidfd from the connection itself, so it names the process instance that connected and cannot follow a later writer; /proc reads are accepted only when its process is not yet reaped after them. It does follow execve, which Bind captures the image path to refuse"
 	}
 
 	return Limits{
@@ -201,10 +204,12 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	proc := Process{PID: pid}
 
 	// 5. Pin the process, if this kernel can. SO_PEERPIDFD returns a pidfd
-	// the kernel derived from the connection itself, so there is no window
-	// in which a number could be looked up wrongly. While the pidfd is open
-	// the pid cannot be reassigned, which is what makes anything read out of
-	// /proc/<pid> afterwards refer to the peer and not to a successor.
+	// the kernel derived from the connection itself, so it names the peer
+	// and no lookup of a number is involved. The pid belongs to the peer until
+	// the peer is reaped; after that the number may be given to another
+	// process, and the pidfd keeps naming the peer. A liveness check through
+	// the pidfd after the /proc reads (step 10) proves the number belonged to
+	// the peer throughout them.
 	var (
 		bound      bool   // the pid is pinned by a pidfd: reads are ProofBound
 		readable   = true // there is a live process worth reading /proc for
@@ -253,21 +258,27 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	// started well after the connection is not the peer, whatever the clock's
 	// precision.
 	//
-	// And it is skipped entirely when a pidfd is holding the pid, because
-	// there the reuse question is already answered exactly. Letting an
-	// approximate clock conversion overrule a kernel-held pin could produce a
-	// false refusal.
-	if started, err := processStartTime(pid); err == nil {
-		proc.StartTime = started
-		if !bound && started.After(connectedAt.Add(startTimeSlop)) {
-			reused := fmt.Sprintf("pid %d now belongs to a process that started at %s, after this connection existed at %s; it is not the peer",
-				pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano))
-			proc.Recycled = true
-			p.Process = attr("process", proc, ProofKernel, reused)
-			p.note("process: %s", reused)
-			p.Path = unknown[string]("path", reused)
-			p.Package = unknown[string]("package", reused)
-			return p, nil
+	// And it is skipped entirely when the pid is pinned by a pidfd, because
+	// there the reuse question is answered exactly by the liveness check in
+	// step 10. Letting an approximate clock conversion overrule that check
+	// could produce a false refusal.
+	//
+	// A peer already reaped at step 5, or a pin that failed, has no start
+	// time worth reading: the number may belong to another process by now.
+	read := procPID(pid)
+	if readable {
+		if started, err := processStartTime(read); err == nil {
+			proc.StartTime = started
+			if !bound && started.After(connectedAt.Add(startTimeSlop)) {
+				reused := fmt.Sprintf("pid %d now belongs to a process that started at %s, after this connection existed at %s; it is not the peer",
+					pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano))
+				proc.Recycled = true
+				p.Process = attr("process", proc, ProofKernel, reused)
+				p.note("process: %s", reused)
+				p.Path = unknown[string]("path", reused)
+				p.Package = unknown[string]("package", reused)
+				return p, nil
+			}
 		}
 	}
 
@@ -295,7 +306,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	// 7. The image path. /proc/<pid>/exe is a link the kernel maintains, so
 	// its content is not the peer's to choose - but the file it points at is.
 	// A path is a name; see CONTRACT.md before writing a rule against one.
-	switch link, deleted, err := processExe(pid); {
+	switch link, deleted, err := processExe(read); {
 	case err != nil:
 		p.Path = unknown[string]("path", "/proc/"+itoa(pid)+"/exe could not be read: "+err.Error())
 		p.note("path: %v", err)
@@ -313,7 +324,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 
 	// 8. Sandbox application id, where there is one. This is the closest
 	// Linux gets to "which program", and it is not close.
-	name, why := sandboxPackage(pid)
+	name, why := sandboxPackage(read)
 	if name == "" {
 		p.Package = unknown[string]("package", why)
 	} else {
@@ -327,18 +338,36 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	// 9. Code. There is nothing to verify against.
 	p.Code = unknown[Code]("code", whyNoCode)
 
+	// 10. Every read above named a number. A pid belongs to its process
+	// until the process is reaped, and a reaped process stays reaped, so a
+	// pidfd whose process is not yet reaped now proves the number belonged to
+	// the peer through all of them. A reaped peer may have been reaped before
+	// any one of those reads and its number given to another process, so none
+	// of what they returned is reported.
 	if bound {
-		// The pidfd has been open across every read above, so the pid
-		// could not have been reassigned under them. Confirm the process
-		// did not exit mid-way, which would mean the later reads failed
-		// rather than lied, and say so in the notes.
-		if live, err := pidfdAlive(pidfd, pid); err == nil && !live {
-			p.note("process: the peer exited while it was being identified; what was read before that is still about the right process")
+		live, err := pidfdAlive(pidfd, pid)
+		if err != nil || !live {
+			why := "the peer exited and was reaped while it was being identified, so pid " + itoa(pid) + " may have been given to another process before /proc was read, and nothing read out of it is reported"
+			if err != nil {
+				why = "the pidfd the kernel gave for this connection could not be checked after /proc was read (" + err.Error() + "), so nothing read out of pid " + itoa(pid) + " is reported"
+			}
+			proc.StartTime = time.Time{}
+			p.Process = attr("process", proc, ProofKernel, whyPidKernel+"; "+why)
+			p.Path = unknown[string]("path", why)
+			p.Package = unknown[string]("package", why)
+			p.Sandbox = Attr[Sandbox]{}
+			p.note("process: %s", why)
 		}
 	}
 
 	return p, nil
 }
+
+// procPID gives the number ofHandle and bindLoopback read /proc by once the
+// peer is pinned, which is the pinned pid. It is a variable only so a test can
+// stand in for the kernel giving a reaped peer's number to another process
+// between the pin check and the reads; nothing else may write it.
+var procPID = func(pid int) int { return pid }
 
 // startTimeSlop covers the boot epoch's one-second precision, tick
 // quantization and connection timestamp uncertainty. A clock comparison can

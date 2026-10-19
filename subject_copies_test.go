@@ -83,7 +83,7 @@ var subjectCopies = []subjectSite{
 	{"examples/rights-playground/main.go:250", copyPlaygroundAccount},
 }
 
-// copyFromPeer is rights client.SubjectFromPeer and its three copies.
+// copyFromPeer is rights enforce.SubjectFromPeer and its three copies.
 func copyFromPeer(need Need) func(*Peer, string) string {
 	return func(peer *Peer, _ string) string {
 		if peer == nil {

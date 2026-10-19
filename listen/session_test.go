@@ -52,6 +52,11 @@ func serveSessions(t *testing.T, opts SessionOptions, need identity.Need, handle
 
 func serveSessionsWithNeeds(t *testing.T, opts SessionOptions, needAt func(int32) identity.Need, handle func(*FramedCall) error) *sessionServer {
 	t.Helper()
+	return serveSessionsWithBudget(t, opts, needAt, handle, DefaultFrameTimeout)
+}
+
+func serveSessionsWithBudget(t *testing.T, opts SessionOptions, needAt func(int32) identity.Need, handle func(*FramedCall) error, budget time.Duration) *sessionServer {
+	t.Helper()
 	endpoint := framedEndpoint(t)
 	inner, err := Listen(endpoint)
 	if err != nil {
@@ -70,7 +75,7 @@ func serveSessionsWithNeeds(t *testing.T, opts SessionOptions, needAt func(int32
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), budget)
 				defer cancel()
 				k, err := ReceiveFramed(ctx, c, needAt(s.attempts.Add(1)), 0)
 				if err != nil {

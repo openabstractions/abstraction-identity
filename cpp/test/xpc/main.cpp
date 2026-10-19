@@ -9,6 +9,11 @@ static void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+static oa_ipc_status reject_retime(void* called, uint32_t, const void**, size_t*) {
+    *static_cast<bool*>(called) = true;
+    return OA_IPC_INTERNAL_ERROR;
+}
+
 int main(int argc, char** argv) {
     if (argc != 4) {
         std::cerr << "usage: ipc_xpc_client SERVICE PROGRAM UID\n";
@@ -21,6 +26,19 @@ int main(int argc, char** argv) {
         for (const auto& request : {std::string(), std::string("native-xpc-echo"), std::string(128 * 1024, 'x')}) {
             require(transport.exchange_frame(request) == request, "XPC echo payload mismatch");
         }
+        bool retimed = false;
+        const oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation), 1, server.principal_kind, 0,
+            server.principal.data(), server.principal.size(), server.program.data(), server.program.size()};
+        const std::string plain = "native-xpc-echo";
+        oa_ipc_reply* raw = nullptr;
+        size_t sent = 0, received = 0;
+        const auto status = oa_ipc_session_call_timed(endpoint.data(), endpoint.size(), 5000, nullptr, &expected,
+            plain.data(), plain.size(), 128, 0, reject_retime, &retimed, &raw, &sent);
+        std::unique_ptr<oa_ipc_reply, decltype(&oa_ipc_reply_release)> reply(raw, oa_ipc_reply_release);
+        const auto* bytes = oa_ipc_reply_data(raw, &received);
+        require(status == OA_IPC_OK && !retimed && sent == plain.size() && received == plain.size() &&
+            bytes && plain.compare(0, plain.size(), reinterpret_cast<const char*>(bytes), received) == 0,
+            "XPC timed entry must preserve the plain frame");
         transport.write_frame("one-way");
         CancellationSource cancelled;
         cancelled.cancel();

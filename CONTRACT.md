@@ -25,10 +25,7 @@ cannot firmly bind that code to the connection.
 
 The conventions every OA contract carries are stated once in [CONVENTIONS.md](https://github.com/openabstractions/abstractions/blob/main/idl/CONVENTIONS.md); a rule here that applies one cites its `CONV-` id.
 
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "MAY" and "OPTIONAL" in this page are to be
-interpreted as described in RFC 2119 and RFC 8174, when, and only when, they
-appear in all capitals, as shown here.
+Key words follow idl/CONVENTIONS.md.
 
 A rule id such as `ID-P3` is declared once, in bold brackets before its
 title, at the head of the rule it names; a conformance scenario cites it the
@@ -55,6 +52,7 @@ linking back.
 | F | file identity (`fileid`): a path to a file, equality, containment, stored keys |
 | V | verification budget (code verification per account) |
 | I | interpreters and foreign code (`ClassifyProgram`) |
+| O | operating-system containers and OA boxes (`User.Container`) |
 
 `A` (admission), `E` (error and outcome) and `X` (extension) are reserved
 with one meaning in every contract (S12) and are not separately declared
@@ -225,7 +223,9 @@ does not name MUST NOT be judged, however weak it is.
 **[ID-C7] One subject per caller.** `SubjectOf(peer, need)` MUST be the one
 derivation of the account and program a service acts for, and every service
 MUST name its caller through it, with its own `Need` as the proof each
-attribute must reach. It refuses, in this order: a nil peer (`ErrNoPeer`); a peer that
+attribute must reach. It refuses, in this order: a nil peer (`ErrNoPeer`);
+when `need` names a path, package or code proof, a low-integrity peer
+(`ErrLowIntegrity`, below); a peer that
 fails `Check(need)`, with `Check`'s error; a user not known at `need.User`;
 when `need` names a path proof, a program `SubjectProgram` cannot name at
 that proof (`ErrNoProgram`); a user with no account to name
@@ -237,6 +237,49 @@ none, and a service compares no account for them. The program is
 peer argument is the `*Peer` a receiving service holds, the one argument
 the file-identity owner's resolver will also take. Not built names the
 services that still bind another program spelling.
+
+A Windows peer whose token's mandatory label is below medium, or could not
+be read, or whose token is in an AppContainer is low-integrity (architect
+ruling 40 and its addendum, 2026-11-24). The OS sandboxed such a process, and
+its image's identity would undo that. It MUST be proven to its user only: the
+bound `User` records its integrity level as a fact (`Integrity`,
+`IntegrityRID`), its path stays at `pid` for logs, its package and code are
+withdrawn, and `SubjectOf` refuses any program-level need with
+`ErrLowIntegrity`, whose word is `low_integrity` and which is also
+`ErrNotProven`. The subject's shape is unchanged. Two kinds of caller keep
+their identity:
+- an OA box by the runtime's box record: its container's profile name proves
+  the box (ID-O1), its process is a member of the job object the box's launch
+  created, and the receiving process holds `AdmitServerQueries` for that
+  container, which the runtime holds for each box recorded under its box root
+  and releases when the record goes;
+- a packaged app's own process: its package full name, read from its token
+  through the process at `signed`, names a valid package family; its token
+  is in the AppContainer Windows derives for that family; and its image lies
+  in the package's install folder, the check `SubjectProgram` makes before it
+  names the package.
+
+Any other AppContainer is proven to its user only: one a low-integrity
+process made for itself, a browser renderer's, and a packaged process
+running an image from outside its package or outside its package's own
+container among them. A container is decisive whatever integrity level the
+binding recorded. macOS and Linux have no equivalent.
+
+A box's AppContainer SID derives from the box's name, and any process of the
+account can start a program under it. A Windows peer in a box's container
+counts as the box only as a member of the job object the runtime's launch of
+that box created (architect ruling 40, second addendum). The launch admits a
+membership check for the box's SID with `AdmitBoxMembers`, and the runtime
+admits one for each box it records; the binding asks them, through the
+pinned process handle, with `IsProcessInJob`. The job forbids breakaway, so a
+child the boxed app starts stays a member. A peer no admitted check names a
+member keeps its `Container` with an empty `Box` and the note
+`outside_box`: `BoxSubjectOf` is false for it, and it is any other
+AppContainer caller, proven to its user only. A process that can open a box
+member can still start a child in its job (provider-kit KIT-B8,
+BOX-PROCESS-ACCESS-LISTS). Linux binds a box peer to the
+box's cgroup, and macOS to the spawn audit token's lineage, when those boxes
+ship.
 
 `AdmitOwner(peer, need, owner)` MUST own an adapter's existing same-account
 admission after deriving `SubjectOf` at the adapter's unchanged Need. It returns
@@ -389,6 +432,21 @@ and `Self` returns an error instead of such an answer; RID 0 that was read
 is the untrusted level. A restricted flag that cannot be read reads
 restricted. `Self` proves nothing about another process.
 
+**[ID-S2] A peer's launcher.** `LauncherOf` MUST describe the process that
+started a peer's process from this process's own process snapshot, never
+from anything the peer says. On Windows it reads the parent id the kernel
+recorded at creation, pins that process by a handle, and returns
+`ErrNoLauncher` for a parent created after the peer's process (a reused
+id) or one that has exited. The description reads the parent's user,
+process, path, package and code through the pinned handle at `bound` at
+most, so it meets `Launcher` and never `listen.Program`. Other platforms
+return `ErrUnimplemented`. A same-account process that can open the
+launcher can also start a process naming it as parent; `LauncherOf`
+proves which program the operating system records, within that account's
+boundary (abstraction-asks ASK-R7, ASK-R15). Tests: `TestLauncherOfNamesTheProcessThatStartedThePeer`,
+`TestLauncherOfAPowerShellChildIsPowerShell`,
+`TestLauncherOfRefusesAnExitedParent`, `TestLauncherOfRefusesAReusedParentID`.
+
 ## Windows
 
 The user reads `kernel`: `ImpersonateNamedPipeClient` followed by
@@ -460,6 +518,20 @@ and seven numbers), the all-application-packages groups `S-1-15-2-1` and
 Windows naming a container is refused. Tests: `TestPipeDescriptorEntries`;
 a contained client connects and exchanges data, but cannot create a competing
 server instance, in the provider kit's `TestContainedEngineBoundaries`.
+
+A server that admits containers learned while it runs, as the runtime admits
+each new OA box, opens `listen.OpenAdmission(endpoints, containers)` before
+any listener of those endpoints and widens it with `Admission.Admit`. Every
+listener `listen.Listen` opens for an admitted endpoint rewrites its pipe's
+descriptor at once, through the waiting instance's handle, which the server
+alone holds with `WRITE_DAC`: a pipe's descriptor belongs to its name, so
+every later open meets the wider door with no listener restart. The rewrite
+keeps the label and the protected flag, and the same SID refusals apply. An
+admission holds at most 1024 containers per endpoint. Only the server names a
+container; no connection or request can widen admission. Tests:
+`TestAdmissionWidensALiveDoor`; serve
+`TestBoxedProgramsReachTheRuntimeAsTheirBoxes` (a box made after the runtime
+started connects).
 
 **[ID-E6] Read before you identify.** `ImpersonateNamedPipeClient` fails
 with `ERROR_CANNOT_IMPERSONATE` until the server has completed a read; the
@@ -586,6 +658,17 @@ return `ErrUnimplemented` (ID-E4). Asserted by
 `TestVersionResourceReaderToleratesDamagedImages` and
 `TestVerifyFileIsUnimplementedOffWindows`.
 
+`VerifyHeldFile(f, opts)` MUST run the same policy over a regular file the
+caller already holds open, reading the signature and version resource
+through that handle, with the handle's final path as the native policy
+hint; the final path MUST meet the local-drive rule above, or the answer is
+`ErrNotLocalFile`. The caller's open decides who may write, rename or delete
+the file meanwhile, and the verdict describes the held file after a rename.
+Under `oa_identitytest` the injected trust anchor answers for a held file
+it lists, as it does for a peer's image. Every other platform MUST return
+`ErrUnimplemented`. Asserted by
+`TestVerifyHeldFileReadsTheHeldFileAsVerifyFile`.
+
 The internal signed-interpreter reader MUST verify its originally held local
 regular file through the same native policy. Its signature-specific handle
 shares delete and excludes write sharing, allowing an updater's rename during
@@ -710,12 +793,16 @@ about the connection and survives the peer.
 
 **[ID-U2] The image path needs `SO_PEERPIDFD`.** Linux 6.5 added a
 getsockopt that returns a pidfd for the peer, derived by the kernel from
-the connection rather than looked up from a number afterwards; while that
-fd is open the pid cannot be reassigned, so `/proc/<pid>/exe` read behind
-it refers to the peer or to nothing, never to a successor, and the package
-verifies the pin by requiring `/proc/self/fdinfo/<pidfd>`'s `Pid:` line to
-still name the peer both before and after the read. The image path reaches
-`bound` with `SO_PEERPIDFD`. Without it the same read is `pid`, with a
+the connection rather than looked up from a number afterwards. A pid
+belongs to its process until the process is reaped, and the number is then
+free for another process; the pidfd keeps referring to the reaped process.
+The package checks the pidfd before and after the `/proc` reads (the `Pid:`
+line of `/proc/self/fdinfo/<pidfd>` and a signal-0 `pidfd_send_signal`) and
+accepts the reads only when the process is not yet reaped after them. A peer
+reaped before or during the reads leaves `Path`, `Package` and the start
+time unknown, and `Bind` refuses it with `ErrPeerGone`;
+`TestUnixReadsAreCheckedThroughThePidfdAfterwards` asserts both. The image
+path reaches `bound` with `SO_PEERPIDFD`. Without it the same read is `pid`, with a
 `why` naming the missing kernel feature.
 `TestTheProofSaysWhetherThePidWasPinned` asserts a kernel that has it;
 `TestWithoutPidfdNothingFromProcIsBound` asks for an option number that
@@ -870,6 +957,12 @@ checks, not a publisher trust policy.
 | code | at most `pid` with cgo | `none` |
 | bindable | no | yes, for the active request |
 
+Program-level proof on macOS comes from XPC alone (ruling 11 of
+`decisions/RULINGS-2026-11-24-backlog-batch.md`). Rights-checked connections
+on macOS use XPC. An `AF_UNIX` caller gets user-level rights only. A service
+that needs `listen.Program` on an `AF_UNIX` endpoint MUST refuse to start
+with a `ProofError` whose `Got` is at most `pid`.
+
 The high-level receiving API is Go's `listen.ListenFramed` and
 `listen.ReceiveFramed`. Shared C++/Python/Rust/Node client transports do not
 provide equivalent native receiving `Peer` and `Binding` APIs; generated
@@ -904,6 +997,87 @@ connection — a real class of attacker, so over a plain socket a macOS
 grant is a strong description and a weak guarantee. The implemented XPC
 message binding supplies stronger program-admission evidence under `ID-M3`;
 it does not establish a trusted publisher.
+
+**[ID-M6] Program evidence over XPC needs hardened code.** A message's code
+proves a program only when all of these hold (ruling 2026-12-06, section 3):
+
+1. `SecCodeCheckValidity` with no requirement succeeds first, and only then
+   is signing information read (`ID-M2`).
+2. A second `SecCodeCheckValidity` succeeds against the requirement
+   `cdhash H"<hash>"`, where the hash is read from the static code of the
+   validated main executable path. A hash read from the message's own code
+   never builds the requirement.
+3. The dynamic status has `CS_VALID` and `CS_RUNTIME`.
+4. Library validation is in force: `CS_REQUIRE_LV` or `CS_FORCED_LV`, or the
+   validated entitlements lack
+   `com.apple.security.cs.disable-library-validation`.
+5. `CS_GET_TASK_ALLOW` and `CS_DEBUGGED` are clear, and the validated
+   entitlements lack
+   `com.apple.security.cs.allow-dyld-environment-variables`.
+
+When 1 holds and any of 2 to 5 fails, the message proves the user and the
+process as `ID-M3` states, the path is unknown with the failed condition in
+its note, and `listen.Program` refuses. The rule applies to the receiver and
+to the client bootstrap's check of its server. Development and test builds
+meet it by signing with `codesign --options runtime,library`.
+
+**[ID-M7] A provider's handoff endpoint.** A runtime on Mach services starts
+a native provider with `xpc-handoff:<runtime Mach service>:<id>` as its
+endpoint argument, where id is 32 lowercase hex characters drawn for that
+launch (macOS ruling A4, ruling 2026-12-06 section 2). The form is a launch
+argument between a runtime and its child. It appears in no declaration,
+reading or reference.
+
+- The provider's `listen.Listen` opens an anonymous XPC listener, sends its
+  endpoint to the named runtime service, and accepts the reply only from its
+  parent process under its own effective user with program evidence under
+  `ID-M6`. The listener then admits only that process.
+- The runtime expects the id before the start and registers the child's pid
+  after it. It keeps a handoff only from that child, proven under `ID-M6` as
+  the declared program. Any other sender is refused, and the entry stays as
+  it was. A handoff that arrives before the registration waits for it.
+- `FrameClient` on the form works only in the runtime that drew the id, and
+  then runs the ordinary XPC bootstrap, which checks the server again.
+- `listen.CanEver` and `listen.ListenFramed` use `CeilingFor(TransportXPC)`
+  for the form.
+
+**[ID-M8] A process instance over XPC.** On macOS a process instance is the
+pair of pid and pidversion: `Process.PID` and `Process.Generation`. XNU
+draws a fresh pidversion at fork and at exec from one global counter, and an
+ended instance never gets its pidversion back. `StartTime` is descriptive on
+macOS. It goes into logs and is never compared there (ruling 2026-12-06,
+xpc-process-instance).
+
+- `SelfProcess` reads `Generation` from its own task's audit token.
+  `ProcessInstance(pid)` reads it through `task_name_for_pid` and
+  `task_info(TASK_AUDIT_TOKEN)`, and requires the token's pid to equal pid.
+  When that right is refused it reports `StartTime` with a zero
+  `Generation`, and such a value cannot pin a server over XPC.
+- An XPC peer's instance is proven by the kernel-stamped pid of a coherent
+  message (`ID-M3`) together with a fresh read, taken after that message was
+  received, that shows the expected pid still carrying the expected
+  pidversion. A refused or failed read is a mismatch.
+- The expectation is read before the connection that carries the message is
+  opened. The expected instance was alive at that read and at the fresh read,
+  and held the pid in between, so the message sent with that pid came from it.
+- `SameProcessInstance(observed, expected)` holds the comparison, in order:
+  a different pid is a mismatch; when both carry a `Generation`, they must be
+  equal and `StartTime` is not compared; when only `expected` carries one,
+  the fresh read must match it on macOS and every other platform reports a
+  mismatch; when `expected` carries none, both `StartTime` values must be
+  nonzero and equal, and an XPC peer, which reports no `StartTime`, fails
+  with an error saying the expectation lacks a pidversion.
+- `listen.ServerExpectation` accepts a `Process` with a pid and a nonzero
+  `StartTime` or `Generation`. Over XPC the client calls
+  `XPCClient.ConfirmServerInstance` with it after the bootstrap has checked
+  program and user and before the first frame. It uses the bootstrap reply's
+  coherent connection pid. A mismatch closes the client and refuses the call
+  with `ErrServerUntrusted`. After a confirmation, every call reply must come
+  from that pid, and a fresh read after the reply must still show the
+  confirmed pidversion.
+- The serving-process check of logging and the engine check's launcher check
+  compare a peer with their recorded instance through `SameProcessInstance`.
+- No message or connection audit token is read, and `ID-M2` stands.
 
 ### Captured sealed resources (Go native primitive)
 
@@ -1002,28 +1176,70 @@ system's record of which process owns the client socket.
 `LoopbackCeiling()` MUST report its ceiling; both report transport
 `tcp-loopback`.
 
-**[ID-T2] Scope.** A connection whose ends are not IPv4 loopback addresses
-MUST be refused with `ErrRemotePeer`, and a connection that is not TCP
+**[ID-T2] Scope.** A connection whose ends are not loopback addresses
+(127.0.0.0/8, or `::1`, the one IPv6 loopback address) MUST be refused
+with `ErrRemotePeer`. An IPv4-mapped end is read as its IPv4 address and
+its owner from the IPv4 table, so a dual-stack client socket whose row
+the IPv6 table holds is not bound. A connection that is not TCP
 MUST be refused with `ErrUnsupportedConn`.
 
-**[ID-T3] Windows.** `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_CONNECTIONS`)
-names the process that created the client socket. `BindLoopback` opens it,
+**[ID-T3] Windows.** `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_CONNECTIONS`,
+the `AF_INET` table for an IPv4 connection and the `AF_INET6` table for one
+on `::1`) names the process that created the client socket. `BindLoopback` opens it,
 requires a creation time before the connection, and reads user, path and
 package through that handle, so user, process and path reach `bound`. A
 creator that has exited while the connection is still established MUST be
 refused with `ErrPeerMoved`, at bind and at every recheck; a creator that
 is alive and shares its socket with a second process stays invisible, the
-same limit the pipe bind states.
+same limit the pipe bind states. A creator that has exited while the client
+end is half-closed (`FIN_WAIT_1`, `FIN_WAIT_2` or `CLOSE_WAIT`) MUST be
+refused with `ErrPeerGone`: one direction still carries data, and the table
+keeps the same row under the creator's pid for a client that closed and
+exited and for a second process that holds the socket and half-closed it.
+A recheck reads the creator's liveness before the table, because Windows
+closes a process's handles before it signals the process's exit, and it
+answers a row in a state that carries no data (`CLOSING`, `LAST_ACK`,
+`TIME_WAIT`, which Windows lists under pid 0) as a closed connection. A
+client that exits with unsent data still queued can keep its row
+established while Windows sends that data, and a recheck in that window
+refuses it with `ErrPeerMoved`.
 
-**[ID-T4] Linux.** `/proc/net/tcp` names the socket inode and the uid the
+**[ID-T4] Linux.** `/proc/net/tcp`, or `/proc/net/tcp6` on `::1`, names the socket inode and the uid the
 kernel attached to the socket at creation (`kernel`). `BindLoopback` scans
 same-uid descriptor tables for that inode, requires exactly one holder,
-pins it with `pidfd_open`, confirms the holder behind the pin and captures
-its image path, so process and path reach `bound`. Two holders, a later
-change of holder, or an exec into another image MUST be refused with
-`ErrPeerMoved`; a socket owned by another uid MUST be refused with
-`ErrNoBinding`. Binding a peer after the only process that connected has
+pins it with `pidfd_open`, confirms the holder and captures its image path,
+and checks the pidfd after those reads, so process and path reach `bound`.
+Two holders, a later change of holder, or an exec into another image MUST
+be refused with `ErrPeerMoved`; a socket owned by another uid MUST be
+refused with `ErrNoBinding`; a holder reaped during the reads MUST be
+refused with `ErrPeerGone` (`TestLoopbackBindChecksThePidfdAfterTheReads`). Binding a peer after the only process that connected has
 passed the socket names the process that now holds it.
+
+A recheck MUST ask the holder question whenever a descriptor still holds
+the socket, established or half-closed; only a row with no descriptor
+inode (an orphaned or `TIME_WAIT` socket) answers as a closed connection.
+The pid the scan finds MUST be compared through the pidfd taken at bind:
+the number is freed when the pinned process is reaped, and a holder whose
+pid matches while that pidfd no longer names it MUST be refused with
+`ErrPeerMoved`. A retained process pin whose process still runs and whose
+image path cannot be read MUST refuse with `ErrNoBinding`.
+
+The scan reads only the descriptor tables it may inspect, and only each
+process's main descriptor table. A socket held beside the bound process
+is invisible to the scan, and the binding names the bound process alone,
+when its other holder is:
+
+- a same-uid process that turns off its own inspection
+  (`prctl(PR_SET_DUMPABLE, 0)`), which shows a root-owned `/proc/<pid>`
+  and no readable descriptor table;
+- a thread with its own descriptor table (`unshare(CLONE_FILES)`), or the
+  surviving threads of a process whose main thread has exited;
+- a process of another uid that received the socket over `SCM_RIGHTS`.
+
+Each case needs the bound process to give its socket away while it stays
+alive, and these are Linux limits. Detecting the first would mean
+refusing whenever any non-dumpable same-uid process exists, and honest
+agents such as `ssh-agent` run that way.
 
 An initial lookup of an existing kernel socket row with no descriptor
 holder observed or pinned MUST answer `ErrPeerPending`, which also matches
@@ -1033,6 +1249,15 @@ that same connection within its existing context before any request byte.
 A missing row, another uid, a failure after observing a holder (including
 process/pidfd failure), or binding recheck MUST
 NOT answer `ErrPeerPending`.
+
+**[ID-T9] Linux AF_UNIX.** A new protected frame MUST pass a recheck of the
+live peer pinned by the connection's pidfd. A pidfd that reports exit or reap
+MUST answer `ErrPeerGone`. A frame authorized before exit may finish and send
+its reply on the connection. Each later frame needs its own successful check.
+At bind, the bound program path in the service's mount namespace MUST name
+the same device and inode as `stat` on the peer's `/proc/<pid>/exe`, or bind
+MUST answer `ErrNoBinding`. A recheck MUST compare the path, device and inode
+with the bound image and answer `ErrPeerMoved` on a difference.
 
 **[ID-T5] macOS.** `BindLoopback` MUST always fail with `ErrNoBinding`,
 and `Bindable` MUST read false: the per-socket process record follows the
@@ -1047,7 +1272,9 @@ transport. A peer MUST be bound on the line after accept, before the
 service reads a byte, and rechecked before each action; the
 handle-passing attack in `loopback_test.go` passes a bound connection to a
 child and exits, and the recheck answers `ErrPeerMoved` on Windows and
-Linux. A closed loopback `Binding` answers `net.ErrClosed` from `Peer`,
+Linux. A recheck that cannot read the socket-owner table, the `/proc`
+directory listing, or the pinned process's creation time, liveness or
+image path MUST refuse with `ErrNoBinding` and name the failure. A closed loopback `Binding` answers `net.ErrClosed` from `Peer`,
 `Check` and `Alive`, through every `Shared` view, and a second `Close`
 returns the first result, the same close guard `Bind` gives.
 
@@ -1094,6 +1321,48 @@ started (abstraction-inference CONTRACT.md INF-EL2): a socket path in a
 directory only the account can write keeps other accounts out, and the
 process check refuses another program of the same account that bound the
 path first.
+
+An inherited endpoint is one the launcher creates itself and hands to the
+engine (architect ruling 47, choice 16, and its addendum): the launcher
+creates the listener in its per-launch folder, passes that single handle
+through the explicit handle list, never through general inheritance, and
+closes its own copy as soon as the engine's process exists. The kernel then
+names the launcher for the server end, since Windows and Linux record the
+process that bound and listened. `BindInheritedUnixServer(c, job)` binds
+such a connection: `job` answers membership of the engine's contained tree
+by process id and creation time, as a supervised job's `Contains` does. It
+MUST admit a server the kernel names as the calling process, or as a member
+of `job` where the platform names a process of the engine's tree (Linux
+after the engine calls `listen(2)` again; macOS, whose `LOCAL_PEERTOKEN`
+names the server socket's most recent writer), and MUST refuse any other
+with `ErrPeerMoved`: a listener another process substituted at the path, or
+a stranger of the same account, names itself. Every recheck asks the kernel
+again under the same rule, and a server that has exited contradicts
+nothing. A nil `job` is `ErrNoBinding`. `BindUnixServer` stays the binding
+for an endpoint its server binds itself.
+
+**[ID-T10] A provider's runtime leaf.** The starting runtime hands each
+provider it starts an AF_UNIX listener, the runtime leaf (architect ruling
+2026-12-05, provider runtime leaf). `ABSTRACTION_RUNTIME_LEAF=oa-endpoint:<N>`
+names that listener's handle or file descriptor, and on Windows
+`ABSTRACTION_LAUNCHER=oa-launcher:<H>` names the launcher's process. The
+first `StartingRuntime` or `AdoptRuntimeLeaf` call MUST read and remove both
+variables and MUST make both handles non-inheritable: `FD_CLOEXEC` on Linux
+and macOS, `HANDLE_FLAG_INHERIT` cleared on Windows. A provider process makes
+them non-inheritable as it starts, whether or not it adopts the leaf, and no
+program the provider starts holds the leaf. `StartingRuntime` is the parent by
+process id and creation time. On Windows the launcher handle MUST name the
+parent the process snapshot records, created before this process, and is
+held for this process's lifetime. On Linux and macOS this process exits with
+its parent (`PR_SET_PDEATHSIG`, kqueue `NOTE_EXIT`), and a parent gone before
+the watch is refused. `RuntimeLeaf.Accept` MUST admit a connection only when
+the kernel peer id is the parent's; on Windows that peer's user and process
+read at `kernel` through the pinned launcher handle. A process with no leaf
+answers `ErrNoRuntimeLeaf`, and a malformed or second adoption answers
+`ErrRuntimeLeaf`. `UseTestRuntimeLeaf` MUST refuse outside a test binary.
+`listen.ListenRuntimeLeaf` serves on the leaf. `listen.Route` sends every
+`FrameClient` call to an endpoint through a dialer that binds its server
+itself.
 
 ## Elevated helper
 
@@ -1463,6 +1732,29 @@ refused path, or a comparison it could not make, as the permissive answer.
 - `privatedir.CheckModelsRoot` refuses a root `LocalPath` refuses, and its
   home check reads a comparison error as "may hold".
 
+## Record files
+
+Go package `recordfile` is the file primitive for records that other
+processes may hold open. Storage, CAS, job and the providers use it.
+
+- `Open(path)` opens a record for reading. On Windows it shares read, write
+  and delete access, so a replace may publish a successor while the open
+  file keeps reading the previous contents.
+- `Replace(ctx, from, to)` puts the file at `from` in place of the record at
+  `to`, retrying under `RetryHeld`.
+- `RetryHeld(ctx, what, op)` runs `op` again while another process holds a
+  file, waiting between attempts until the caller's deadline. The first
+  refusal writes one log line.
+- `RetryTries(ctx, Tries, op)` counts attempts for a caller whose contract
+  publishes a count. `Tries{Max, Spin, Pause, Held}` sets the most attempts,
+  the back-to-back attempts, the wait after them and the errors that earn
+  another attempt.
+- `OpenEntry(path, write)` and `ErrLink` exist on Windows only. `OpenEntry`
+  opens an entry without following a reparse point at its last element and
+  returns `ErrLink` for one.
+
+A ctx with no end gets one attempt. Other platforms run `op` once.
+
 ## Private folders
 
 `go/privatedir.CheckFile` checks an ordinary, single-name file through the
@@ -1486,7 +1778,11 @@ SYSTEM on Windows): an inherited or unprotected DACL, an entry for any other
 principal, no DACL at all; any group or other bit, or a mode other than
 0700, elsewhere. `Ensure` makes an absent folder with `Make`, creating its
 parent as an ordinary folder, and then MUST apply `CheckDir` to whatever
-stands at the path. A relative path MUST be refused. `Tighten` gives an
+stands at the path. A relative path MUST be refused. `MakeAdmitting` is
+`Make` with one more inherited entry: an AppContainer SID (`S-1-15-2-...`)
+may read, write and delete there; any other SID is refused, and other
+platforms refuse it. A provider makes an engine's launch directory this way
+for the engine's container (provider kit KIT-P7). `Tighten` gives an
 existing folder the private descriptor (on Windows this account as owner and
 the protected DACL `Make` sets; elsewhere mode 0700). It MUST open the folder
 as itself and refuse a link, a junction or a file on that handle, and MUST
@@ -1600,6 +1896,60 @@ root (`modelhostd models install`, `models protect`). Tests:
 `TestProtectModelFolder`, `TestProtectModelFolderHardLinks`,
 `TestProtectModelFolderSwapAfterScan`, `TestCheckModelsRoot` (Windows).
 
+**[ID-D4] A held folder only trusted accounts can change.**
+`privatedir.CheckHeldParent(parent fileid.Handle)` reports whether the folder
+`parent` holds lets no other account rename or remove its entries. On Linux
+and macOS it reads only the descriptor: a folder owned by this process's
+effective user or by root, and either writable by neither group nor others,
+or sticky. On Linux the group bits carry the ACL mask; on macOS an extended
+ACL on the folder fails, and a build without the system binding that reads it
+refuses. On Windows it returns nil for a held folder.
+`privatedir.CheckOwnNamespace(h fileid.Handle)` reads the owner and DACL of
+the folder or file `h` holds, through `h` or a handle reopened from its file
+object with `READ_CONTROL`. It admits when the owner is this account,
+LocalSystem or Administrators; a DACL is present; and every entry other than
+an access-denied one, inherit-only entries included, names one of them,
+`CREATOR OWNER` or `OWNER RIGHTS`, or grants none of `FILE_ADD_FILE`,
+`FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD`, `DELETE`, `WRITE_DAC`,
+`WRITE_OWNER`, `GENERIC_WRITE`, `GENERIC_ALL` and `MAXIMUM_ALLOWED`. An entry
+of another type refuses. The models rule (ID-D3) shares its entry walk and
+its trusted set. On Linux and macOS it returns nil. Both refusals wrap
+`errors.ErrUnsupported` and name the folder or file; a zero handle answers
+`fileid.ErrNoFile`.
+
+`fileid.FromFile(ctx, f)` describes a duplicate of an open descriptor on
+every platform. On Linux and macOS, `FromFile` admits the descriptor's volume
+through the descriptor within the caller's deadline before it reads anything
+else, and refuses a volume that is not local with `ErrNotLocalPath`. The
+bound is the earlier of the caller's deadline, whose end returns the
+context's error, and the 500 ms volume deadline. It refuses a symbolic link
+object with `ErrLink`. `fileid.LocalHandle(ctx, h)` reports whether the
+volume holding `h`'s open file is local by the rule `LocalPath` applies to a
+path. On Windows it reads `FileFsDeviceInformation` through the handle and
+refuses a remote device or a network file system. On Linux and macOS a
+`Handle` exists only for a descriptor whose volume was admitted when it was
+described, and `LocalHandle` applies only the test network marker to its
+recorded path. Tests: `TestLocalHandleReadsTheDescriptorsVolume` (fileid, on
+each platform) and `TestHeldWindowsReplaceNeedsOwnNamespace` (cas, Windows).
+
+`privatedir.MakeAt(ctx, parent fileid.Handle, name string)` creates `name`,
+a folder private to this account, in the folder `parent` holds and returns it
+open (O7-DIR). An occupied name returns an error matching `fs.ErrExist` and
+the entry is not opened or changed. An unsafe name returns
+`fileid.ErrUnsafeName`, a zero parent `fileid.ErrNoFile`, and a cancelled
+`ctx` its error before anything is created. On Linux and macOS the parent
+must pass `CheckHeldParent`. On Windows one `NtCreateFile` relative to the
+parent with `FILE_CREATE` and `Make`'s descriptor creates and opens the
+folder, and the protected DACL is verified on the returned handle. On Linux
+and macOS `mkdirat` with mode 0700 and `openat` with `O_NOFOLLOW` create and
+open it; the descriptor must show this account as owner and a directory of
+mode 0700 with two links, and must carry no access or default ACL (Linux) or
+extended ACL (macOS). A created folder that fails returns `ErrNotPrivate`.
+Windows removes it through a delete disposition on the open handle; Linux and
+macOS remove it only while `fstatat` on the name shows the opened
+descriptor's device and inode, and leave any other state as it is, named in
+the error. Tests: `TestMakeAt` and `TestMakeAtUnsharedParent` (privatedir).
+
 ## Interpreters and foreign code
 
 **[ID-I1] Two script-host facts, each bound to its own purpose.**
@@ -1653,6 +2003,32 @@ asks, rights and the Panel consume them and keep no list of their own.
   shows: the evidence and the developer's remedy (turn the `RunAsNode` fuse
   off, build without `BUN_BE_BUN` support, ship an application-named host
   program, sign without the entitlement).
+
+`ScriptHostProgram(program, code)` is the one script-host check (architect
+ruling 40 and its second addendum, 2026-11-24): a program on either section
+of the reviewed list. The first section is the shared interpreters
+(`SharedInterpreterProgram`, which reads that section alone). The second is
+the shared command-line clients a script drives, `curl.exe` and `wget.exe`
+on Windows and `curl` and `wget` elsewhere, named by the trusted signed
+`OriginalName` in `code`, by the file name after an 8.3 alias is resolved,
+or by the program file's own verified signature. An `msix:` family is a
+script host when it is on the reviewed package list or when `code` carries
+the trusted signed `OriginalName` of either section, except Bun's own
+`bun.exe`: a packaged `python.exe`, Python from the Microsoft Store among
+them, is one by its signed name. The gateway, rights' elevated exemption
+(RIGHTS-R27) and asks' `ScriptHostSubject` call it, and so does every rule
+that refuses a script host: an application's host and registration,
+agent enrollment, an owned launch, an answerer (ASK-R7), an engine
+provider and a program reading its own application history.
+`PackagedProgram(path)` names a program file inside an installed package's
+folder by its family, `msix:<family>`, the subject `SubjectProgram` gives
+that package's own processes; the folder counts only when Windows reports it
+as the install folder of the package full name it is named by. An app
+execution alias, the `python.exe` the Microsoft Store puts on the program
+search path among them, names the program it starts, judged the same way.
+Tests: `TestScriptHostProgramCoversBothSections`,
+`TestPackagedScriptHostBySignedName`, `TestInboxCurlMatchesItsSignedName`,
+`TestPackagedProgramReadsAppExecutionAliases`.
 
 The Go primitive `FileStamp(f)` exposes this same held-file metadata key and
 the handle's `FileInfo` to file readers. Its string is opaque and compared
@@ -1719,6 +2095,61 @@ binary in `OA_TEST_STOCK_OPENCODE`, `TestStockOpenCodeBinary`. The rows on
 signed macOS programs need the owner's Mac (`TestMacSignedEntitlementRows`,
 skipped).
 
+## Publishers
+
+Ruling SIGNER-PINNED-GRANTS-AUDIT (decisions/RULINGS-2026-11-22-0.9.0-polish-tickets.md)
+and owner decision 2026-11-23 item 1.
+
+**[ID-G1] A publisher subject names a signed program's publisher and
+product.** `PublisherSubject(program, code, proof)` MUST answer
+`publisher:<publisher>/<product>` only when all of these hold:
+
+1. the proof is `bound` and the platform accepted the signature (`Trusted`);
+2. on Windows, the signature is embedded in the file, not found through a
+   system catalog, and the program lies outside the Windows directory: the
+   operating system's programs share one signer and one product name;
+3. the publisher is, on Windows, the accepted leaf certificate's subject O,
+   CN, C, serialNumber and jurisdictionOfIncorporationCountryName, read from
+   the DER subject, with CN required and a subject carrying any of them more
+   than once naming none: two companies of one name in different countries
+   or registries are two publishers; on macOS, the team id of a signature
+   that satisfies ID-G2;
+4. the product is, on Windows, the signed version resource's ProductName
+   and OriginalFilename, read from the held file Windows verified, so a
+   publisher's programs of one product are separate subjects; on macOS, the
+   signing identifier;
+5. every part is valid UTF-8 of 1..256 bytes with no control, format, line
+   or paragraph separator character, no replacement character and no space
+   at either end; `%`, `/` and `;` are escaped as `%25`, `%2F` and `%3B`;
+   the Windows subject is
+   `publisher:<O>;<CN>;<C>;<serialNumber>;<jurisdiction>/<ProductName>;<OriginalFilename>`
+   and the macOS one `publisher:<team>/<bundle id>`;
+6. the program runs no foreign code (`ClassifyProgram`, ID-I1): a shared
+   interpreter, an application's own interpreter, an Electron image with
+   `RunAsNode` on, a Bun image honouring `BUN_BE_BUN` and a macOS signature
+   allowing injected libraries all keep their path subjects;
+7. the program is a plain absolute path: a package family and a box keep
+   their own subjects.
+
+Names compare by their exact bytes, so a lookalike organisation is another
+publisher. `PublisherSubjectOf(peer)` applies it to a peer's subject program
+and Code. Held by: `publisher_test.go`, `publisher_windows_test.go`
+(`TestWindowsSignedProgramNamesItsPublisherAndProduct` over a copy of a
+program Windows signed, `TestWindowsCatalogSignedProgramNamesNoPublisher`,
+`TestWindowsProgramUnderTheWindowsDirectoryKeepsItsPath`,
+`TestWindowsSharedInterpreterNamesNoPublisher`).
+
+**[ID-G2] A macOS team id names a publisher only through Apple's anchor.**
+The team id and identifier in a signature are written by its signer. An XPC
+peer's Code MUST carry `TeamAnchored`, its team id and its identifier as
+Product at `bound` only when the exact message's code satisfies
+`anchor apple generic and identifier "<identifier>" and certificate
+leaf[subject.OU] = "<team>"` with a Developer ID or Mac App Store leaf
+(`PublisherRequirement`; a development certificate does not), checked with
+`SecCodeCheckValidity` on `SecCodeCreateWithXPCMessage`'s code. A team id
+or identifier outside the grammar the requirement quotes names no
+publisher. A peer over a Unix socket stays at `pid` and names none.
+
 ## [Limits](https://openabstractions.github.io/reference.html#concept-identity.proof-limits), side by side
 
 | | Windows (npipe) | macOS (unix) | macOS (XPC) | Linux (unix) |
@@ -1780,10 +2211,11 @@ socket drift `ID-M1` measures, not by the code identity itself.
 | call | outcomes |
 |---|---|
 | `OfHandle`, `OfConn` | a `Peer` with a `Proof` per attribute, or `ErrNotServerEnd` (`ID-E1`), `ErrRemotePeer` (`ID-E2`), `ErrUnsupportedConn` (`ID-E3`), `ErrUnimplemented` (`ID-E4`), `ErrMustReadFirst` (`ID-E6`, Windows) |
-| `Bind`, `BindConn`, `BindLoopback` | a `Binding`, or the same errors, plus `ErrNoBinding` when this platform has no primitive for it (`ID-T5`) and, on a later recheck, `ErrPeerMoved` (`ID-T3`, `ID-T4`) |
+| `Bind`, `BindConn`, `BindLoopback` | a `Binding`, or the same errors, plus `ErrNoBinding` when this platform has no primitive for it (`ID-T5`) and, on a later recheck, `ErrPeerMoved` (`ID-T3`, `ID-T4`), or `ErrPeerGone` for a half-closed Windows loopback connection whose creator has exited (`ID-T3`) |
 | `Check` | nil, or an error naming every attribute that fell short (`ID-C1`) |
 | `Sockets`, `AllSockets`, `CheckTreeLoopback`, `CheckLoopbackOnly` | the sockets, or nil; `ErrBeyondLoopback` for an owned socket beyond loopback or an unobserved own listener; `ErrNoBinding` off Windows (`ID-T7`) |
 | `BindUnixServer` | a `Binding` of the listening process; `ErrUnsupportedConn` for a connection that is not AF_UNIX, `ErrPeerGone` for a server process that cannot be opened, `ErrPeerMoved` for one created after the connection or a later answer naming another, `ErrNoBinding` where no primitive exists (`ID-T8`) |
+| `BindInheritedUnixServer` | a `Binding` whose server is the calling launcher or a member of the engine's job; `ErrPeerMoved` for any other server, at bind or at a recheck, `ErrNoBinding` for a nil job or a job that cannot answer, `ErrUnsupportedConn` for a connection that is not AF_UNIX (`ID-T8`) |
 | `CanEver` | nil, or an error naming the attribute this platform can never prove |
 | `CheckElevatedHelper` | nil, or `ErrNotHelper` naming the first condition that failed (`ID-H1`) |
 | impersonation (Windows) | the identity, or `ErrImpersonationStuck` when `RevertToSelf` itself fails (`ID-E7`) |
@@ -1897,6 +2329,65 @@ the image path as `Executable`. serve's OpenCode session compares the path's
 test program compares the path with its own fixture binaries. The baseline for this
 classification is
 `git grep -n 'Path.AtLeast(' -- '*.go' ':!*_test.go' ':!openabstractions-flat/abstraction-identity/*'`.
+
+## Containers and boxes
+
+**[ID-O1] A container comes from the kernel, and a box is proven by its
+name.** On Windows every `User` this package reads from a token (a pipe
+peer's, a loopback peer's and `Self`) carries `Container` when the token
+belongs to an AppContainer: `Kind` `appcontainer` and `ID` the container SID,
+both read from the token (`TokenIsAppContainer`, `TokenAppContainerSid`), at
+the proof of the `User` itself. A token outside any container leaves
+`Container` zero, and one whose container cannot be read leaves it zero with a
+note. `Box` MUST be set only when all three hold: the user is this process's
+own account; the profile name Windows records for that SID in this account's
+hive (`Mappings\<SID>\Moniker`) derives exactly that SID
+(`DeriveAppContainerSidFromAppContainerName`), so the name is accepted only as
+the preimage of the kernel's SID; and the name has the OA box form
+`oa.app.<app>.<workspace>`, where `<app>` is 1 to 40 lower-case ASCII
+letters, digits and hyphens not starting with a hyphen and `<workspace>` is
+exactly 16 lower-case hex digits (`BoxOfProfile`). `Box` is then
+`<app>/<workspace>`. Every other container keeps an empty `Box` and a note.
+The identity.thrift `Container` record is the shared shape of this field
+(sandboxing ruling A1).
+
+`SubjectProgram` MUST name a peer whose user, at `kernel` proof, carries a
+`Box` as `box:<app>/<workspace>`, whatever its image: an interpreter inside a
+box acts as the box's app (ruling A1). Every other peer keeps the subject this
+contract states elsewhere; outside a box a shared interpreter stays
+unregistrable (ID-I1). Box subjects are their own grammar (`ParseBoxSubject`,
+`ValidBoxSubject`): `box:<app>/<workspace>` names one box and `box:<app>`
+names every box of the app, the rule rights falls back to (RIGHTS-B1).
+`ValidOneBoxSubject` accepts the first form and `ValidBoxAppSubject` the
+second, the target of a first-use question about a box (asks ASK-B1).
+`ValidSubjectProgram` answers false for a box subject, so every validator of
+an actor or a stored rule keeps refusing one; `ValidCallerProgram` accepts
+`ValidSubjectProgram`'s programs and the subject of one box, for a store that
+keys a caller's own records. A box subject compares by its bytes: rights,
+`SameSubjectProgram` and `NormalizeSubjectProgram`, which leaves it as it is.
+
+`BoxSubjectOf` reads a peer's box subject at `kernel` proof. A service that
+keys a caller's own records by the caller's image (an ask's owner, a job's
+owner, a storage area, a cursor, a holder row) MUST key a boxed caller by its
+box subject instead: `ScopeProgram` is the clean image path, or the box
+subject for a boxed peer. Two boxes running one image, and that image run
+outside every box, hold distinct scopes; no image path spells a box subject,
+so a box never owns a record made before boxes existed. A caller outside
+every box keeps its scope byte for byte. Tests: `TestBoxedAskersNeverShareTheImagesQuestions`,
+`TestBoxedJobOwnersNeverShareTheImagesScope`, `TestABoxedBindingIsItsBox`,
+storage `TestBoxedCallerOwnsItsBoxAndNeverTheImage`, router
+`TestBoxedCallerIsAttributedToItsBox`, resource `TestBoxedCallerReadsOnlyItsBoxRows`,
+serve `TestBoxedProgramsReachTheRuntimeAsTheirBoxes`.
+
+Any process of the account at medium integrity can create a profile with a
+box's name and start a program in it, as it can start any program; a box
+subject gives it nothing a same-account process lacks. The box defends the
+account from what runs inside it, which runs at low integrity with the
+container's grants alone.
+
+Tests: `TestBoxNames`, `TestSubjectProgramOfBox`; provider kit
+`TestBoxRuntime` and `TestBoxPythonActsAsApp` (a real AppContainer peer over
+a pipe reports its SID and box, and its subject is the box).
 
 ## Not built
 

@@ -14,6 +14,10 @@ func check(string) error {
 	return fmt.Errorf("no owner check on %s", runtime.GOOS)
 }
 
+func checkHeldDir(*os.File) error {
+	return fmt.Errorf("no owner check on %s", runtime.GOOS)
+}
+
 const privateFileRead = false
 
 func checkFileHandle(*os.File, fs.FileInfo) error {

@@ -2,9 +2,8 @@
 
 *For transport and client-library authors writing Rust.*
 
-This page is for whoever builds or embeds an OA client transport in Rust, or a
-generated Rust capability client on top of it. An application calling a
-capability resolves a typed client through the facade instead.
+An application calling a capability resolves a typed client through the
+facade.
 
 Install the runtime first: https://openabstractions.org/adopt.html
 
@@ -99,5 +98,5 @@ deadline refuses before opening a connection.
 
 Current execution evidence covers Windows/MSVC only. The isolated Rust fixture
 uses an installed static prefix and copied outside consumer, tests protocol
-faults with a Go peer, and leaves the application directory empty. Generated typed job, logging and storage clients have separate focused fixtures.
-This transport page does not qualify Linux/macOS execution.
+faults with a Go peer, and leaves the application directory empty. Linux and
+macOS execution through this crate is unrecorded.

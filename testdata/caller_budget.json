@@ -1,0 +1,6 @@
+[
+  {"name":"configured_only","context_ms":null,"configured_ms":8000,"min_remaining_exclusive_ms":7000,"max_remaining_inclusive_ms":8000,"timeout_at_ms":8000},
+  {"name":"shorter_caller_deadline","context_ms":3000,"configured_ms":8000,"min_remaining_exclusive_ms":2000,"max_remaining_inclusive_ms":3000,"timeout_at_ms":null},
+  {"name":"no_budget","context_ms":null,"configured_ms":0,"min_remaining_exclusive_ms":null,"max_remaining_inclusive_ms":null,"timeout_at_ms":null},
+  {"name":"longer_caller_deadline","context_ms":8000,"configured_ms":3000,"min_remaining_exclusive_ms":7000,"max_remaining_inclusive_ms":8000,"timeout_at_ms":null}
+]

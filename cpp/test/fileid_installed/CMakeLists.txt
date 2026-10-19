@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(fileid_installed_consumer LANGUAGES CXX)
-find_package(abstraction_fileid 0.8 CONFIG REQUIRED)
+find_package(abstraction_fileid 0.9 CONFIG REQUIRED)
 if(TARGET abstraction::ipc)
     message(FATAL_ERROR "FileID package must not import the IPC target")
 endif()

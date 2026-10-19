@@ -161,13 +161,20 @@ private:
 };
 
 namespace detail {
+inline uint32_t abi_budget(Deadline deadline) {
+    if (deadline == Deadline::max()) return OA_IPC_NO_BUDGET;
+    const auto now = Clock::now();
+    if (deadline <= now) return 0;
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<uint32_t>(std::min<decltype(left)>(left, OA_IPC_NO_BUDGET - 1));
+}
+
 // Internal C++ bridge keeps cancellation ownership private. Facade owns the
 // default-discovery decision; the native library owns all platform policy.
 struct RuntimeActivationAccess {
     static oa_ipc_status call(const ServerExpectation& server, Deadline deadline,
                               const CancellationToken& token, int32_t& outcome) {
-        auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
-        const auto ms=left<=0?0:static_cast<uint32_t>(std::min<decltype(left)>(left,UINT32_MAX));
+        const auto ms=abi_budget(deadline);
         const oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation),1,server.principal_kind,0,
             server.principal.data(),server.principal.size(),server.program.data(),server.program.size()};
         return oa_ipc_activate_runtime(&expected,ms,token.handle_.get(),&outcome);
@@ -195,8 +202,7 @@ public:
         : Stream(path, deadline, CancellationToken{}) {}
     Stream(const std::string& path, Deadline deadline, CancellationToken token,
            const std::optional<ServerExpectation>& server = std::nullopt) {
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        auto ms = left <= 0 ? 0 : static_cast<uint32_t>(std::min<decltype(left)>(left, UINT32_MAX));
+        const auto ms = detail::abi_budget(deadline);
         if (server) {
             const oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation),1,
                 server->principal_kind,0,server->principal.data(),server->principal.size(),

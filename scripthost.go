@@ -53,11 +53,36 @@ var sharedInterpreterNames = map[string]bool{
 	"presentationhost.exe":            true,
 }
 
+// sharedClientNames is the reviewed list's second section (architect ruling
+// 40, 2026-11-24): shared command-line clients a script drives, keyed like
+// sharedInterpreterNames on the signed OriginalFilename. A script that calls
+// one acts through it, so the client's signature covers the client and says
+// nothing about the script. "Script host" names a program on either section
+// (ScriptHostProgram); the rules of TD83 read the first section alone
+// (SharedInterpreterProgram, ruling 40's second addendum).
+var sharedClientNames = map[string]bool{
+	"curl.exe": true, // inbox on Windows 10 1803 and later, catalog-signed
+	"wget.exe": true,
+}
+
 // SharedInterpreterName reports whether originalName, a program's signed
-// OriginalFilename, names a reviewed shared interpreter. The comparison
-// ignores case.
+// OriginalFilename, names a shared interpreter on the reviewed list's first
+// section. The comparison ignores case.
 func SharedInterpreterName(originalName string) bool {
 	return sharedInterpreterNames[strings.ToLower(originalName)]
+}
+
+// sharedClientName reports whether originalName, a program's signed
+// OriginalFilename, names a shared command-line client on the reviewed list's
+// second section. The comparison ignores case.
+func sharedClientName(originalName string) bool {
+	return sharedClientNames[strings.ToLower(originalName)]
+}
+
+// scriptHostName reports whether originalName, a signed OriginalFilename,
+// names a program on either section of the reviewed list.
+func scriptHostName(originalName string) bool {
+	return SharedInterpreterName(originalName) || sharedClientName(originalName)
 }
 
 // sharedInterpreterFileNames is the reviewed list of shared interpreters by
@@ -85,6 +110,19 @@ var sharedInterpreterFileNames = map[string]bool{
 	"tclsh": true, "wish": true, "expect": true, "java": true, "javaw": true, "jshell": true,
 	"dotnet": true, "julia": true, "rscript": true,
 	"awk": true, "gawk": true, "mawk": true, "nawk": true,
+}
+
+// sharedClientFileNames is the reviewed list's second section by file-name
+// stem, the form macOS and Linux programs carry: every entry of
+// sharedClientNames without ".exe".
+var sharedClientFileNames = map[string]bool{"curl": true, "wget": true}
+
+// sharedClientFileName reports whether a program's file name, or its path
+// with either separator, names a shared command-line client, by the stems
+// SharedInterpreterFileName reads (wget2 reads wget).
+func sharedClientFileName(program string) bool {
+	base, stem := interpreterStems(program)
+	return sharedClientFileNames[base] || sharedClientFileNames[stem]
 }
 
 // SharedInterpreterFileName reports whether a program's file name, or its

@@ -13,7 +13,7 @@ import (
 )
 
 func TestProtectModelFolderAtBorrowsLiveHandles(t *testing.T) {
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	dir := filepath.Join(root, "set")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)

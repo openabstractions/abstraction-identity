@@ -26,8 +26,7 @@ The same test is registered as ServerTrust in the native library's normal test
 block. Windows and Linux with SO_PEERPIDFD support prove exact bytes, wrong
 principal/image refusal before payload, copied expectations, deadline and active
 read cancellation, and unchanged handle counts after repeated cleanup. macOS
-explicitly tests PROOF_UNAVAILABLE; its native execution remains unverified in
-this work. Older Linux kernels refuse the requested proof and cannot run the
+tests PROOF_UNAVAILABLE. Older Linux kernels refuse the requested proof and cannot run the
 successful binding controls. Existing ABI-1 open calls remain unverified; users
 of dynamic libraries must require the new verified-open symbol explicitly.
 
@@ -46,8 +45,8 @@ endpoint:
 
 - The server runs a file other than the one now at the expected installed
   name, including when the running image was renamed away and another file
-  was put at its old name. On this Windows build (26200)
-  `QueryFullProcessImageNameW` follows a rename of the running image.
+  was put at its old name. `QueryFullProcessImageNameW` follows a rename of
+  the running image.
 - On Linux, a server whose image was deleted and replaced; it no longer passes
   by its `(deleted)` name.
 - On Windows, a server running a case-twin of the installed file in a

@@ -136,3 +136,17 @@ func serverQueryEntries(sids []*windows.SID, mask windows.ACCESS_MASK) []windows
 	}
 	return entries
 }
+
+// serverQueryAdmitted reports whether this process holds a server query
+// admission for the AppContainer sid (AdmitServerQueries). The runtime holds
+// one for every box recorded under its box root, and for an OpenCode session's
+// box, and releases it when the record goes: it is the box record the
+// low-integrity rule reads (lowIntegrity, ruling 40 addendum).
+func serverQueryAdmitted(sid string) bool {
+	if sid == "" {
+		return false
+	}
+	serverQueries.Lock()
+	defer serverQueries.Unlock()
+	return serverQueries.counts[sid] > 0
+}

@@ -72,6 +72,10 @@ type Peer struct {
 	// evidenceValidUntil bounds reuse of time-sensitive captured evidence.
 	// A zero value means no such expiry was recorded.
 	evidenceValidUntil time.Time
+	// boxJob records that the pinned process is a member of its box's job
+	// object (bindBoxJob, ruling 40's second addendum). A Windows peer in a
+	// box's container without it reports no Box.
+	boxJob bool
 }
 
 // User is a security principal. Which fields are populated depends on the
@@ -104,6 +108,12 @@ type User struct {
 	// restricting SIDs can deny access the account itself has. An unreadable
 	// flag reads restricted.
 	Restricted bool
+
+	// Container is the operating-system container the user's process runs
+	// in, read from its token with the rest of the User: the AppContainer
+	// and, when its profile name proves one, the OA box (ID-O1). Zero for a
+	// process outside any container.
+	Container Container
 
 	// POSIX.
 	UID int // -1 when unknown
@@ -151,6 +161,12 @@ func (u User) String() string {
 		if u.Restricted {
 			s += " restricted"
 		}
+		if u.Container.In() {
+			s += " container=" + u.Container.ID
+			if u.Container.Box != "" {
+				s += " box=" + u.Container.Box
+			}
+		}
 		return s
 	case "posix":
 		s := fmt.Sprintf("uid=%d gid=%d", u.UID, u.GID)
@@ -192,6 +208,10 @@ type Process struct {
 	// describe one process instance consistently; whether that instance is
 	// the peer is a separate question, and on macOS sockets it is the
 	// unanswered one. See CONTRACT.md.
+	//
+	// On darwin, PID and Generation together are the process instance key,
+	// and StartTime there is descriptive, for logs. SameProcessInstance
+	// compares instances (ID-M8).
 	Generation uint32
 }
 
@@ -242,6 +262,29 @@ type Code struct {
 	// name on disk can be anything.
 	Description  string
 	OriginalName string
+
+	// Organization and CommonName are the O and CN attributes of the
+	// Authenticode leaf certificate's subject on Windows, copied from the
+	// signature Windows accepted. All are empty when the subject carries
+	// one of those attributes more than once, when Trusted is false, for a catalog
+	// signature, and on every other platform. Product is the ProductName of
+	// the signed version resource on Windows, and the signing identifier
+	// (the bundle id) of a signature anchored to Apple on macOS.
+	// PublisherSubject keys a signed program's rights on them.
+	Organization string
+	CommonName   string
+	// Country, SerialNumber and Jurisdiction are the same subject's C,
+	// serialNumber and jurisdictionOfIncorporationCountryName attributes,
+	// read on the same terms; each is empty when absent.
+	Country      string
+	SerialNumber string
+	Jurisdiction string
+	Product      string
+	// TeamAnchored is true on macOS when the validated signature also
+	// satisfies "anchor apple generic", the leaf certificate's OU is TeamID
+	// and the identifier is Product: the team id was issued by Apple, not
+	// written by the signer. False elsewhere.
+	TeamAnchored bool
 
 	// TeamID is the Apple Developer team identifier out of the validated
 	// signature on macOS, and empty elsewhere.

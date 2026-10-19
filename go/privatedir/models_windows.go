@@ -480,34 +480,19 @@ func checkModelsDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *windows.SID) e
 	if dacl == nil {
 		return errors.New("it has no DACL, which admits everyone")
 	}
-	var allowed []*windows.SID
-	for _, kind := range []windows.WELL_KNOWN_SID_TYPE{windows.WinLocalSystemSid, windows.WinBuiltinAdministratorsSid} {
-		sid, err := windows.CreateWellKnownSid(kind)
-		if err != nil {
-			return err
-		}
-		allowed = append(allowed, sid)
+	allowed, err := trustedSet(user)
+	if err != nil {
+		return err
 	}
-	allowed = append(allowed, user)
-	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(dacl, i, &ace); err != nil {
-			return err
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
-				continue
-			}
-			return fmt.Errorf("its DACL holds an entry of type %d", ace.Header.AceType)
-		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		ok := false
-		for _, a := range allowed {
-			ok = ok || sid.Equals(a)
-		}
-		if !ok {
+	return walkDACL(dacl, func(kind byte, _ windows.ACCESS_MASK, sid *windows.SID) error {
+		switch {
+		case kind == windows.ACCESS_DENIED_ACE_TYPE:
+			return nil
+		case kind != windows.ACCESS_ALLOWED_ACE_TYPE:
+			return fmt.Errorf("its DACL holds an entry of type %d", kind)
+		case !allowed.has(sid):
 			return fmt.Errorf("its DACL admits %v", sid)
 		}
-	}
-	return nil
+		return nil
+	})
 }

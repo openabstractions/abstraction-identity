@@ -48,11 +48,40 @@ func ClassifyProgram(program string, code Code) Code {
 }
 
 // SharedInterpreterProgram is ClassifyProgram's SharedInterpreter alone,
-// without reading the program image's markers: the check a decision makes
-// for every program (rights RIGHTS-R22's default exclusion).
+// without reading the program image's markers: a program on the reviewed
+// list's first section, the interpreters (TD83). A shared command-line
+// client is not one; ScriptHostProgram reads both sections.
 func SharedInterpreterProgram(program string, code Code) bool {
 	shared, _ := sharedInterpreter(program, code)
 	return shared
+}
+
+// ScriptHostProgram reports whether program is a script host (architect
+// ruling 40 and its second addendum, 2026-11-24): a program on either
+// section of the reviewed list, a shared interpreter (SharedInterpreterProgram)
+// or a shared command-line client a script drives (curl, wget). program is
+// a subject program, a path or an msix:<family>, and code is the evidence the
+// caller holds about it, whose OriginalName counts only when Trusted. A
+// client is named by its trusted signed OriginalName, its file name after its
+// 8.3 alias is resolved, or the program file's own verified signature, so a
+// renamed signed copy is still one. A packaged program is a script host by
+// its family (SharedInterpreterPackage) or by the trusted signed OriginalName
+// of its image, so Python from the Microsoft Store, whose python.exe carries
+// its signed name, is one whatever its family is called. A packaged image
+// named as Bun itself is an application's own standalone image, as
+// sharedInterpreter reads one, and stays its package's. This is the one
+// script-host check: the gateway, rights' elevated exemption and asks'
+// ScriptHostSubject read it.
+func ScriptHostProgram(program string, code Code) bool {
+	if SharedInterpreterProgram(program, code) {
+		return true
+	}
+	if strings.HasPrefix(program, PackagedProgramPrefix) {
+		return code.Trusted && scriptHostName(code.OriginalName) && !bunFileName(code.OriginalName)
+	}
+	return code.Trusted && sharedClientName(code.OriginalName) ||
+		sharedClientFileName(program) || sharedClientFileName(CanonicalProgramPath(program)) ||
+		sharedClientName(signedInterpreterName(program))
 }
 
 // sharedInterpreter reports whether program is a shared interpreter, and
@@ -134,7 +163,7 @@ func readVenvAt(program string) venvState {
 	return state
 }
 
-// signedInterpreters caches, by file stamp, the shared-interpreter name a
+// signedInterpreters caches, by file stamp, the reviewed-list name a
 // program file's own signed version resource carries, "" for none. A file
 // replaced or rewritten in place has another stamp and is verified again.
 var signedInterpreters fileCache[string]
@@ -146,11 +175,12 @@ var verifyProgramFile = verifyOpenFile
 // and its trusted OriginalName names a shared interpreter, so a renamed
 // signed copy is still caught.
 func signedSharedInterpreterFile(program string) bool {
-	return signedInterpreterName(program) != ""
+	return SharedInterpreterName(signedInterpreterName(program))
 }
 
 // signedInterpreterName is the trusted OriginalName of the file at program
-// when it names a shared interpreter, and "" otherwise. A
+// when it names a program on either section of the reviewed list, a shared
+// interpreter or a shared command-line client, and "" otherwise. A
 // missing file, a non-local path and a platform without file verification
 // read as no evidence, and a failed read is not remembered. The file is held
 // open and stamped before the verification and again after it; the name is
@@ -176,7 +206,7 @@ func signedInterpreterName(program string) string {
 		return ""
 	}
 	name := ""
-	if code.Trusted && SharedInterpreterName(code.OriginalName) {
+	if code.Trusted && scriptHostName(code.OriginalName) {
 		name = code.OriginalName
 	}
 	signedInterpreters.keep(f, stamp, name)

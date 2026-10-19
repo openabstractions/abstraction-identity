@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,15 +20,47 @@ func sddl(sid string) string {
 	return fmt.Sprintf("O:%sD:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)", sid, sid)
 }
 
+// What MakeAdmitting gives an AppContainer: on the folder itself read,
+// write and execute (FILE_GENERIC_READ, FILE_GENERIC_WRITE and
+// FILE_GENERIC_EXECUTE), so it adds files and folders but cannot delete or
+// rename the folder; on what the folder holds the same and DELETE.
+const (
+	containerFolder = "0x1201bf"
+	containerHeld   = "0x1301bf"
+)
+
 // Make creates dir with the private descriptor applied at creation, so
 // there is no moment when it carries the parent's inherited entries.
 // CreateDirectory refuses an existing path, a link included (fs.ErrExist).
-func Make(dir string) error {
+func Make(dir string) error { return makeWith(dir, "") }
+
+// MakeAdmitting is Make with entries for container, one AppContainer's SID
+// (S-1-15-2 and seven sub-authorities): it may read and write in the folder
+// and read, write and delete what it holds. A provider makes an engine's
+// launch folder this way when the engine runs in that container and binds
+// its socket in the folder (provider kit KIT-P7); the folder is the
+// launch's own and is removed with it. Any other SID is refused, the groups
+// of every AppContainer (S-1-15-2-1, S-1-15-2-2) included.
+func MakeAdmitting(dir, container string) error {
+	sid, err := windows.StringToSid(container)
+	if err != nil {
+		return fmt.Errorf("privatedir: %q is not an AppContainer SID", container)
+	}
+	// Judged on the canonical text, as identity's listen judges a pipe's
+	// container.
+	parts := strings.Split(sid.String(), "-")
+	if len(parts) != 11 || parts[2] != "15" || parts[3] != "2" {
+		return fmt.Errorf("privatedir: %s is not one AppContainer's SID", sid)
+	}
+	return makeWith(dir, fmt.Sprintf("(A;;%s;;;%s)(A;OICIIO;%s;;;%s)", containerFolder, sid, containerHeld, sid))
+}
+
+func makeWith(dir, extra string) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString(sddl(user.User.Sid.String()))
+	sd, err := windows.SecurityDescriptorFromString(sddl(user.User.Sid.String()) + extra)
 	if err != nil {
 		return err
 	}
@@ -89,14 +122,42 @@ func check(dir string) error {
 	if err != nil {
 		return err
 	}
+	return checkDirectory(attributes, func() (*windows.SECURITY_DESCRIPTOR, error) {
+		return windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	})
+}
+
+func checkHeldDir(dir *os.File) error {
+	raw, err := dir.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var checkErr error
+	if err := raw.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		var info windows.ByHandleFileInformation
+		if checkErr = windows.GetFileInformationByHandle(h, &info); checkErr != nil {
+			return
+		}
+		checkErr = checkDirectory(info.FileAttributes, func() (*windows.SECURITY_DESCRIPTOR, error) {
+			return windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT,
+				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+		})
+	}); err != nil {
+		return err
+	}
+	return checkErr
+}
+
+func checkDirectory(attributes uint32, descriptor func() (*windows.SECURITY_DESCRIPTOR, error)) error {
 	if attributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return errors.New("it is not a directory")
 	}
 	if attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return errors.New("it is a link or junction")
 	}
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	sd, err := descriptor()
 	if err != nil {
 		return err
 	}

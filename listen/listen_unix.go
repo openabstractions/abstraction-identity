@@ -155,3 +155,5 @@ func Endpoint(service string) string {
 	}
 	return os.TempDir() + "/openabstractions-" + service + "-" + os.Getenv("USER") + ".sock"
 }
+
+func (*unixListener) localParkedListener() {}

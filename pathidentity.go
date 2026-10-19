@@ -80,6 +80,9 @@ func SameNormalizedSubjectProgramKeyed(a, b string, keyA, keyB func() string) bo
 // ProgramKey is fileid.ProgramKey.
 func ProgramKey(program string) string { return fileid.ProgramKey(program) }
 
+// FollowedProgramKey is fileid.FollowedProgramKey.
+func FollowedProgramKey(program string) string { return fileid.FollowedProgramKey(program) }
+
 // ValidSubjectProgram is fileid.ValidSubjectProgram.
 func ValidSubjectProgram(program string) bool { return fileid.ValidSubjectProgram(program) }
 

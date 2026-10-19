@@ -3,7 +3,22 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, UNTRUSTED, PROOF_UNAVAILABLE
+from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, TIMEOUT, UNTRUSTED, PROOF_UNAVAILABLE
+
+
+def caller_wait():
+    """Seconds a wait for an event this test caused may take.
+
+    The bound is what remains of the invoking runner's deadline
+    (OA_CHECK_TEST_DEADLINE), or five minutes without one. A loaded machine
+    delays the event, and the wait ends when the event arrives.
+    """
+    import os
+    import time
+    deadline = os.environ.get("OA_CHECK_TEST_DEADLINE")
+    if deadline is None:
+        return 300.0
+    return max(float(deadline) - time.time(), 0.0)
 
 
 class Native:
@@ -30,7 +45,7 @@ class Native:
     def _session_call(self, endpoint, length, millis, token, expected, frame, size, limit, flags, out, sent):
         self.in_open = True
         self.opened.set()
-        assert self.signalled.wait(2)
+        assert self.signalled.wait(caller_wait())
         self.in_open = False
         return CANCELLED
 
@@ -96,8 +111,8 @@ class TransportTests(unittest.TestCase):
             signal.start()
             close.start()
             start.wait()
-            signal.join(2)
-            close.join(2)
+            signal.join(caller_wait())
+            close.join(caller_wait())
             self.assertFalse(signal.is_alive() or close.is_alive())
             parent.close()
             self.assertEqual(sorted(native.released), [1, 2])
@@ -114,9 +129,9 @@ class TransportTests(unittest.TestCase):
                 outcomes.append(error.status)
         worker = threading.Thread(target=read)
         worker.start()
-        self.assertTrue(native.opened.wait(1))
+        self.assertTrue(native.opened.wait(caller_wait()))
         parent.signal()
-        worker.join(2)
+        worker.join(caller_wait())
         self.assertFalse(worker.is_alive())
         self.assertEqual(outcomes, [CANCELLED])
         child.close()
@@ -134,8 +149,8 @@ class TransportTests(unittest.TestCase):
             closer.start()
             creator.start()
             start.wait()
-            closer.join(2)
-            creator.join(2)
+            closer.join(caller_wait())
+            creator.join(caller_wait())
             self.assertFalse(closer.is_alive() or creator.is_alive())
             self.assertEqual(len(children), 1)
             self.assertIn(2, native.signalled)
@@ -213,6 +228,20 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(caught.exception.status, CANCELLED)
             self.assertEqual(original.deadline, 102)
 
+    def test_unbudgeted_scope_and_negative_configured_timeout(self):
+        native = Native()
+        unbudgeted = FrameTransport(native, "endpoint").call_scope()
+        self.assertIsNone(unbudgeted.deadline)
+        with self.assertRaises(FrameError) as caught:
+            FrameTransport(native, "endpoint", timeout=-1).exchange_frame(b"expired")
+        self.assertEqual(caught.exception.status, TIMEOUT)
+        self.assertFalse(native.opened.is_set())
+        native.signalled.set()
+        deadline = time.monotonic() + caller_wait()
+        with self.assertRaises(FrameError) as caught:
+            FrameTransport(native, "endpoint", timeout=-1, deadline=deadline).exchange_frame(b"caller wins")
+        self.assertEqual(caught.exception.status, CANCELLED)
+
     def test_bootstrap_size_change_retries_with_bound(self):
         library = Library.__new__(Library)
         calls = []
@@ -249,11 +278,11 @@ class TransportTests(unittest.TestCase):
                 failures.append(error.status)
         worker = threading.Thread(target=opening)
         worker.start()
-        self.assertTrue(native.opened.wait(1))
+        self.assertTrue(native.opened.wait(caller_wait()))
         closer = threading.Thread(target=token.close)
         closer.start()
         token.signal()
-        worker.join(2); closer.join(2)
+        worker.join(caller_wait()); closer.join(caller_wait())
         self.assertFalse(worker.is_alive() or closer.is_alive())
         self.assertEqual(failures, [CANCELLED])
         self.assertEqual(native.release_count, 1)
@@ -368,6 +397,114 @@ class TransportTests(unittest.TestCase):
         original.write_frame(b"tell")
         self.assertEqual(seen, [(b"endpoint", b"123", b"/installed/runtime", b"ask", 64, 0), ("released", 99)] * 3 +
                          [(b"endpoint", b"123", b"/installed/runtime", b"tell", 64, 1)])
+
+    def test_timed_session_callback_and_exact_plain_fallback(self):
+        plain, head, tail = b"plain", b"head:", b":tail"
+
+        class TimedNative:
+            features = 1 | 4 | 8 | 16
+            copied = C.create_string_buffer(b"reply")
+
+            def __init__(self):
+                self.calls = []
+                self.callback_addresses = []
+
+            def _features(self):
+                return self.features
+
+            def _session_call(self, endpoint, length, millis, signal, expected, frame, size, limit, flags, answer, sent):
+                self.calls.append(("plain", endpoint, frame, size, flags))
+                if not flags & 1:
+                    answer._obj.value = 99
+                return 0
+
+            def _session_call_timed(self, endpoint, length, millis, signal, expected, frame, size, limit, flags,
+                                    retime, context, answer, sent):
+                self.calls.append(("timed", endpoint, frame, size, flags))
+                for remaining in (4294967295, 7, 0):
+                    data, count = C.c_void_p(), C.c_size_t()
+                    status = retime(context, remaining, C.byref(data), C.byref(count))
+                    if status:
+                        return status
+                    self.calls.append(C.string_at(data, count.value))
+                    self.callback_addresses.append(data.value)
+                answer._obj.value = 99
+                return 0
+
+            def _reply_data(self, answer, size):
+                size._obj.value = 5
+                return C.addressof(self.copied)
+
+            def _reply_release(self, answer):
+                self.calls.append(("release", answer.value))
+
+        class InheritedTransport(FrameTransport):
+            pass
+
+        class LegacyTransport(FrameTransport):
+            def exchange_frame(self, frame):
+                self.library.calls.append(("custom", frame))
+                return b"custom reply"
+
+        class OptedInTransport(LegacyTransport):
+            def _exchange_frame_timed(self, frame, timed_head, timed_tail):
+                return super()._exchange_frame_timed(frame, timed_head, timed_tail)
+
+        limit = len(head) + 10 + len(tail)
+        native = TimedNative()
+        legacy = LegacyTransport(native, "endpoint", sessions=True, max_frame=limit)
+        self.assertEqual(legacy._exchange_frame_timed(plain, head, tail), b"custom reply")
+        self.assertEqual(native.calls, [("custom", plain)])
+
+        caller = threading.get_ident()
+        callbacks = []
+        memmove = C.memmove
+
+        def copy(*args):
+            callbacks.append(threading.get_ident())
+            return memmove(*args)
+
+        # A supplied budget selects retiming on an ABI-1 library that still
+        # interprets the no-budget sentinel as a long local limit.
+        callback_budget = 1
+        for transport_type in (InheritedTransport, OptedInTransport):
+            with self.subTest(transport=transport_type.__name__):
+                native = TimedNative()
+                transport = transport_type(native, "endpoint", sessions=True, max_frame=limit, timeout=callback_budget)
+                callbacks.clear()
+                with patch.object(C, "memmove", side_effect=copy):
+                    self.assertEqual(transport._exchange_frame_timed(plain, head, tail), b"reply")
+                self.assertEqual(callbacks, [caller] * 9)
+                self.assertEqual(len(native.callback_addresses), 3)
+                self.assertEqual(len(set(native.callback_addresses)), 1)
+                self.assertTrue(native.callback_addresses[0])
+                self.assertEqual(native.calls, [("timed", b"endpoint", plain, len(plain), 4), b"head:4294967295:tail",
+                                                b"head:7:tail", b"head:0:tail", ("release", 99)])
+
+        for case in ("feature missing", "symbol missing", "frame limit", "single", "xpc", "raw", "oneway", "unbudgeted"):
+            with self.subTest(case=case):
+                native = TimedNative()
+                if case == "feature missing":
+                    native.features &= ~16
+                if case == "symbol missing":
+                    native._session_call_timed = None
+                size = len(head) + 10 + len(tail) - (case == "frame limit")
+                endpoint = "xpc:fixture" if case == "xpc" else "endpoint"
+                budget = 0 if case == "unbudgeted" else callback_budget
+                transport = FrameTransport(native, endpoint, sessions=case != "single", max_frame=size,
+                                           timeout=budget)
+                flags = 0 if case == "xpc" else 4
+                if case == "single":
+                    flags |= 2
+                if case == "oneway":
+                    transport.write_frame(plain)
+                    self.assertEqual(native.calls, [("plain", transport.endpoint, plain, len(plain), flags | 1)])
+                    continue
+                if case == "raw":
+                    self.assertEqual(transport.exchange_frame(plain), b"reply")
+                else:
+                    self.assertEqual(transport._exchange_frame_timed(plain, head, tail), b"reply")
+                self.assertEqual(native.calls, [("plain", transport.endpoint, plain, len(plain), flags), ("release", 99)])
 
     def test_missing_framed_entrypoint_refuses_without_raw_stream_fallback(self):
         with self.assertRaises(FrameError) as caught:

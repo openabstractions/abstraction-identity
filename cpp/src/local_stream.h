@@ -29,11 +29,15 @@
 namespace abstraction { namespace local_stream {
 using Clock = std::chrono::steady_clock;
 using Deadline = Clock::time_point;
+inline constexpr auto no_deadline = Deadline::max();
 enum class Status { Ok, Timeout, Disconnected, IoError, Cancelled };
 namespace detail {
 inline int remaining_ms(Deadline deadline) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    return left <= 0 ? 0 : static_cast<int>(std::min<decltype(left)>(left, INT_MAX));
+    if (deadline == no_deadline) return -1;
+    const auto now = Clock::now();
+    if (deadline <= now) return 0;
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::min<decltype(left)>(left, INT_MAX));
 }
 // ------------------------------------------------------------------ windows ---
 //
@@ -109,8 +113,8 @@ inline HANDLE open_pipe(const std::string& path, Deadline deadline, Cancellation
     if (cancellation) {
         for (;;) {
             if (cancellation->requested()) { ::SetLastError(ERROR_OPERATION_ABORTED); return INVALID_HANDLE_VALUE; }
-            const int left = remaining_ms(deadline);
-            if (left <= 0) { ::SetLastError(ERROR_TIMEOUT); return INVALID_HANDLE_VALUE; }
+            const int left = deadline == no_deadline ? INT_MAX : remaining_ms(deadline);
+            if (left == 0) { ::SetLastError(ERROR_TIMEOUT); return INVALID_HANDLE_VALUE; }
             HANDLE h = ::CreateFileW(wide.c_str(), client_access, 0, nullptr,
                                      OPEN_EXISTING, flags, nullptr);
             if (h != INVALID_HANDLE_VALUE) return h;
@@ -128,7 +132,7 @@ inline HANDLE open_pipe(const std::string& path, Deadline deadline, Cancellation
         if (::GetLastError() != ERROR_PIPE_BUSY || attempt == 1) return INVALID_HANDLE_VALUE;
         const int left = remaining_ms(deadline);
         // Wait inside the remaining budget, never beyond it.
-        if (left <= 0 || !::WaitNamedPipeW(wide.c_str(), static_cast<DWORD>(left))) {
+        if (left == 0 || !::WaitNamedPipeW(wide.c_str(), static_cast<DWORD>(left))) {
             return INVALID_HANDLE_VALUE;
         }
     }
@@ -159,7 +163,7 @@ inline void suppress_sigpipe(int fd) {
 
 inline bool wait_ready(int fd, short events, Deadline deadline, Cancellation* cancellation) {
     const int left = remaining_ms(deadline);
-    if (left <= 0) return false;
+    if (left == 0) return false;
     struct pollfd pfd[2]{};
     pfd[0].fd = fd;
     pfd[0].events = events;
@@ -174,7 +178,7 @@ inline bool wait_ready(int fd, short events, Deadline deadline, Cancellation* ca
         }
         if (rc == 0) return false;                 // the deadline
         if (errno != EINTR) return false;
-        if (remaining_ms(deadline) <= 0) return false;  // a signal, then the deadline
+        if (remaining_ms(deadline) == 0) return false;  // a signal, then the deadline
     }
 }
 
@@ -328,7 +332,7 @@ private:
     }
     bool budget() {
         if (cancellation_ && cancellation_->requested()) {status_=Status::Cancelled;return false;}
-        if (detail::remaining_ms(deadline_) > 0) return true;
+        if (deadline_ == no_deadline || Clock::now() < deadline_) return true;
         status_ = Status::Timeout;
         return false;
     }

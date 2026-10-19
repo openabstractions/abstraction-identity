@@ -28,7 +28,7 @@ pub const PROOF_UNAVAILABLE: i32 = constants::IPC_PROOF_UNAVAILABLE;
 /// Optional ABI-1 native proof of an initial open I/O failure before any write.
 /// This status is outside the generated service/wire status records.
 pub const OPEN_IO_ERROR: i32 = 10;
-/// The budget a call gets when its caller names none (IPC-D1).
+/// Legacy fallback used by receivers. `FrameTransport` applies its caller's budget.
 pub const DEFAULT_CALL_BUDGET: Duration = Duration::from_millis(constants::IPC_DEFAULT_CALL_BUDGET_MS as u64);
 const DEFAULT_MAX_FRAME: usize = constants::IPC_DEFAULT_MAX_FRAME as usize;
 const MAX_FRAME: usize = constants::IPC_CLIENT_MAX_FRAME as usize;
@@ -38,6 +38,23 @@ pub struct ServerExpectation {
     pub principal_kind: u32,
     pub principal: String,
     pub program: String,
+}
+impl ServerExpectation {
+    fn validate(&self) -> Result<(), Error> {
+        if ![1, 2].contains(&self.principal_kind) || self.principal.is_empty()
+            || self.program.is_empty() || self.principal.contains('\0') || self.program.contains('\0') {
+            return Err(error(INVALID_ARGUMENT, "invalid server expectation"));
+        }
+        Ok(())
+    }
+
+    // The returned pointers borrow the strings for one synchronous native call.
+    fn native(&self) -> NativeExpectation {
+        NativeExpectation { struct_size: std::mem::size_of::<NativeExpectation>() as u32,
+            version: 1, principal_kind: self.principal_kind, reserved: 0,
+            principal: self.principal.as_ptr().cast(), principal_length: self.principal.len(),
+            program: self.program.as_ptr().cast(), program_length: self.program.len() }
+    }
 }
 #[repr(C)]
 struct NativeExpectation {
@@ -75,6 +92,22 @@ extern "C" {
         reply: *mut *mut c_void,
         sent: *mut usize,
     ) -> i32;
+    #[cfg(oa_ipc_timed_static)]
+    fn oa_ipc_session_call_timed(
+        endpoint: *const c_char,
+        length: usize,
+        timeout_ms: u32,
+        signal: *mut c_void,
+        server: *const NativeExpectation,
+        frame: *const c_void,
+        frame_length: usize,
+        max_reply: u32,
+        flags: u32,
+        retime: unsafe extern "C" fn(*mut c_void, u32, *mut *const c_void, *mut usize) -> i32,
+        context: *mut c_void,
+        reply: *mut *mut c_void,
+        sent: *mut usize,
+    ) -> i32;
     fn oa_ipc_reply_data(reply: *const c_void, length: *mut usize) -> *const u8;
     fn oa_ipc_reply_release(reply: *mut c_void);
 }
@@ -83,6 +116,59 @@ const CALL_SINGLE_EXCHANGE: u32 = 2;
 const FEATURE_SINGLE_EXCHANGE: u32 = 4;
 const CALL_REPORT_OPEN_FAILURE: u32 = 4;
 const FEATURE_OPEN_FAILURE: u32 = 8;
+const FEATURE_TIMED_CALL: u32 = 16;
+const FEATURE_CALLER_BUDGET: u32 = 32;
+const NO_BUDGET: u32 = u32::MAX;
+const MAX_TIMEOUT_DIGITS: usize = 10;
+
+#[cfg(oa_ipc_timed_static)]
+struct Retiming<'a> {
+    head: &'a [u8],
+    tail: &'a [u8],
+    frames: Vec<Vec<u8>>,
+}
+
+#[cfg(oa_ipc_timed_static)]
+unsafe extern "C" fn retime_frame(
+    context: *mut c_void,
+    mut remaining: u32,
+    frame: *mut *const c_void,
+    frame_length: *mut usize,
+) -> i32 {
+    if context.is_null() || frame.is_null() || frame_length.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    // The synchronous C call borrows this context and invokes the callback
+    // on its calling thread. It may keep earlier output spans until it returns.
+    let context = unsafe { &mut *context.cast::<Retiming<'_>>() };
+    let mut digits = [0; MAX_TIMEOUT_DIGITS];
+    let mut first = digits.len();
+    loop {
+        first -= 1;
+        digits[first] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let digits = &digits[first..];
+    // The transport checked the size with room for all ten digits.
+    let size = context.head.len() + digits.len() + context.tail.len();
+    let mut bytes = Vec::new();
+    if context.frames.try_reserve(1).is_err() || bytes.try_reserve_exact(size).is_err() {
+        return NO_MEMORY;
+    }
+    bytes.extend_from_slice(context.head);
+    bytes.extend_from_slice(digits);
+    bytes.extend_from_slice(context.tail);
+    let data = bytes.as_ptr().cast();
+    context.frames.push(bytes);
+    unsafe {
+        *frame = data;
+        *frame_length = size;
+    }
+    OK
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -112,10 +198,9 @@ fn error(status: i32, message: &'static str) -> Error {
 fn version() -> Result<(), Error> {
     // No pointers or ownership cross this ABI query.
     if unsafe { oa_ipc_version() } != 1 {
-        Err(error(INVALID_ARGUMENT, "unsupported IPC ABI"))
-    } else {
-        Ok(())
+        return Err(error(INVALID_ARGUMENT, "unsupported IPC ABI"));
     }
+    Ok(())
 }
 
 pub fn runtime_endpoint() -> Result<String, Error> {
@@ -152,14 +237,18 @@ pub fn runtime_endpoint() -> Result<String, Error> {
     Err(error(INVALID_ARGUMENT, "bootstrap changed repeatedly"))
 }
 
-/// Milliseconds left before `deadline`, rounded up, or `TIMEOUT` once it passed.
-fn budget(deadline: Instant, message: &'static str) -> Result<u32, Error> {
+/// The remaining caller budget, or the native no-budget sentinel when absent.
+fn budget(deadline: Option<Instant>, message: &'static str) -> Result<u32, Error> {
+    let Some(deadline) = deadline else { return Ok(NO_BUDGET); };
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(error(TIMEOUT, message));
     }
-    // Whole milliseconds, a started one counted.
-    Ok(remaining.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32)
+    Ok(finite_millis(remaining))
+}
+
+fn finite_millis(remaining: Duration) -> u32 {
+    remaining.as_nanos().div_ceil(1_000_000).min((NO_BUDGET - 1) as u128) as u32
 }
 
 /// Selects the installed runtime's identity through the shared native selector,
@@ -171,14 +260,13 @@ fn budget(deadline: Instant, message: &'static str) -> Result<u32, Error> {
 /// `FrameTransport::with_server_expectation` for every connection that must
 /// reach that runtime.
 pub fn select_runtime(
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
     cancellation: Option<&Cancellation>,
 ) -> Result<ServerExpectation, Error> {
     version()?;
+    let deadline = deadline.into();
     let millis = budget(deadline, "runtime selection deadline expired")?;
-    let signal = cancellation
-        .map(|s| s.0 .0.as_ptr())
-        .unwrap_or(ptr::null_mut());
+    let signal = Cancellation::native_handle(cancellation);
     let mut raw = ptr::null_mut();
     // The borrowed signal outlives this synchronous call; the selection is
     // released below on every path after its strings are copied.
@@ -223,9 +311,7 @@ pub fn select_runtime(
         program: text(server.program, server.program_length)?,
     };
     drop(selection);
-    if Instant::now() >= deadline {
-        return Err(error(TIMEOUT, "runtime selection deadline expired"));
-    }
+    budget(deadline, "runtime selection deadline expired")?;
     Ok(selected)
 }
 
@@ -241,22 +327,17 @@ pub enum ActivationOutcome {
 }
 
 /// Requires a paired native library exporting the runtime activation extension.
-pub fn activate_runtime(expected: &ServerExpectation, deadline: Instant,
+pub fn activate_runtime(expected: &ServerExpectation, deadline: impl Into<Option<Instant>>,
                         cancellation: Option<&Cancellation>) -> Result<ActivationOutcome, Error> {
     version()?;
+    let deadline = deadline.into();
     let millis = budget(deadline, "runtime activation deadline expired")?;
-    if ![1, 2].contains(&expected.principal_kind) || expected.principal.is_empty()
-        || expected.program.is_empty() || expected.principal.contains('\0') || expected.program.contains('\0') {
-        return Err(error(INVALID_ARGUMENT, "invalid server expectation"));
-    }
+    expected.validate()?;
     if unsafe { oa_ipc_features() } & 2 == 0 {
         return Err(error(PROOF_UNAVAILABLE, "native runtime activation unavailable"));
     }
-    let native = NativeExpectation { struct_size: std::mem::size_of::<NativeExpectation>() as u32,
-        version: 1, principal_kind: expected.principal_kind, reserved: 0,
-        principal: expected.principal.as_ptr().cast(), principal_length: expected.principal.len(),
-        program: expected.program.as_ptr().cast(), program_length: expected.program.len() };
-    let signal = cancellation.map(|s| s.0 .0.as_ptr()).unwrap_or(ptr::null_mut());
+    let native = expected.native();
+    let signal = Cancellation::native_handle(cancellation);
     let mut outcome = 0;
     // Expected strings and the borrowed cancellation remain live for the full call.
     let status = unsafe { oa_ipc_activate_runtime(&native, millis, signal, &mut outcome) };
@@ -284,6 +365,10 @@ impl Drop for Signal {
 #[derive(Clone)]
 pub struct Cancellation(Arc<Signal>);
 impl Cancellation {
+    fn native_handle(token: Option<&Self>) -> *mut c_void {
+        token.map_or(ptr::null_mut(), |s| s.0 .0.as_ptr())
+    }
+
     pub fn new() -> Result<Self, Error> {
         version()?;
         let mut raw = ptr::null_mut();
@@ -311,6 +396,8 @@ pub struct FrameTransport {
     sessions: bool,
 }
 impl FrameTransport {
+    /// `Duration::ZERO` leaves calls without a configured budget. A supplied
+    /// absolute deadline applies in preference to this per-call setting.
     pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Result<Self, Error> {
         let endpoint = endpoint.into();
         if endpoint.is_empty()
@@ -337,14 +424,7 @@ impl FrameTransport {
         self
     }
     pub fn with_server_expectation(mut self, server: ServerExpectation) -> Result<Self, Error> {
-        if ![1, 2].contains(&server.principal_kind)
-            || server.principal.is_empty()
-            || server.program.is_empty()
-            || server.principal.as_bytes().contains(&0)
-            || server.program.as_bytes().contains(&0)
-        {
-            return Err(error(INVALID_ARGUMENT, "invalid server expectation"));
-        }
+        server.validate()?;
         self.server = Some(server);
         Ok(self)
     }
@@ -364,22 +444,17 @@ impl FrameTransport {
         Ok(self)
     }
     fn millis(&self) -> Result<u32, Error> {
-        let remaining = self
-            .deadline
-            .map(|d| d.saturating_duration_since(Instant::now()))
-            .unwrap_or(self.timeout);
-        if remaining.is_zero() {
-            return Err(error(TIMEOUT, "call deadline expired"));
+        if let Some(deadline) = self.deadline {
+            return budget(Some(deadline), "call deadline expired");
         }
-        // Whole milliseconds, a started one counted.
-        Ok(remaining.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32)
+        Ok(if self.timeout.is_zero() { NO_BUDGET } else { finite_millis(self.timeout) })
     }
-    fn call_flags(&self, features: u32, one_way: bool) -> Result<u32, Error> {
+    fn call_flags(&self, features: u32, one_way: bool, timed: bool) -> Result<u32, Error> {
         let message = self.endpoint.starts_with("xpc:");
-        if message && features & 1 == 0 {
+        if !timed && message && features & 1 == 0 {
             return Err(error(PROOF_UNAVAILABLE, "native XPC transport unavailable"));
         }
-        let single = !self.sessions && !message;
+        let single = !timed && !self.sessions && !message;
         if single && features & FEATURE_SINGLE_EXCHANGE == 0 {
             return Err(error(PROOF_UNAVAILABLE, "native single-exchange transport unavailable"));
         }
@@ -387,48 +462,92 @@ impl FrameTransport {
            (if single { CALL_SINGLE_EXCHANGE } else { 0 }) |
            (if !message && features & FEATURE_OPEN_FAILURE != 0 { CALL_REPORT_OPEN_FAILURE } else { 0 }))
     }
-    fn session_call(&self, frame: &[u8], one_way: bool) -> Result<Vec<u8>, Error> {
+    fn timed_parts<'a>(
+        &self,
+        symbol: bool,
+        features: u32,
+        timed: Option<(&'a [u8], &'a [u8])>,
+    ) -> Option<(&'a [u8], &'a [u8])> {
+        timed.filter(|(head, tail)| {
+            symbol
+                && features & FEATURE_TIMED_CALL != 0
+                && head.len()
+                    .checked_add(MAX_TIMEOUT_DIGITS)
+                    .and_then(|size| size.checked_add(tail.len()))
+                    .is_some_and(|size| size <= self.limit)
+        })
+    }
+    fn session_call(
+        &self,
+        frame: &[u8],
+        one_way: bool,
+        timed: Option<(&[u8], &[u8])>,
+    ) -> Result<Vec<u8>, Error> {
         version()?;
         if frame.len() > self.limit {
             return Err(error(INVALID_ARGUMENT, "outbound frame too large"));
         }
-        let flags = self.call_flags(unsafe { oa_ipc_features() }, one_way)?;
+        let features = unsafe { oa_ipc_features() };
+        let timed = self.timed_parts(
+            cfg!(oa_ipc_timed_static),
+            features,
+            if one_way { None } else { timed },
+        );
+        // A timed call lets C negotiate or choose its native message path.
+        // Ordinary calls keep the entry point and flags they used before.
+        let flags = self.call_flags(features, one_way, timed.is_some())?;
         let millis = self.millis()?;
-        let signal = self
-            .cancellation
-            .as_ref()
-            .map(|s| s.0 .0.as_ptr())
-            .unwrap_or(ptr::null_mut());
-        let expected = self.server.as_ref().map(|server| NativeExpectation {
-            struct_size: std::mem::size_of::<NativeExpectation>() as u32,
-            version: 1,
-            principal_kind: server.principal_kind,
-            reserved: 0,
-            principal: server.principal.as_ptr().cast(),
-            principal_length: server.principal.len(),
-            program: server.program.as_ptr().cast(),
-            program_length: server.program.len(),
-        });
+        // An older ABI-1 library accepts the sentinel as a long local limit.
+        // Preserve the session selection but leave that fallback off the wire.
+        let timed = timed.filter(|_| millis != NO_BUDGET || features & FEATURE_CALLER_BUDGET != 0);
+        let signal = Cancellation::native_handle(self.cancellation.as_ref());
+        let expected = self.server.as_ref().map(ServerExpectation::native);
         let mut reply = ptr::null_mut();
         let mut sent = 0usize;
+        let server = expected
+            .as_ref()
+            .map_or(ptr::null(), |e| e as *const NativeExpectation);
         // Every span is borrowed for this synchronous call; the reply is owned
         // by the native library until released below.
         let status = unsafe {
-            oa_ipc_session_call(
-                self.endpoint.as_ptr().cast(),
-                self.endpoint.len(),
-                millis,
-                signal,
-                expected
-                    .as_ref()
-                    .map_or(ptr::null(), |e| e as *const NativeExpectation),
-                frame.as_ptr().cast(),
-                frame.len(),
-                self.limit as u32,
-                flags,
-                &mut reply,
-                &mut sent,
-            )
+            match timed {
+                #[cfg(oa_ipc_timed_static)]
+                Some((head, tail)) => {
+                    let mut context = Retiming {
+                        head,
+                        tail,
+                        frames: Vec::new(),
+                    };
+                    oa_ipc_session_call_timed(
+                        self.endpoint.as_ptr().cast(),
+                        self.endpoint.len(),
+                        millis,
+                        signal,
+                        server,
+                        frame.as_ptr().cast(),
+                        frame.len(),
+                        self.limit as u32,
+                        flags,
+                        retime_frame,
+                        ptr::from_mut(&mut context).cast(),
+                        &mut reply,
+                        &mut sent,
+                    )
+                }
+                _ => oa_ipc_session_call(
+                    self.endpoint.as_ptr().cast(),
+                    self.endpoint.len(),
+                    millis,
+                    signal,
+                    server,
+                    frame.as_ptr().cast(),
+                    frame.len(),
+                    self.limit as u32,
+                    flags,
+                    &mut reply,
+                    &mut sent,
+                ),
+            }
         };
         let bytes = if status == OK && !reply.is_null() {
             let mut length = 0usize;
@@ -456,10 +575,10 @@ impl FrameTransport {
         Ok(bytes)
     }
     pub fn exchange_frame(&self, frame: &[u8]) -> Result<Vec<u8>, Error> {
-        self.session_call(frame, false)
+        self.session_call(frame, false, None)
     }
     pub fn write_frame(&self, frame: &[u8]) -> Result<(), Error> {
-        self.session_call(frame, true).map(|_| ())
+        self.session_call(frame, true, None).map(|_| ())
     }
 }
 
@@ -467,24 +586,64 @@ impl FrameTransport {
 mod tests {
     use super::*;
     #[test]
+    fn timed_call_retains_the_original_for_unsupported_paths() {
+        let ordinary = FrameTransport::new("unused", Duration::from_secs(1))
+            .unwrap()
+            .with_limit(12)
+            .unwrap();
+        let parts = Some((b"x".as_slice(), b"y".as_slice()));
+        assert_eq!(ordinary.timed_parts(true, FEATURE_TIMED_CALL, parts), parts);
+        assert_eq!(ordinary.timed_parts(false, FEATURE_TIMED_CALL, parts), None);
+        assert_eq!(ordinary.timed_parts(true, 0, parts), None);
+        assert_eq!(ordinary.timed_parts(true, FEATURE_TIMED_CALL, None), None);
+        let oversized = Some((b"xx".as_slice(), b"y".as_slice()));
+        assert_eq!(ordinary.timed_parts(true, FEATURE_TIMED_CALL, oversized), None);
+        let xpc = FrameTransport::new("xpc:unused", Duration::from_secs(1)).unwrap();
+        assert_eq!(xpc.timed_parts(true, FEATURE_TIMED_CALL, parts), parts);
+    }
+
+    #[cfg(oa_ipc_timed_static)]
+    #[test]
+    fn retime_keeps_each_returned_span_through_three_callbacks() {
+        let mut context = Retiming { head: b"head:", tail: b"\ntail", frames: Vec::new() };
+        let mut spans = Vec::new();
+        for remaining in [u32::MAX, 17, 0] {
+            let mut frame = ptr::null();
+            let mut length = 0;
+            assert_eq!(unsafe {
+                retime_frame(ptr::from_mut(&mut context).cast(), remaining, &mut frame, &mut length)
+            }, OK);
+            spans.push((frame, length));
+        }
+        for ((frame, length), expected) in spans.into_iter().zip([
+            b"head:4294967295\ntail".as_slice(), b"head:17\ntail", b"head:0\ntail",
+        ]) {
+            assert_eq!(unsafe { std::slice::from_raw_parts(frame.cast::<u8>(), length) }, expected);
+        }
+    }
+
+    #[test]
     fn native_feature_admission_preserves_single_session_and_xpc_modes() {
         let ordinary = FrameTransport::new("unused", Duration::from_secs(1)).unwrap();
         for features in [0, 1, 2, 3] {
-            assert_eq!(ordinary.call_flags(features, false).unwrap_err().status, PROOF_UNAVAILABLE);
+            assert_eq!(ordinary.call_flags(features, false, false).unwrap_err().status, PROOF_UNAVAILABLE);
         }
-        assert_eq!(ordinary.call_flags(4, false).unwrap(), 2);
-        assert_eq!(ordinary.call_flags(4, true).unwrap(), 3);
-        assert_eq!(ordinary.call_flags(12, false).unwrap(), 6);
-        assert_eq!(ordinary.call_flags(12, true).unwrap(), 7);
+        assert_eq!(ordinary.call_flags(4, false, false).unwrap(), 2);
+        assert_eq!(ordinary.call_flags(4, true, false).unwrap(), 3);
+        assert_eq!(ordinary.call_flags(12, false, false).unwrap(), 6);
+        assert_eq!(ordinary.call_flags(12, true, false).unwrap(), 7);
+        assert_eq!(ordinary.call_flags(FEATURE_TIMED_CALL, false, true).unwrap(), 0);
+        assert_eq!(ordinary.call_flags(FEATURE_TIMED_CALL | 12, false, true).unwrap(), 4);
         let session = ordinary.with_sessions(true);
-        assert_eq!(session.call_flags(0, false).unwrap(), 0);
-        assert_eq!(session.call_flags(0, true).unwrap(), 1);
-        assert_eq!(session.call_flags(8, false).unwrap(), 4);
+        assert_eq!(session.call_flags(0, false, false).unwrap(), 0);
+        assert_eq!(session.call_flags(0, true, false).unwrap(), 1);
+        assert_eq!(session.call_flags(8, false, false).unwrap(), 4);
         let message = FrameTransport::new("xpc:fixture", Duration::from_secs(1)).unwrap();
-        assert_eq!(message.call_flags(4, false).unwrap_err().status, PROOF_UNAVAILABLE);
-        assert_eq!(message.call_flags(1, false).unwrap(), 0);
-        assert_eq!(message.call_flags(1, true).unwrap(), 1);
-        assert_eq!(message.call_flags(9, false).unwrap(), 0);
+        assert_eq!(message.call_flags(4, false, false).unwrap_err().status, PROOF_UNAVAILABLE);
+        assert_eq!(message.call_flags(1, false, false).unwrap(), 0);
+        assert_eq!(message.call_flags(1, true, false).unwrap(), 1);
+        assert_eq!(message.call_flags(9, false, false).unwrap(), 0);
+        assert_eq!(message.call_flags(FEATURE_TIMED_CALL, false, true).unwrap(), 0);
     }
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
@@ -800,7 +959,9 @@ mod tests {
     fn invalid_before_open() {
         assert!(FrameTransport::new("bad\0endpoint", Duration::from_secs(1)).is_err());
         let t = FrameTransport::new("unused", Duration::ZERO).unwrap();
-        assert_eq!(t.exchange_frame(b"x").unwrap_err().status, TIMEOUT);
+        assert_eq!(t.millis().unwrap(), NO_BUDGET);
+        let expired = t.clone().with_deadline(Instant::now());
+        assert_eq!(expired.exchange_frame(b"x").unwrap_err().status, TIMEOUT);
         assert_eq!(
             t.with_limit(1)
                 .unwrap()
@@ -851,5 +1012,13 @@ impl abstraction_frame::FrameTransport for FrameTransport {
     }
     fn exchange_frame(&self, frame: &[u8]) -> Result<Vec<u8>, Self::Error> {
         FrameTransport::exchange_frame(self, frame)
+    }
+    fn exchange_frame_timed(
+        &self,
+        frame: &[u8],
+        timed_head: &[u8],
+        timed_tail: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.session_call(frame, false, Some((timed_head, timed_tail)))
     }
 }

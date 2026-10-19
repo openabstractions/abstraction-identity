@@ -3,6 +3,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,10 @@ func openSignatureFile(path string) (*os.File, error) {
 // and the accepted native trust state. The exported path API retains its own
 // final same-file check.
 func verifyOpenFile(f *os.File, path string, opts *Options) (Code, Proof, error) {
+	return verifyOpenFileCaptured(f, path, opts, nil)
+}
+
+func verifyOpenFileCaptured(f *os.File, path string, opts *Options, publisherKey *string) (Code, Proof, error) {
 	if !localDrivePath(path) || !localDrive(path, driveType) {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
@@ -49,7 +54,32 @@ func verifyOpenFile(f *os.File, path string, opts *Options) (Code, Proof, error)
 	if err != nil {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
-	return verifyHeld(windows.Handle(f.Fd()), p, opts.checkRevocation())
+	return verifyHeldCaptured(windows.Handle(f.Fd()), p, opts.checkRevocation(), publisherKey)
+}
+
+// verifyHeldFileCaptured uses the handle's final path as a native policy
+// hint and reads evidence from the handle. Under oa_identitytest the trust
+// anchor can answer Code and Proof for a listed file, as in verifyImage.
+func verifyHeldFileCaptured(f *os.File, opts *Options, publisherKey *string) (Code, Proof, error) {
+	if publisherKey != nil {
+		*publisherKey = ""
+	}
+	path, ok := heldFilePath(f, "")
+	if !ok {
+		return Code{}, ProofNone, errors.New("the held file could not be named")
+	}
+	code, verdict, err := verifyOpenFileCaptured(f, path, opts, publisherKey)
+	var injected bool
+	if err == nil {
+		if testCode, ok := identityTestTrust(windows.Handle(f.Fd())); ok {
+			code, verdict = testCode, ProofBound
+			injected = true
+		}
+	}
+	if publisherKey != nil && (err != nil || injected || !code.Trusted || code.Catalog || verdict != ProofBound) {
+		*publisherKey = ""
+	}
+	return code, verdict, err
 }
 
 // verifyPathFile runs the same Authenticode policy and signer read verifyImage

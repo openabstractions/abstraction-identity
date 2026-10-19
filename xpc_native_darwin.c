@@ -7,6 +7,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <libproc.h>
 #include <limits.h>
 #include <pthread.h>
@@ -19,14 +20,29 @@
 #include <xpc/xpc.h>
 
 #define OA_PROTOCOL 1
-#define OA_WAIT_SLICE_NS (10ull * 1000ull * 1000ull)
 #define OA_MAX_CONNECTIONS 512
 #define OA_MAX_SESSIONS 128
 #define OA_MAX_ACTIVE_REQUESTS 256
 
+/* A cancellation wakes the one wait sleeping on it: fire signals the
+   semaphore that wait registered. */
 struct oa_xpc_cancel {
   atomic_uchar fired;
+  pthread_mutex_t mutex;
+  dispatch_semaphore_t waiter;
+  pthread_mutex_t *cond_mutex;
+  pthread_cond_t *cond;
 };
+/* The calls in flight on one client's connections. An invalid or interrupted
+   connection ends every one of them at once (unavailable); each connection's
+   event handler holds a reference until its final invalid event. */
+typedef struct reply_wait reply_wait;
+typedef struct {
+  pthread_mutex_t mutex;
+  reply_wait *pending;
+  atomic_uchar broken;
+  atomic_uint refs;
+} oa_xpc_waits;
 struct oa_xpc_process {
   SecCodeRef code;
 };
@@ -42,7 +58,7 @@ struct oa_xpc_request {
   oa_xpc_identity identity;
   char path[PROC_PIDPATHINFO_MAXSIZE];
   char generation[96];
-  char identifier[256], team[128], cdhash[129], status[256];
+  char identifier[256], team[128], cdhash[129], status[256], refusal[96];
   atomic_uchar replied, closed;
   uint8_t one_way;
   dispatch_semaphore_t done;
@@ -68,14 +84,27 @@ struct oa_xpc_listener {
   size_t max_frame;
   atomic_uchar closed;
   atomic_uint refs;
+  /* An anonymous listener serves one runtime: the process it handed its
+     endpoint to (A4). It takes no handoffs itself. */
+  uint8_t anonymous;
+  atomic_int bound_pid;
+  uint32_t bound_euid;
 };
 struct oa_xpc_client {
   xpc_connection_t bootstrap, session;
   dispatch_queue_t queue;
   char *generation, *expected_path, *requirement;
   uint32_t expected_euid;
+  /* The bootstrap reply's coherent connection pid (ID-M3), recorded when
+     validate_expected accepted it, for ConfirmServerInstance (ID-M8). */
+  int32_t server_pid;
+  /* Set once ConfirmServerInstance has proven server_pid's instance: every
+     later reply must come from that pid (ID-M8). Zero until then. */
+  atomic_int pinned_pid;
   size_t max_reply;
   atomic_uchar closed;
+  oa_xpc_waits *waits;
+  uint8_t bootstrap_watched, session_watched;
 };
 
 uint64_t oa_xpc_now_ns(void) {
@@ -118,13 +147,61 @@ oa_xpc_status oa_xpc_cancel_create(oa_xpc_cancel **out) {
   if (!out)
     return OA_XPC_INVALID_ARGUMENT;
   *out = calloc(1, sizeof(**out));
-  return *out ? OA_XPC_OK : OA_XPC_SYSTEM;
+  if (!*out)
+    return OA_XPC_SYSTEM;
+  pthread_mutex_init(&(*out)->mutex, NULL);
+  return OA_XPC_OK;
 }
 void oa_xpc_cancel_fire(oa_xpc_cancel *c) {
-  if (c)
-    atomic_store(&c->fired, 1);
+  if (!c)
+    return;
+  pthread_mutex_lock(&c->mutex);
+  atomic_store(&c->fired, 1);
+  if (c->waiter)
+    dispatch_semaphore_signal(c->waiter);
+  if (c->cond) {
+    pthread_mutex_lock(c->cond_mutex);
+    pthread_cond_broadcast(c->cond);
+    pthread_mutex_unlock(c->cond_mutex);
+  }
+  pthread_mutex_unlock(&c->mutex);
 }
-void oa_xpc_cancel_free(oa_xpc_cancel *c) { free(c); }
+/* Registers the condition a wait sleeps on; the waiter calls this without
+   holding m, and fire takes m after the token's own mutex. */
+static void cancel_watch_cond(oa_xpc_cancel *c, pthread_mutex_t *m,
+                              pthread_cond_t *cv) {
+  if (!c)
+    return;
+  pthread_mutex_lock(&c->mutex);
+  c->cond_mutex = m;
+  c->cond = cv;
+  pthread_mutex_unlock(&c->mutex);
+}
+/* Sleeps on cv until it is signalled or the caller's deadline passes. */
+static int cond_deadline_wait(pthread_cond_t *cv, pthread_mutex_t *m,
+                              uint64_t deadline) {
+  if (!deadline)
+    return pthread_cond_wait(cv, m);
+  uint64_t now = oa_xpc_now_ns();
+  if (now >= deadline)
+    return ETIMEDOUT;
+  uint64_t span = deadline - now;
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += (time_t)(span / 1000000000ull);
+  ts.tv_nsec += (long)(span % 1000000000ull);
+  if (ts.tv_nsec >= 1000000000) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000;
+  }
+  return pthread_cond_timedwait(cv, m, &ts);
+}
+void oa_xpc_cancel_free(oa_xpc_cancel *c) {
+  if (!c)
+    return;
+  pthread_mutex_destroy(&c->mutex);
+  free(c);
+}
 static int cancelled(oa_xpc_cancel *c) { return c && atomic_load(&c->fired); }
 static int valid_service_name(const char *service) {
   if (!service)
@@ -153,6 +230,86 @@ static void copy_url(CFTypeRef value, char *out, size_t size) {
   if (value && CFGetTypeID(value) == CFURLGetTypeID())
     CFURLGetFileSystemRepresentation((CFURLRef)value, 1, (UInt8 *)out, size);
 }
+/* Code signing bits (kern/cs_blobs.h), read from kSecCodeInfoStatus. */
+#define OA_CS_VALID 0x00000001u
+#define OA_CS_GET_TASK_ALLOW 0x00000004u
+#define OA_CS_FORCED_LV 0x00000010u
+#define OA_CS_REQUIRE_LV 0x00002000u
+#define OA_CS_RUNTIME 0x00010000u
+#define OA_CS_DEBUGGED 0x10000000u
+static int entitled(CFDictionaryRef info, const char *name) {
+  CFTypeRef all = CFDictionaryGetValue(info, kSecCodeInfoEntitlementsDict);
+  if (!all || CFGetTypeID(all) != CFDictionaryGetTypeID())
+    return 0;
+  CFStringRef key = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+  if (!key)
+    return 1;
+  CFTypeRef value = CFDictionaryGetValue((CFDictionaryRef)all, key);
+  CFRelease(key);
+  return value == kCFBooleanTrue;
+}
+/* The cdhash of the static code at path, independent of the message. */
+static int static_cdhash(const char *path, char *out, size_t size) {
+  out[0] = 0;
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+      NULL, (const UInt8 *)path, (CFIndex)strlen(path), 0);
+  SecStaticCodeRef code = NULL;
+  CFDictionaryRef info = NULL;
+  if (url && SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) ==
+                 errSecSuccess &&
+      SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &info) ==
+          errSecSuccess &&
+      info)
+    copy_hex(CFDictionaryGetValue(info, kSecCodeInfoUnique), out, size);
+  if (info)
+    CFRelease(info);
+  if (code)
+    CFRelease(code);
+  if (url)
+    CFRelease(url);
+  return out[0] != 0;
+}
+static int requirement_holds(SecCodeRef code, const char *cdhash) {
+  char text[160];
+  snprintf(text, sizeof(text), "cdhash H\"%s\"", cdhash);
+  CFStringRef string =
+      CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+  if (!string)
+    return 0;
+  SecRequirementRef requirement = NULL;
+  OSStatus st =
+      SecRequirementCreateWithString(string, kSecCSDefaultFlags, &requirement);
+  CFRelease(string);
+  if (st != errSecSuccess || !requirement)
+    return 0;
+  st = SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement);
+  CFRelease(requirement);
+  return st == errSecSuccess;
+}
+/* Ruling 2026-12-06 section 3 (ID-M6), conditions 2 to 5. Returns NULL when
+   the code proves a program, else the condition that failed. */
+static const char *program_refusal(SecCodeRef code, CFDictionaryRef info,
+                                   const char *path) {
+  char hash[129];
+  if (!path[0] || !static_cdhash(path, hash, sizeof(hash)))
+    return "the program file's static code could not be read";
+  if (!requirement_holds(code, hash))
+    return "the running code fails the requirement of the file at its path";
+  uint32_t flags = 0;
+  CFTypeRef value = CFDictionaryGetValue(info, kSecCodeInfoStatus);
+  if (value && CFGetTypeID(value) == CFNumberGetTypeID())
+    CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &flags);
+  if (!(flags & OA_CS_VALID) || !(flags & OA_CS_RUNTIME))
+    return "the code runs without hardened runtime";
+  if (!(flags & (OA_CS_REQUIRE_LV | OA_CS_FORCED_LV)) &&
+      entitled(info, "com.apple.security.cs.disable-library-validation"))
+    return "the code runs without library validation";
+  if (flags & (OA_CS_GET_TASK_ALLOW | OA_CS_DEBUGGED))
+    return "the code allows or has a debugger";
+  if (entitled(info, "com.apple.security.cs.allow-dyld-environment-variables"))
+    return "the code allows dyld environment variables";
+  return NULL;
+}
 static oa_xpc_status identify(xpc_object_t message,
                               xpc_connection_t handler_peer,
                               oa_xpc_request *r) {
@@ -165,26 +322,35 @@ static oa_xpc_status identify(xpc_object_t message,
   if (st != errSecSuccess || !code) {
     return OA_XPC_UNTRUSTED;
   }
+  /* ID-M2: nothing is read from the signing information until the code is
+     valid. */
   st = SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL);
   if (st != errSecSuccess) {
     CFRelease(code);
     return OA_XPC_UNTRUSTED;
   }
   CFDictionaryRef info = NULL;
-  st = SecCodeCopySigningInformation(
-      code, kSecCSSigningInformation | kSecCSRequirementInformation, &info);
+  st = SecCodeCopySigningInformation(code,
+                                     kSecCSSigningInformation |
+                                         kSecCSRequirementInformation |
+                                         kSecCSDynamicInformation,
+                                     &info);
   if (st != errSecSuccess || !info) {
     CFRelease(code);
     return OA_XPC_UNTRUSTED;
   }
+  copy_url(CFDictionaryGetValue(info, kSecCodeInfoMainExecutable), r->path,
+           sizeof(r->path));
+  const char *refusal = program_refusal(code, info, r->path);
+  snprintf(r->refusal, sizeof(r->refusal), "%s", refusal ? refusal : "");
+  r->identity.program_code = refusal == NULL;
+  r->identity.program_refusal = r->refusal;
   copy_cf(CFDictionaryGetValue(info, kSecCodeInfoIdentifier), r->identifier,
           sizeof(r->identifier));
   copy_cf(CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier), r->team,
           sizeof(r->team));
   copy_hex(CFDictionaryGetValue(info, kSecCodeInfoUnique), r->cdhash,
            sizeof(r->cdhash));
-  copy_url(CFDictionaryGetValue(info, kSecCodeInfoMainExecutable), r->path,
-           sizeof(r->path));
   CFRelease(info);
   CFRelease(code);
   r->remote = xpc_retain(remote);
@@ -216,33 +382,51 @@ static oa_xpc_status identify(xpc_object_t message,
                                                      : OA_XPC_UNTRUSTED;
 }
 static oa_xpc_status validate_expected(xpc_object_t message, const char *path,
-                                       uint32_t euid) {
+                                       uint32_t euid, int32_t *pid) {
   oa_xpc_request proof = {0};
   oa_xpc_status status = identify(message, NULL, &proof);
   if (status == OA_XPC_OK &&
-      (proof.identity.connection_euid != euid || strcmp(proof.path, path) != 0))
+      (!proof.identity.program_code || proof.identity.connection_euid != euid ||
+       strcmp(proof.path, path) != 0))
     status = OA_XPC_UNTRUSTED;
+  if (status == OA_XPC_OK && pid)
+    *pid = proof.identity.connection_pid;
   if (proof.message)
     xpc_release(proof.message);
   if (proof.remote)
     xpc_release(proof.remote);
   return status;
 }
+/* Sleeps on sem until it is signalled, the cancellation fires or the
+   caller's deadline passes; nothing wakes it in between. */
 static int deadline_wait(dispatch_semaphore_t sem, uint64_t deadline,
                          oa_xpc_cancel *cancel) {
-  for (;;) {
-    if (cancelled(cancel))
-      return OA_XPC_CANCELLED;
+  if (cancel) {
+    pthread_mutex_lock(&cancel->mutex);
+    cancel->waiter = sem;
+    pthread_mutex_unlock(&cancel->mutex);
+  }
+  int status = OA_XPC_OK;
+  if (cancelled(cancel)) {
+    status = OA_XPC_CANCELLED;
+  } else {
     uint64_t now = oa_xpc_now_ns();
     if (deadline && now >= deadline)
-      return OA_XPC_TIMEOUT;
-    uint64_t span = deadline ? deadline - now : OA_WAIT_SLICE_NS;
-    if (span > OA_WAIT_SLICE_NS)
-      span = OA_WAIT_SLICE_NS;
-    if (dispatch_semaphore_wait(
-            sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)span)) == 0)
-      return OA_XPC_OK;
+      status = OA_XPC_TIMEOUT;
+    else if (dispatch_semaphore_wait(
+                 sem, deadline ? dispatch_time(DISPATCH_TIME_NOW,
+                                               (int64_t)(deadline - now))
+                               : DISPATCH_TIME_FOREVER) != 0)
+      status = OA_XPC_TIMEOUT;
+    else if (cancelled(cancel))
+      status = OA_XPC_CANCELLED;
   }
+  if (cancel) {
+    pthread_mutex_lock(&cancel->mutex);
+    cancel->waiter = NULL;
+    pthread_mutex_unlock(&cancel->mutex);
+  }
+  return status;
 }
 static void listener_retain(oa_xpc_listener *l);
 static void listener_release(oa_xpc_listener *l);
@@ -500,6 +684,188 @@ static void session_peer(oa_xpc_session_state *state, xpc_connection_t peer) {
   });
   xpc_connection_activate(peer);
 }
+/* Handoffs this runtime expects (ruling 2026-12-06 section 2, ID-M7). Each id
+   is drawn for one launch and names the program the runtime starts. An entry
+   keeps an endpoint only from the child registered under its id; a handoff
+   that arrives before the registration waits, unanswered, until it. Only a
+   child of this runtime waits, in one slot per process, and a later handoff
+   from the same process replaces its earlier one. */
+#define OA_MAX_HANDOFFS 1024
+#define OA_MAX_PENDING_HANDOFFS 4
+typedef struct oa_xpc_handoff_sender {
+  xpc_object_t event;
+  xpc_connection_t peer;
+  int32_t pid;
+} oa_xpc_handoff_sender;
+typedef struct oa_xpc_handoff {
+  char id[33];
+  char program[PATH_MAX];
+  int32_t pid;
+  xpc_endpoint_t endpoint;
+  oa_xpc_handoff_sender pending[OA_MAX_PENDING_HANDOFFS];
+  size_t pending_count;
+  struct oa_xpc_handoff *next;
+} oa_xpc_handoff;
+static pthread_mutex_t handoff_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t handoff_condition = PTHREAD_COND_INITIALIZER;
+static oa_xpc_handoff *handoffs;
+static size_t handoff_count;
+static int valid_handoff_id(const char *id) {
+  if (!id || strlen(id) != 32)
+    return 0;
+  for (size_t i = 0; i < 32; ++i)
+    if (!((id[i] >= 'a' && id[i] <= 'f') || (id[i] >= '0' && id[i] <= '9')))
+      return 0;
+  return 1;
+}
+/* Caller holds handoff_mutex. */
+static oa_xpc_handoff **find_handoff(const char *id) {
+  oa_xpc_handoff **at = &handoffs;
+  while (*at && strcmp((*at)->id, id))
+    at = &(*at)->next;
+  return at;
+}
+static void answer_handoff(xpc_object_t event, xpc_connection_t peer, int ok) {
+  if (!ok) {
+    send_refusal(event, peer, NULL);
+    return;
+  }
+  xpc_object_t reply = xpc_dictionary_create_reply(event);
+  if (!reply)
+    return;
+  xpc_dictionary_set_string(reply, "status", "ok");
+  xpc_connection_send_message(peer, reply);
+  xpc_release(reply);
+}
+/* Caller holds handoff_mutex. Takes the sender's references. */
+static void settle_handoff(oa_xpc_handoff *h, oa_xpc_handoff_sender sender) {
+  int ok = sender.pid == h->pid;
+  if (ok) {
+    xpc_object_t endpoint = xpc_dictionary_get_value(sender.event, "endpoint");
+    if (h->endpoint)
+      xpc_release(h->endpoint);
+    h->endpoint = xpc_retain(endpoint);
+    pthread_cond_broadcast(&handoff_condition);
+  }
+  answer_handoff(sender.event, sender.peer, ok);
+  xpc_release(sender.event);
+  xpc_release(sender.peer);
+}
+oa_xpc_status oa_xpc_handoff_expect(const char *id, const char *program) {
+  char resolved[PATH_MAX];
+  if (!valid_handoff_id(id) || !program || !realpath(program, resolved))
+    return OA_XPC_INVALID_ARGUMENT;
+  pthread_mutex_lock(&handoff_mutex);
+  oa_xpc_status status = OA_XPC_OK;
+  if (*find_handoff(id)) {
+    status = OA_XPC_INVALID_ARGUMENT;
+  } else {
+    oa_xpc_handoff *h =
+        handoff_count < OA_MAX_HANDOFFS ? calloc(1, sizeof(*h)) : NULL;
+    if (h) {
+      snprintf(h->id, sizeof(h->id), "%s", id);
+      snprintf(h->program, sizeof(h->program), "%s", resolved);
+      h->pid = -1;
+      h->next = handoffs;
+      handoffs = h;
+      handoff_count++;
+    } else {
+      status = OA_XPC_SYSTEM;
+    }
+  }
+  pthread_mutex_unlock(&handoff_mutex);
+  return status;
+}
+oa_xpc_status oa_xpc_handoff_started(const char *id, int32_t pid) {
+  if (!valid_handoff_id(id) || pid <= 1)
+    return OA_XPC_INVALID_ARGUMENT;
+  pthread_mutex_lock(&handoff_mutex);
+  oa_xpc_handoff *h = *find_handoff(id);
+  oa_xpc_status status = h && h->pid == -1 ? OA_XPC_OK : OA_XPC_INVALID_ARGUMENT;
+  if (status == OA_XPC_OK) {
+    h->pid = pid;
+    for (size_t i = 0; i < h->pending_count; ++i)
+      settle_handoff(h, h->pending[i]);
+    h->pending_count = 0;
+  }
+  pthread_mutex_unlock(&handoff_mutex);
+  return status;
+}
+void oa_xpc_handoff_forget(const char *id) {
+  if (!valid_handoff_id(id))
+    return;
+  pthread_mutex_lock(&handoff_mutex);
+  oa_xpc_handoff **at = find_handoff(id), *h = *at;
+  if (h) {
+    *at = h->next;
+    handoff_count--;
+    h->pid = -1;
+    for (size_t i = 0; i < h->pending_count; ++i)
+      settle_handoff(h, h->pending[i]);
+    if (h->endpoint)
+      xpc_release(h->endpoint);
+    free(h);
+    pthread_cond_broadcast(&handoff_condition);
+  }
+  pthread_mutex_unlock(&handoff_mutex);
+}
+/* A pending handoff comes from a process this runtime started. */
+static int own_child(int32_t pid) {
+  struct proc_bsdinfo info;
+  return pid > 1 &&
+         proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) ==
+             (int)sizeof(info) &&
+         (pid_t)info.pbi_ppid == getpid();
+}
+static void receive_handoff(oa_xpc_listener *l, xpc_object_t event,
+                            xpc_connection_t peer) {
+  const char *id = xpc_dictionary_get_string(event, "id");
+  xpc_object_t endpoint = xpc_dictionary_get_value(event, "endpoint");
+  if (l->anonymous || !valid_handoff_id(id) || !endpoint ||
+      xpc_get_type(endpoint) != XPC_TYPE_ENDPOINT ||
+      xpc_dictionary_get_uint64(event, "protocol") != OA_PROTOCOL) {
+    send_refusal(event, peer, NULL);
+    return;
+  }
+  oa_xpc_request proof = {0};
+  oa_xpc_status status = identify(event, peer, &proof);
+  if (proof.message)
+    xpc_release(proof.message);
+  if (proof.remote)
+    xpc_release(proof.remote);
+  pthread_mutex_lock(&handoff_mutex);
+  oa_xpc_handoff *h = status == OA_XPC_OK ? *find_handoff(id) : NULL;
+  int acceptable = h && proof.identity.program_code &&
+                   proof.identity.connection_euid == geteuid() &&
+                   strcmp(proof.path, h->program) == 0;
+  oa_xpc_handoff_sender sender = {xpc_retain(event), xpc_retain(peer),
+                                  proof.identity.connection_pid};
+  size_t slot = 0;
+  if (acceptable && h->pid == -1)
+    while (slot < h->pending_count && h->pending[slot].pid != sender.pid)
+      slot++;
+  if (acceptable && h->pid == -1 && own_child(sender.pid) &&
+      slot < OA_MAX_PENDING_HANDOFFS) {
+    if (slot < h->pending_count) {
+      oa_xpc_handoff_sender replaced = h->pending[slot];
+      send_refusal(replaced.event, replaced.peer, NULL);
+      xpc_release(replaced.event);
+      xpc_release(replaced.peer);
+    } else {
+      h->pending_count++;
+    }
+    h->pending[slot] = sender;
+  } else if (acceptable && h->pid != -1) {
+    settle_handoff(h, sender);
+  } else {
+    send_refusal(event, peer, NULL);
+    xpc_release(sender.event);
+    xpc_release(sender.peer);
+  }
+  pthread_mutex_unlock(&handoff_mutex);
+}
+static oa_xpc_status listener_start(const char *service, size_t max,
+                                    oa_xpc_listener **out);
 static void bootstrap_peer(oa_xpc_listener *l, xpc_connection_t peer) {
   __block oa_xpc_session_state *state = NULL;
   __block uint8_t finished = 0;
@@ -529,6 +895,10 @@ static void bootstrap_peer(oa_xpc_listener *l, xpc_connection_t peer) {
       return;
     const char *kind = xpc_dictionary_get_string(event, "kind"),
                *challenge = xpc_dictionary_get_string(event, "challenge");
+    if (kind && strcmp(kind, "handoff") == 0) {
+      receive_handoff(l, event, peer);
+      return;
+    }
     if (!kind || strcmp(kind, "bootstrap") || !challenge ||
         xpc_dictionary_get_uint64(event, "protocol") != OA_PROTOCOL ||
         xpc_dictionary_get_value(event, "frame")) {
@@ -541,6 +911,11 @@ static void bootstrap_peer(oa_xpc_listener *l, xpc_connection_t peer) {
       xpc_release(proof.message);
     if (proof.remote)
       xpc_release(proof.remote);
+    if (proof_status == OA_XPC_OK && l->anonymous &&
+        (!proof.identity.program_code ||
+         proof.identity.connection_pid != atomic_load(&l->bound_pid) ||
+         proof.identity.connection_euid != l->bound_euid))
+      proof_status = OA_XPC_UNTRUSTED;
     if (proof_status != OA_XPC_OK) {
       send_refusal(event, peer, NULL);
       return;
@@ -620,17 +995,33 @@ oa_xpc_status oa_xpc_listener_open(const char *service, size_t max,
                                    oa_xpc_listener **out) {
   if (!valid_service_name(service) || !max || !out)
     return OA_XPC_INVALID_ARGUMENT;
+  return listener_start(service, max, out);
+}
+oa_xpc_status oa_xpc_listener_open_anonymous(size_t max,
+                                             oa_xpc_listener **out) {
+  if (!max || !out)
+    return OA_XPC_INVALID_ARGUMENT;
+  return listener_start(NULL, max, out);
+}
+/* service NULL opens an anonymous listener whose bootstrap admits nobody
+   until oa_xpc_listener_handoff binds it to the runtime. */
+static oa_xpc_status listener_start(const char *service, size_t max,
+                                    oa_xpc_listener **out) {
   oa_xpc_listener *l = calloc(1, sizeof(*l));
   if (!l)
     return OA_XPC_SYSTEM;
   l->max_frame = max;
+  l->anonymous = service == NULL;
+  atomic_init(&l->bound_pid, -1);
   atomic_init(&l->refs, 1);
   pthread_mutex_init(&l->mutex, NULL);
   pthread_cond_init(&l->condition, NULL);
   l->queue = dispatch_queue_create("org.openabstractions.xpc.server",
                                    DISPATCH_QUEUE_SERIAL);
-  l->bootstrap = xpc_connection_create_mach_service(
-      service, l->queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+  l->bootstrap = service ? xpc_connection_create_mach_service(
+                               service, l->queue,
+                               XPC_CONNECTION_MACH_SERVICE_LISTENER)
+                         : xpc_connection_create(NULL, l->queue);
   if (!l->bootstrap) {
     oa_xpc_listener_free(l);
     return OA_XPC_SYSTEM;
@@ -665,28 +1056,25 @@ oa_xpc_status oa_xpc_listener_next(oa_xpc_listener *l, uint64_t deadline,
   if (!l || !out)
     return OA_XPC_INVALID_ARGUMENT;
   *out = NULL;
+  cancel_watch_cond(cancel, &l->mutex, &l->condition);
   pthread_mutex_lock(&l->mutex);
   while (!l->head && !atomic_load(&l->closed)) {
     if (cancelled(cancel)) {
       pthread_mutex_unlock(&l->mutex);
+      cancel_watch_cond(cancel, NULL, NULL);
       return OA_XPC_CANCELLED;
     }
     uint64_t now = oa_xpc_now_ns();
     if (deadline && now >= deadline) {
       pthread_mutex_unlock(&l->mutex);
+      cancel_watch_cond(cancel, NULL, NULL);
       return OA_XPC_TIMEOUT;
     }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 10000000;
-    if (ts.tv_nsec >= 1000000000) {
-      ts.tv_sec++;
-      ts.tv_nsec -= 1000000000;
-    }
-    pthread_cond_timedwait(&l->condition, &l->mutex, &ts);
+    cond_deadline_wait(&l->condition, &l->mutex, deadline);
   }
   if (!l->head) {
     pthread_mutex_unlock(&l->mutex);
+    cancel_watch_cond(cancel, NULL, NULL);
     return OA_XPC_CLOSED;
   }
   *out = l->head;
@@ -694,6 +1082,7 @@ oa_xpc_status oa_xpc_listener_next(oa_xpc_listener *l, uint64_t deadline,
   if (!l->head)
     l->tail = NULL;
   pthread_mutex_unlock(&l->mutex);
+  cancel_watch_cond(cancel, NULL, NULL);
   return OA_XPC_OK;
 }
 void oa_xpc_listener_close(oa_xpc_listener *l) {
@@ -737,6 +1126,36 @@ oa_xpc_status oa_xpc_request_identity(oa_xpc_request *r, oa_xpc_identity *i) {
   if (!r || !i)
     return OA_XPC_INVALID_ARGUMENT;
   *i = r->identity;
+  return OA_XPC_OK;
+}
+oa_xpc_status oa_xpc_request_check_requirement(oa_xpc_request *r,
+                                               const char *requirement,
+                                               int32_t *status) {
+  if (!r || !r->message || !requirement || !requirement[0] || !status)
+    return OA_XPC_INVALID_ARGUMENT;
+  *status = errSecCSReqFailed;
+  CFStringRef text =
+      CFStringCreateWithCString(NULL, requirement, kCFStringEncodingUTF8);
+  if (!text)
+    return OA_XPC_SYSTEM;
+  SecRequirementRef req = NULL;
+  OSStatus st = SecRequirementCreateWithString(text, kSecCSDefaultFlags, &req);
+  CFRelease(text);
+  if (st != errSecSuccess || !req) {
+    *status = st;
+    return OA_XPC_SYSTEM;
+  }
+  SecCodeRef code = NULL;
+  st = SecCodeCreateWithXPCMessage(r->message, kSecCSDefaultFlags, &code);
+  if (st != errSecSuccess || !code) {
+    CFRelease(req);
+    *status = st;
+    return OA_XPC_UNTRUSTED;
+  }
+  st = SecCodeCheckValidity(code, kSecCSDefaultFlags, req);
+  CFRelease(code);
+  CFRelease(req);
+  *status = st;
   return OA_XPC_OK;
 }
 static oa_xpc_status process_security_status(OSStatus status,
@@ -907,11 +1326,54 @@ void oa_xpc_request_free(oa_xpc_request *r) {
 }
 
 /* Client implementation follows the same content-free bootstrap protocol. */
-typedef struct {
+struct reply_wait {
   dispatch_semaphore_t sem;
   xpc_object_t reply;
   atomic_uint refs;
-} reply_wait;
+  atomic_uchar broken;
+  reply_wait *next;
+};
+static oa_xpc_waits *waits_create(void) {
+  oa_xpc_waits *ws = calloc(1, sizeof(*ws));
+  if (ws) {
+    pthread_mutex_init(&ws->mutex, NULL);
+    atomic_init(&ws->refs, 1);
+  }
+  return ws;
+}
+static oa_xpc_waits *waits_retain(oa_xpc_waits *ws) {
+  atomic_fetch_add(&ws->refs, 1);
+  return ws;
+}
+static void waits_release(oa_xpc_waits *ws) {
+  if (ws && atomic_fetch_sub(&ws->refs, 1) == 1) {
+    pthread_mutex_destroy(&ws->mutex);
+    free(ws);
+  }
+}
+/* The connection is gone: every call in flight on it ends now. */
+static void waits_break(oa_xpc_waits *ws) {
+  pthread_mutex_lock(&ws->mutex);
+  atomic_store(&ws->broken, 1);
+  for (reply_wait *w = ws->pending; w; w = w->next) {
+    atomic_store(&w->broken, 1);
+    dispatch_semaphore_signal(w->sem);
+  }
+  pthread_mutex_unlock(&ws->mutex);
+}
+/* One client connection's event handler: an invalid or interrupted
+   connection breaks the client's calls, and the final invalid event drops
+   the handler's reference. */
+static void watch_connection(xpc_connection_t c, oa_xpc_waits *ws) {
+  waits_retain(ws);
+  xpc_connection_set_event_handler(c, ^(xpc_object_t e) {
+    if (e == XPC_ERROR_CONNECTION_INVALID ||
+        e == XPC_ERROR_CONNECTION_INTERRUPTED)
+      waits_break(ws);
+    if (e == XPC_ERROR_CONNECTION_INVALID)
+      waits_release(ws);
+  });
+}
 static void reply_wait_release(reply_wait *w) {
   if (atomic_fetch_sub(&w->refs, 1) == 1) {
     if (w->reply)
@@ -923,8 +1385,8 @@ static void reply_wait_release(reply_wait *w) {
   }
 }
 static xpc_object_t send_wait(xpc_connection_t c, xpc_object_t m, uint64_t d,
-                              oa_xpc_cancel *k, oa_xpc_status *out,
-                              uint8_t *did_send) {
+                              oa_xpc_cancel *k, oa_xpc_waits *ws,
+                              oa_xpc_status *out, uint8_t *did_send) {
   *did_send = 0;
   if (cancelled(k)) {
     *out = OA_XPC_CANCELLED;
@@ -941,6 +1403,21 @@ static xpc_object_t send_wait(xpc_connection_t c, xpc_object_t m, uint64_t d,
   }
   w->sem = dispatch_semaphore_create(0);
   atomic_init(&w->refs, 2);
+  if (ws) {
+    pthread_mutex_lock(&ws->mutex);
+    int broken = atomic_load(&ws->broken);
+    if (!broken) {
+      w->next = ws->pending;
+      ws->pending = w;
+    }
+    pthread_mutex_unlock(&ws->mutex);
+    if (broken) {
+      atomic_store(&w->refs, 1);
+      reply_wait_release(w);
+      *out = OA_XPC_CLOSED;
+      return NULL;
+    }
+  }
   xpc_connection_send_message_with_reply(
       c, m, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(xpc_object_t r) {
         w->reply = xpc_retain(r);
@@ -949,8 +1426,19 @@ static xpc_object_t send_wait(xpc_connection_t c, xpc_object_t m, uint64_t d,
       });
   *did_send = 1;
   *out = (oa_xpc_status)deadline_wait(w->sem, d, k);
+  if (ws) {
+    pthread_mutex_lock(&ws->mutex);
+    reply_wait **at = &ws->pending;
+    while (*at && *at != w)
+      at = &(*at)->next;
+    if (*at)
+      *at = w->next;
+    pthread_mutex_unlock(&ws->mutex);
+  }
   xpc_object_t reply = NULL;
-  if (*out == OA_XPC_OK && w->reply &&
+  if (*out == OA_XPC_OK && atomic_load(&w->broken)) {
+    *out = OA_XPC_CLOSED;
+  } else if (*out == OA_XPC_OK && w->reply &&
       xpc_get_type(w->reply) == XPC_TYPE_ERROR) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
     int peer_requirement_failed = 0;
@@ -1005,6 +1493,10 @@ static char *static_requirement(const char *path) {
     CFRelease(u);
   return out;
 }
+static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
+                                  const char *program, uint32_t euid,
+                                  size_t max, uint64_t d, oa_xpc_cancel *k,
+                                  oa_xpc_client **out);
 static oa_xpc_status set_requirement(xpc_connection_t c, const char *r) {
   if (__builtin_available(macOS 12.0, *))
     return xpc_connection_set_peer_code_signing_requirement(c, r) == 0
@@ -1017,6 +1509,13 @@ oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
                                  oa_xpc_cancel *k, oa_xpc_client **out) {
   if (!valid_service_name(service) || !program || !*program || !out)
     return OA_XPC_INVALID_ARGUMENT;
+  return client_start(service, NULL, program, euid, max, d, k, out);
+}
+/* One client bootstrap for a Mach service name or a handed-off endpoint. */
+static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
+                                  const char *program, uint32_t euid,
+                                  size_t max, uint64_t d, oa_xpc_cancel *k,
+                                  oa_xpc_client **out) {
   char resolved[PATH_MAX];
   if (!realpath(program, resolved))
     return OA_XPC_UNTRUSTED;
@@ -1027,10 +1526,15 @@ oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
   c->expected_euid = euid;
   c->max_reply = max;
   c->requirement = static_requirement(resolved);
+  c->waits = waits_create();
   c->queue = dispatch_queue_create("org.openabstractions.xpc.client",
                                    DISPATCH_QUEUE_SERIAL);
-  c->bootstrap = xpc_connection_create_mach_service(service, c->queue, 0);
-  if (!c->expected_path || !c->requirement || !c->queue || !c->bootstrap) {
+  c->bootstrap = handed ? xpc_connection_create_from_endpoint(handed)
+                        : xpc_connection_create_mach_service(service, c->queue, 0);
+  if (handed && c->bootstrap)
+    xpc_connection_set_target_queue(c->bootstrap, c->queue);
+  if (!c->expected_path || !c->requirement || !c->waits || !c->queue ||
+      !c->bootstrap) {
     oa_xpc_client_free(c);
     return OA_XPC_UNTRUSTED;
   }
@@ -1040,9 +1544,8 @@ oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
     oa_xpc_client_free(c);
     return requirement_status;
   }
-  xpc_connection_set_event_handler(c->bootstrap, ^(xpc_object_t e) {
-    (void)e;
-  });
+  watch_connection(c->bootstrap, c->waits);
+  c->bootstrap_watched = 1;
   xpc_connection_activate(c->bootstrap);
   char challenge[80];
   snprintf(challenge, sizeof(challenge), "%d-%08x%08x", getpid(), arc4random(),
@@ -1053,15 +1556,16 @@ oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
   xpc_dictionary_set_uint64(hello, "protocol", OA_PROTOCOL);
   oa_xpc_status st;
   uint8_t did_send = 0;
-  xpc_object_t reply = send_wait(c->bootstrap, hello, d, k, &st, &did_send);
+  xpc_object_t reply =
+      send_wait(c->bootstrap, hello, d, k, c->waits, &st, &did_send);
   (void)did_send;
   xpc_release(hello);
   if (!reply) {
     oa_xpc_client_free(c);
     return st;
   }
-  if (validate_expected(reply, c->expected_path, c->expected_euid) !=
-      OA_XPC_OK) {
+  if (validate_expected(reply, c->expected_path, c->expected_euid,
+                        &c->server_pid) != OA_XPC_OK) {
     xpc_release(reply);
     oa_xpc_client_free(c);
     return OA_XPC_UNTRUSTED;
@@ -1090,9 +1594,8 @@ oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
     oa_xpc_client_free(c);
     return requirement_status;
   }
-  xpc_connection_set_event_handler(c->session, ^(xpc_object_t e) {
-    (void)e;
-  });
+  watch_connection(c->session, c->waits);
+  c->session_watched = 1;
   xpc_connection_activate(c->session);
   *out = c;
   return OA_XPC_OK;
@@ -1119,13 +1622,17 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
   xpc_dictionary_set_bool(m, "one_way", one != 0);
   oa_xpc_status st;
   uint8_t did_send = 0;
-  xpc_object_t r = send_wait(c->session, m, d, k, &st, &did_send);
+  xpc_object_t r = send_wait(c->session, m, d, k, c->waits, &st, &did_send);
   if (did_send)
     *sent = n;
   xpc_release(m);
   if (!r)
     return st;
-  if (validate_expected(r, c->expected_path, c->expected_euid) != OA_XPC_OK) {
+  int32_t reply_pid = 0;
+  int32_t pinned = atomic_load(&c->pinned_pid);
+  if (validate_expected(r, c->expected_path, c->expected_euid, &reply_pid) !=
+          OA_XPC_OK ||
+      (pinned && reply_pid != pinned)) {
     xpc_release(r);
     return OA_XPC_UNTRUSTED;
   }
@@ -1193,12 +1700,25 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
   *rn = len;
   return OA_XPC_OK;
 }
+int32_t oa_xpc_client_server_pid(oa_xpc_client *c) {
+  return c ? c->server_pid : 0;
+}
+void oa_xpc_client_pin_server(oa_xpc_client *c) {
+  if (c)
+    atomic_store(&c->pinned_pid, c->server_pid);
+}
 void oa_xpc_client_close(oa_xpc_client *c) {
   if (!c || atomic_exchange(&c->closed, 1))
     return;
-  if (c->session)
+  /* A watched connection keeps its handler: the final invalid event ends
+     any call still in flight and drops the handler's reference. */
+  if (c->session && c->session_watched)
+    xpc_connection_cancel(c->session);
+  else if (c->session)
     cancel_with_noop_handler(c->session);
-  if (c->bootstrap)
+  if (c->bootstrap && c->bootstrap_watched)
+    xpc_connection_cancel(c->bootstrap);
+  else if (c->bootstrap)
     cancel_with_noop_handler(c->bootstrap);
 }
 void oa_xpc_client_free(oa_xpc_client *c) {
@@ -1216,6 +1736,123 @@ void oa_xpc_client_free(oa_xpc_client *c) {
   free(c->generation);
   free(c->expected_path);
   free(c->requirement);
+  waits_release(c->waits);
   free(c);
 }
 void oa_xpc_bytes_free(void *b) { free(b); }
+
+/* Provider side of the handoff (macOS ruling A4). The listener is bound to
+   the parent process under this effective user before its endpoint leaves,
+   and the runtime's reply must come from that same process. */
+oa_xpc_status oa_xpc_listener_handoff(oa_xpc_listener *l, const char *service,
+                                      const char *id, uint64_t d,
+                                      oa_xpc_cancel *k) {
+  if (!l || !l->anonymous || !valid_service_name(service) ||
+      !valid_handoff_id(id))
+    return OA_XPC_INVALID_ARGUMENT;
+  pid_t parent = getppid();
+  if (parent <= 1)
+    return OA_XPC_UNTRUSTED;
+  l->bound_euid = geteuid();
+  atomic_store(&l->bound_pid, parent);
+  xpc_endpoint_t endpoint = xpc_endpoint_create(l->bootstrap);
+  dispatch_queue_t queue = dispatch_queue_create(
+      "org.openabstractions.xpc.handoff", DISPATCH_QUEUE_SERIAL);
+  xpc_connection_t runtime =
+      queue ? xpc_connection_create_mach_service(service, queue, 0) : NULL;
+  if (!endpoint || !runtime) {
+    if (endpoint)
+      xpc_release(endpoint);
+    if (runtime)
+      xpc_release(runtime);
+#if !OS_OBJECT_USE_OBJC
+    if (queue)
+      dispatch_release(queue);
+#endif
+    return OA_XPC_SYSTEM;
+  }
+  xpc_connection_set_event_handler(runtime, ^(xpc_object_t e) {
+    (void)e;
+  });
+  xpc_connection_activate(runtime);
+  xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_string(m, "kind", "handoff");
+  xpc_dictionary_set_uint64(m, "protocol", OA_PROTOCOL);
+  xpc_dictionary_set_string(m, "id", id);
+  xpc_dictionary_set_value(m, "endpoint", endpoint);
+  oa_xpc_status st;
+  uint8_t did_send = 0;
+  xpc_object_t reply = send_wait(runtime, m, d, k, NULL, &st, &did_send);
+  xpc_release(m);
+  xpc_release(endpoint);
+  if (reply) {
+    oa_xpc_request proof = {0};
+    const char *status = xpc_dictionary_get_string(reply, "status");
+    st = identify(reply, NULL, &proof);
+    if (st == OA_XPC_OK && (!proof.identity.program_code ||
+                            proof.identity.connection_pid != parent ||
+                            proof.identity.connection_euid != geteuid()))
+      st = OA_XPC_UNTRUSTED;
+    if (st == OA_XPC_OK && (!status || strcmp(status, "ok")))
+      st = status && strcmp(status, "refused") == 0 ? OA_XPC_UNTRUSTED
+                                                     : OA_XPC_PROTOCOL;
+    if (proof.message)
+      xpc_release(proof.message);
+    if (proof.remote)
+      xpc_release(proof.remote);
+    xpc_release(reply);
+  }
+  cancel_with_noop_handler(runtime);
+  xpc_release(runtime);
+#if !OS_OBJECT_USE_OBJC
+  dispatch_release(queue);
+#endif
+  if (st != OA_XPC_OK)
+    atomic_store(&l->bound_pid, -1);
+  return st;
+}
+
+/* Runtime side: wait for the endpoint handed under id, require its sender to
+   be the expected program and user, then bootstrap against it. */
+oa_xpc_status oa_xpc_client_open_handoff(const char *id, const char *program,
+                                         uint32_t euid, size_t max,
+                                         uint64_t d, oa_xpc_cancel *k,
+                                         oa_xpc_client **out) {
+  if (!valid_handoff_id(id) || !program || !*program || !out)
+    return OA_XPC_INVALID_ARGUMENT;
+  char resolved[PATH_MAX];
+  if (!realpath(program, resolved))
+    return OA_XPC_UNTRUSTED;
+  oa_xpc_status st = OA_XPC_OK;
+  xpc_endpoint_t endpoint = NULL;
+  cancel_watch_cond(k, &handoff_mutex, &handoff_condition);
+  pthread_mutex_lock(&handoff_mutex);
+  for (;;) {
+    oa_xpc_handoff *h = *find_handoff(id);
+    if (!h || strcmp(h->program, resolved) || euid != geteuid()) {
+      /* Only the runtime that drew the id, for the program it started. */
+      st = OA_XPC_UNTRUSTED;
+      break;
+    }
+    if (h->endpoint) {
+      endpoint = xpc_retain(h->endpoint);
+      break;
+    }
+    if (cancelled(k)) {
+      st = OA_XPC_CANCELLED;
+      break;
+    }
+    if (d && oa_xpc_now_ns() >= d) {
+      st = OA_XPC_TIMEOUT;
+      break;
+    }
+    cond_deadline_wait(&handoff_condition, &handoff_mutex, d);
+  }
+  pthread_mutex_unlock(&handoff_mutex);
+  cancel_watch_cond(k, NULL, NULL);
+  if (!endpoint)
+    return st;
+  st = client_start(NULL, endpoint, program, euid, max, d, k, out);
+  xpc_release(endpoint);
+  return st;
+}

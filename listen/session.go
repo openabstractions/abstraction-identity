@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"sync"
@@ -24,6 +25,18 @@ const (
 	// served once; the client need not ask this endpoint again for a while.
 	sessionUnsupported uint32 = oneWayFlag
 	sessionClosing     uint32 = 0xFFFFFFFF
+	// sessionHello opens a session and asks for the server's capabilities
+	// (IPC-S6). Its length bits are the ceiling, which no session request
+	// declares: a server that predates it answers as to a request it refuses
+	// as too large, and dispatches nothing.
+	sessionHello uint32 = sessionFlag | lengthMask
+	// helloAnswered marks an answer to sessionHello; the bits below it carry
+	// the server's capabilities.
+	helloAnswered  uint32 = 1 << 29
+	capabilityMask uint32 = helloAnswered - 1
+	// CapabilityTimeout says the server's dispatchers read the request
+	// envelope's timeout_ms (IPC-A1).
+	CapabilityTimeout uint32 = 1
 )
 
 // DefaultSessionIdle is how long a server session waits for its next request.
@@ -57,6 +70,12 @@ type SessionOptions struct {
 	// first header, and how many connections may be waiting to (twice
 	// MaxSessions).
 	FirstRequest time.Duration
+	// Capabilities are what this listener's dispatchers read beyond the base
+	// envelope, answered to a client's session hello (IPC-S6):
+	// CapabilityTimeout when every frame it accepts goes to a generated
+	// dispatcher that reads timeout_ms, or is retimed before it is relayed.
+	Capabilities    uint32
+	localParkedWait bool
 }
 
 // Sessions wraps a framed listener so a client may keep a connection for
@@ -67,6 +86,8 @@ type SessionOptions struct {
 // first byte does not open a session (a single-exchange framed client, or any
 // other protocol) is returned once, unchanged, with that byte replayed.
 func Sessions(l Listener, opts SessionOptions) Listener {
+	// Advertise parking only for the native kept-session registration.
+	opts.Capabilities &^= capabilityParkedWait
 	if opts.Idle <= 0 {
 		opts.Idle = DefaultSessionIdle
 	}
@@ -136,8 +157,28 @@ func (p *pendingSessionConn) interrupt() {
 
 func (l *sessionListener) acceptLoop() {
 	defer close(l.acceptDone)
+	backoff := time.Duration(0)
 	for {
 		c, err := l.inner.Accept()
+		if err != nil && !acceptEnds(err) {
+			// A client that left between connect and accept, or a
+			// short-lived resource limit, costs one accept and no more.
+			select {
+			case <-l.done:
+				err = net.ErrClosed
+			default:
+				backoff = acceptBackoff(backoff)
+				log.Printf("listen: accept failed, retrying in %v: %v", backoff, err)
+				t := time.NewTimer(backoff)
+				select {
+				case <-t.C:
+					continue
+				case <-l.done:
+					t.Stop()
+					err = net.ErrClosed
+				}
+			}
+		}
 		if err != nil {
 			l.mu.Lock()
 			if l.err == nil {
@@ -148,6 +189,7 @@ func (l *sessionListener) acceptLoop() {
 			l.shutdown()
 			return
 		}
+		backoff = 0
 		l.mu.Lock()
 		select {
 		case <-l.done:
@@ -170,6 +212,28 @@ func (l *sessionListener) acceptLoop() {
 		//unchecked: best-effort close of a connection refused for being over the waiting cap
 		c.Close()
 	}
+}
+
+// Accept retry backoff bounds.
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
+// acceptEnds reports whether an inner Accept error ends the listener. The
+// inner listeners report a closed or unusable endpoint as net.ErrClosed: the
+// pipe listener marks itself closed when it cannot make its next instance.
+// Every other error belongs to one connection attempt or a passing resource
+// limit.
+func acceptEnds(err error) bool {
+	return errors.Is(err, net.ErrClosed)
+}
+
+func acceptBackoff(d time.Duration) time.Duration {
+	if d < acceptBackoffMin {
+		return acceptBackoffMin
+	}
+	return min(2*d, acceptBackoffMax)
 }
 
 func (l *sessionListener) Accept() (Conn, error) {
@@ -311,7 +375,7 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 	admitted := len(l.sessions) < l.opts.MaxSessions
 	if !admitted {
 		for other := range l.sessions {
-			if other.retire() {
+			if other.evict() {
 				admitted = true
 				break
 			}
@@ -328,17 +392,26 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 	l.mu.Unlock()
 	if !admitted {
 		// Declined: one exchange, served as a single-exchange connection.
-		if err := writeUint32(pc, sessionDecline); err != nil {
+		// After a hello the client sends that exchange's plain header next.
+		answer := sessionDecline
+		if header == sessionHello {
+			answer = helloAnswered | l.opts.Capabilities&capabilityMask
+		}
+		if err := writeUint32(pc, answer); err != nil {
 			//unchecked: best-effort cleanup on an error path that already returns after this write failure
 			pc.Close()
 			return nil, 0
 		}
 		//unchecked: SetDeadline's only failure mode is an already-broken connection, which the delivered replayConn's own Read/Write will surface
 		pc.SetDeadline(time.Time{})
-		var plain [4]byte
-		binary.BigEndian.PutUint32(plain[:], header&lengthMask)
+		var prefix []byte
+		if header != sessionHello {
+			var plain [4]byte
+			binary.BigEndian.PutUint32(plain[:], header&lengthMask)
+			prefix = plain[:]
+		}
 		if p.release() {
-			l.deliver(&replayConn{deadlineConn: pc, prefix: plain[:]})
+			l.deliver(&replayConn{deadlineConn: pc, prefix: prefix})
 		}
 		return nil, 0
 	}
@@ -412,18 +485,23 @@ func (c *replayConn) Read(p []byte) (int, error) {
 }
 
 type session struct {
-	l           *sessionListener
-	pc          deadlineConn
-	binding     *identity.Binding
-	bindErr     error
-	expires     time.Time
-	mu          sync.Mutex
-	idle        bool
-	active      bool
-	callDone    chan struct{}
-	handoffDone chan struct{}
-	retiring    bool
-	done        chan struct{}
+	l            *sessionListener
+	pc           deadlineConn
+	binding      *identity.Binding
+	bindErr      error
+	capabilities uint32
+	expires      time.Time
+	mu           sync.Mutex
+	idle         bool
+	active       bool
+	callDone     chan struct{}
+	handoffDone  chan struct{}
+	retiring     bool
+	// fresh is a session a hello opened that has not read its first
+	// request header: admission never evicts it, as it never evicts a
+	// session busy with its first request.
+	fresh bool
+	done  chan struct{}
 }
 
 func (s *session) expired() bool {
@@ -452,6 +530,17 @@ func (s *session) retire() bool {
 	return false
 }
 
+// evict is retire for admitting a new session. A fresh session is kept.
+func (s *session) evict() bool {
+	s.mu.Lock()
+	fresh := s.fresh
+	s.mu.Unlock()
+	if fresh {
+		return false
+	}
+	return s.retire()
+}
+
 func (s *session) isRetiring() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -476,7 +565,15 @@ func (s *session) run(header uint32) {
 			close(s.done)
 		}
 	}()
-	if err := writeUint32(s.pc, sessionAccept); err != nil {
+	answer := sessionAccept
+	if header == sessionHello {
+		s.capabilities = s.l.opts.Capabilities & capabilityMask
+		if s.l.opts.localParkedWait {
+			s.capabilities |= capabilityParkedWait
+		}
+		answer = sessionAccept | helloAnswered | s.capabilities
+	}
+	if err := writeUint32(s.pc, answer); err != nil {
 		return
 	}
 	s.binding, s.bindErr = s.pc.Bind()
@@ -486,6 +583,20 @@ func (s *session) run(header uint32) {
 		evidenceUntil = s.binding.EvidenceValidUntil()
 	}
 	s.expires = sessionDeadline(boundAt, s.l.opts.MaxAge, evidenceUntil)
+	if header == sessionHello {
+		// The hello carried no request: the first one follows as on an idle
+		// session.
+		s.mu.Lock()
+		s.fresh = true
+		next, ok := s.awaitHeader(s.l.opts.FirstRequest)
+		s.mu.Lock()
+		s.fresh = false
+		s.mu.Unlock()
+		if !ok {
+			return
+		}
+		header = next
+	}
 	for {
 		if header&sessionFlag == 0 || header == sessionClosing {
 			return
@@ -535,24 +646,31 @@ func (s *session) run(header uint32) {
 			writeUint32(s.pc, sessionClosing)
 			return
 		}
-		s.idle = true
-		deadline := time.Now().Add(s.l.opts.Idle)
-		if s.expires.Before(deadline) {
-			deadline = s.expires
-		}
-		if err := s.pc.SetDeadline(deadline); err != nil {
-			s.idle = false
-			s.retiring = true
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-		next, ok := s.nextHeader()
+		next, ok := s.awaitHeader(s.l.opts.Idle)
 		if !ok {
 			return
 		}
 		header = next
 	}
+}
+
+// awaitHeader waits up to idle, and never past the binding's expiry, for the
+// next request header of a session that is not retiring. The caller holds
+// s.mu, which awaitHeader releases.
+func (s *session) awaitHeader(idle time.Duration) (uint32, bool) {
+	s.idle = true
+	deadline := time.Now().Add(idle)
+	if s.expires.Before(deadline) {
+		deadline = s.expires
+	}
+	if err := s.pc.SetDeadline(deadline); err != nil {
+		s.idle = false
+		s.retiring = true
+		s.mu.Unlock()
+		return 0, false
+	}
+	s.mu.Unlock()
+	return s.nextHeader()
 }
 
 // nextHeader moves an idle session back to active under the same lock retire

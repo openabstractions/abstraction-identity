@@ -266,6 +266,15 @@ func readlinkat(dir int, name string) (string, error) {
 // describe reads the FileID and kernel name of fd. name is only a display
 // hint for failures/quota selection; the returned path is descriptor-derived.
 func describe(fd int, name string) (Handle, error) {
+	return describeContext(context.Background(), fd, name)
+}
+
+// describeContext is describe within the earlier of ctx's end and the volume
+// deadline. It admits fd's volume first, inside the bounded probe, and only
+// then reads anything else from fd: a POSIX Handle exists only for a
+// descriptor whose volume answered local, and an open descriptor keeps its
+// mount for the Handle's life (CAS-LOCAL-HANDLE ruling 7). It owns fd.
+func describeContext(ctx context.Context, fd int, name string) (Handle, error) {
 	fail := func(err error) (Handle, error) {
 		unix.Close(fd)
 		return Handle{}, err
@@ -273,13 +282,18 @@ func describe(fd int, name string) (Handle, error) {
 	if name == "" {
 		name = "/"
 	}
-	observed, volume, err := descriptorLocal(fd, name)
+	observed, volume, err := descriptorLocalContext(ctx, fd, name)
 	if err != nil {
 		return fail(err)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return fail(&pathError{op: "stat", path: observed, err: err})
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		// An O_PATH|O_NOFOLLOW descriptor of a symbolic link (FromFile);
+		// the walk never returns one.
+		return fail(fmt.Errorf("%w: %s is a symbolic link", ErrLink, observed))
 	}
 	id := FileID{
 		key:        deviceInodeKey(uint64(st.Dev), uint64(st.Ino)),

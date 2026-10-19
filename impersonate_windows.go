@@ -155,6 +155,7 @@ func peerUser(pipe windows.Handle) (User, string, error) {
 	} else {
 		why = joinWhy(why, "the SID has no resolvable account name ("+err.Error()+"); the SID itself is unaffected")
 	}
+	user, why = withContainer(user, label, why)
 	if level == windows.SecurityIdentification {
 		why = joinWhy(why, "the client granted SECURITY_IDENTIFICATION, which is the level this identity is read at")
 	}
@@ -169,6 +170,9 @@ type tokenLabel struct {
 	known      bool
 	restricted bool
 	why        string
+	// container is the token's AppContainer SID, empty for a token outside
+	// one (ID-O1).
+	container string
 }
 
 // labelRID and tokenRestricted read a token's label and restricted flag;
@@ -196,7 +200,24 @@ func readTokenLabel(tok windows.Token) tokenLabel {
 	} else {
 		label.restricted = restricted
 	}
+	if sid, in, err := readTokenContainer(tok); err != nil {
+		label.why = joinWhy(label.why, "the token's container could not be read ("+err.Error()+")")
+	} else if in {
+		label.container = sid
+	}
 	return label
+}
+
+// withContainer fills user.Container from the token's AppContainer SID the
+// label holds; it runs outside impersonation, since it may read this
+// account's registry (ID-O1).
+func withContainer(user User, label tokenLabel, why string) (User, string) {
+	if label.container == "" {
+		return user, why
+	}
+	c, containerWhy := containerOf(user.SID, label.container)
+	user.Container = c
+	return user, joinWhy(why, containerWhy)
 }
 
 // Mandatory integrity levels, as RIDs of the label SID.

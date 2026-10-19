@@ -29,8 +29,12 @@ OA_IPC_API uint32_t oa_ipc_version(void);
    A wrapper must check XPC support before passing that endpoint to an older
    library, which may otherwise interpret it as a Unix socket path. */
 enum { OA_IPC_FEATURE_XPC = 1, OA_IPC_FEATURE_RUNTIME_ACTIVATION = 2,
-       OA_IPC_FEATURE_SINGLE_EXCHANGE = 4, OA_IPC_FEATURE_OPEN_FAILURE = 8 };
+       OA_IPC_FEATURE_SINGLE_EXCHANGE = 4, OA_IPC_FEATURE_OPEN_FAILURE = 8,
+       OA_IPC_FEATURE_TIMED_CALL = 16, OA_IPC_FEATURE_CALLER_BUDGET = 32 };
 OA_IPC_API uint32_t oa_ipc_features(void);
+/* Accepted by every timeout_ms entry point. Zero still expires immediately.
+   A library without FEATURE_CALLER_BUDGET reads NO_BUDGET as about 49.7 days. */
+#define OA_IPC_NO_BUDGET UINT32_MAX
 /* Additive ABI-1 bootstrap extension; no connection or service activation.
    required receives byte size INCLUDING trailing NUL. Query with NULL,0.
    On success a supplied buffer contains that NUL-terminated endpoint; the
@@ -198,6 +202,22 @@ typedef struct oa_ipc_reply oa_ipc_reply;
 OA_IPC_API oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length,
     uint32_t timeout_ms, oa_ipc_cancellation*, const oa_ipc_server_expectation*,
     const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_reply** reply, size_t* sent);
+/* Rebuild the caller's frame with timeout_ms equal to remaining_ms. The
+   caller owns the returned bytes until the timed call returns. A nonzero
+   status stops the call before writing the request. */
+typedef oa_ipc_status (*oa_ipc_retime_fn)(void* context, uint32_t remaining_ms,
+    const void** frame, size_t* frame_length);
+/* Optional ABI-1 extension (OA_IPC_FEATURE_TIMED_CALL). A hello answer with
+   capability bit 0 calls retime immediately before each budgeted request.
+   A call with OA_IPC_NO_BUDGET sends the original frame without retime.
+   Older peers and paths without a capability answer receive the original
+   frame. A NULL retime selects oa_ipc_session_call.
+   *sent counts the actual request payload bytes, including retimed bytes. */
+OA_IPC_API oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length,
+    uint32_t timeout_ms, oa_ipc_cancellation*, const oa_ipc_server_expectation*,
+    const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_retime_fn retime, void* retime_context,
     oa_ipc_reply** reply, size_t* sent);
 /* The reply payload and its length; valid until release. NULL is allowed. */
 OA_IPC_API const unsigned char* oa_ipc_reply_data(const oa_ipc_reply*, size_t* length);

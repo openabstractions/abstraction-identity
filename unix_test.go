@@ -11,6 +11,7 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -25,6 +26,9 @@ const (
 	unixClientEnv  = "IDENTITY_TEST_UNIX_CLIENT"
 	unixPayloadEnv = "IDENTITY_TEST_UNIX_PAYLOAD"
 	unixLingerEnv  = "IDENTITY_TEST_UNIX_LINGER"
+	// lingerUntilClose as unixLingerEnv keeps the client connected until
+	// the server closes the connection.
+	lingerUntilClose = "close"
 )
 
 // TestMain turns this binary into the socket client when the environment says
@@ -62,7 +66,11 @@ func runChildClient(path, payload string, linger bool) int {
 		fmt.Fprintf(os.Stderr, "child: write: %v\n", err)
 		return 1
 	}
-	if linger {
+	switch {
+	case os.Getenv(unixLingerEnv) == lingerUntilClose:
+		//unchecked: the client holds the connection until the server closes it; any read end is that signal
+		io.Copy(io.Discard, c)
+	case linger:
 		// Stay alive while the server resolves the identity. A peer that
 		// exits first is a real case and has its own test.
 		time.Sleep(3 * time.Second)
@@ -91,14 +99,30 @@ func listenUnix(t *testing.T) (*net.UnixListener, string) {
 
 func startChildClient(t *testing.T, path, payload string, linger bool) *exec.Cmd {
 	t.Helper()
+	how := ""
+	if linger {
+		how = "1"
+	}
+	return startUnixClient(t, path, payload, how)
+}
+
+// startHeldChildClient starts a client that stays connected until the server
+// closes the connection or the test kills it.
+func startHeldChildClient(t *testing.T, path, payload string) *exec.Cmd {
+	t.Helper()
+	return startUnixClient(t, path, payload, lingerUntilClose)
+}
+
+func startUnixClient(t *testing.T, path, payload, linger string) *exec.Cmd {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe)
 	cmd.Env = append(os.Environ(), unixClientEnv+"="+path, unixPayloadEnv+"="+payload)
-	if linger {
-		cmd.Env = append(cmd.Env, unixLingerEnv+"=1")
+	if linger != "" {
+		cmd.Env = append(cmd.Env, unixLingerEnv+"="+linger)
 	}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {

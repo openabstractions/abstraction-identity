@@ -15,6 +15,18 @@ type xpcListener struct{ native *identity.XPCListener }
 type xpcConn struct{ request *identity.XPCRequest }
 
 func listenMessageEndpoint(endpoint string) (Listener, bool, error) {
+	if runtimeService, id, ok, err := handoffParts(endpoint); ok || err != nil {
+		if err != nil {
+			return nil, true, err
+		}
+		// The runtime that started this provider is serving its Mach service;
+		// its reply bounds the handoff.
+		native, err := identity.OpenXPCHandoffListener(context.Background(), runtimeService, id, DefaultMaxFrame)
+		if err != nil {
+			return nil, true, err
+		}
+		return &xpcListener{native}, true, nil
+	}
 	service, err := xpcService(endpoint)
 	if err != nil {
 		return nil, strings.HasPrefix(endpoint, "xpc:"), err
@@ -28,6 +40,34 @@ func listenMessageEndpoint(endpoint string) (Listener, bool, error) {
 	}
 	return &xpcListener{native}, true, nil
 }
+
+// ExpectHandoff lets this runtime take the handoff under endpoint's id from
+// program, once HandoffStarted names the child. Call it before the start.
+func ExpectHandoff(endpoint, program string) error {
+	_, id, ok, err := handoffParts(endpoint)
+	if err != nil || !ok {
+		return errors.Join(err, errors.New("listen: not an XPC handoff endpoint"))
+	}
+	return identity.ExpectXPCHandoff(id, program)
+}
+
+// HandoffStarted names the child this runtime started on endpoint.
+func HandoffStarted(endpoint string, pid int) error {
+	_, id, ok, err := handoffParts(endpoint)
+	if err != nil || !ok {
+		return errors.Join(err, errors.New("listen: not an XPC handoff endpoint"))
+	}
+	return identity.StartedXPCHandoff(id, identity.Process{PID: pid})
+}
+
+// ForgetHandoff drops endpoint's handoff when its child has exited.
+func ForgetHandoff(endpoint string) {
+	unrouteHandoff(endpoint)
+	if _, id, ok, _ := handoffParts(endpoint); ok {
+		identity.ForgetXPCHandoff(id)
+	}
+}
+
 func (l *xpcListener) Accept() (Conn, error) {
 	request, err := l.native.Accept()
 	if err != nil {
@@ -66,18 +106,19 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 	if c.Dialer != nil {
 		return nil, false, nil
 	}
+	_, handoffID, handoff, err := handoffParts(currentHandoff(c.Endpoint))
+	if err != nil {
+		return nil, true, err
+	}
 	service, err := xpcService(c.Endpoint)
 	if err != nil {
 		return nil, strings.HasPrefix(c.Endpoint, "xpc:"), err
 	}
-	if service == "" {
+	if service == "" && !handoff {
 		return nil, strings.HasPrefix(c.Endpoint, "xpc:"), nil
 	}
 	if c.Server == nil {
 		return nil, true, ErrServerUntrusted
-	}
-	if c.Server.Process != nil {
-		return nil, true, fmt.Errorf("%w: XPC process-instance pinning is unavailable", ErrServerUntrusted)
 	}
 	if err = c.Server.validate(); err != nil {
 		return nil, true, err
@@ -85,7 +126,12 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 	if c.Server.Principal.Kind != "posix" || c.Server.Principal.UID < 0 || uint64(c.Server.Principal.UID) > uint64(^uint32(0)) {
 		return nil, true, ErrServerUntrusted
 	}
-	client, err := identity.OpenXPCClient(ctx, service, c.Server.Program, uint32(c.Server.Principal.UID), frameLimit(c.MaxFrame))
+	var client *identity.XPCClient
+	if handoff {
+		client, err = identity.OpenXPCHandoffClient(ctx, handoffID, c.Server.Program, uint32(c.Server.Principal.UID), frameLimit(c.MaxFrame))
+	} else {
+		client, err = identity.OpenXPCClient(ctx, service, c.Server.Program, uint32(c.Server.Principal.UID), frameLimit(c.MaxFrame))
+	}
 	if err != nil {
 		if errors.Is(err, identity.ErrNoBinding) {
 			return nil, true, fmt.Errorf("%w: %w", ErrServerUntrusted, err)
@@ -93,6 +139,13 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 		return nil, true, err
 	}
 	defer client.Close()
+	// The expectation was read before this dial. The bootstrap reply's
+	// coherent pid and a fresh read prove the instance before any frame [ID-M8].
+	if c.Server.Process != nil {
+		if err := client.ConfirmServerInstance(*c.Server.Process); err != nil {
+			return nil, true, fmt.Errorf("%w: server process instance mismatch: %w", ErrServerUntrusted, err)
+		}
+	}
 	reply, _, err := client.Call(ctx, frame, oneWay)
 	var refusal *identity.XPCProofRefusal
 	if errors.As(err, &refusal) {

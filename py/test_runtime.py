@@ -34,7 +34,7 @@ class RuntimeTests(unittest.TestCase):
             return 0
         lib._dll = SimpleNamespace(oa_ipc_features=features, oa_ipc_activate_runtime=activate)
         expected = ServerExpectation(2, "1000", "/installed/runtime")
-        with patch("abstraction.ipc.runtime.time.monotonic", return_value=10):
+        with patch("abstraction.ipc.time.monotonic", return_value=10):
             self.assertEqual(lib.activate_runtime(expected, deadline=11), 2)
         self.assertEqual(seen, [(2, b"1000", b"/installed/runtime", 1000, None)])
         def invalid(expected, ms, signal, out): out._obj.value = 0; return 0
@@ -76,7 +76,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_deadline_after_selection_releases(self):
         lib, _, released = self.fixture()
-        with patch("abstraction.ipc.runtime.time.monotonic", side_effect=[10, 11, 12, 20]):
+        with patch("abstraction.ipc.time.monotonic", side_effect=[10, 11, 12, 20]):
             with self.assertRaises(FrameError) as caught: lib.select_runtime(timeout=5)
         self.assertEqual(caught.exception.status, TIMEOUT)
         self.assertEqual(released, [7])

@@ -88,7 +88,7 @@ func TestCheckFileUnixOwnerModesAndSpecial(t *testing.T) {
 	if err := checkOwnerMode(rootInfo{mode: 0600, uid: uint32(uid + 1)}, uid); err == nil {
 		t.Fatal("foreign UID accepted")
 	}
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	path := filepath.Join(root, "key")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)

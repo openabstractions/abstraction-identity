@@ -18,27 +18,53 @@ import {addonPath} from '../index.js';
 const self = fileURLToPath(import.meta.url);
 const index = new URL('../index.js', import.meta.url);
 
-async function probe(rounds) {
+async function probe(rounds, timed) {
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\oa-node-teardown-${process.pid}`
     : `${process.env.TMPDIR ?? '/tmp'}/oa-node-teardown-${process.pid}.sock`;
   const held = [];
   const server = net.createServer((socket) => {
     socket.on('error', () => {});
     let bytes = Buffer.alloc(0);
+    let hello = timed, received = false;
     socket.on('data', (part) => {
+      if (received) return;
       bytes = Buffer.concat([bytes, part]);
-      if (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32BE()) held.push([socket, bytes]);
+      if (bytes.length < 4) return;
+      if (hello) {
+        assert.equal(bytes.readUInt32BE(), 0xbfffffff, 'the native timed hello arrived');
+        bytes = bytes.subarray(4);
+        hello = false;
+        socket.write(Buffer.from([0xa0, 0, 0, 1]));
+        if (bytes.length < 4) return;
+      }
+      const length = bytes.readUInt32BE() & 0x3fffffff;
+      if (bytes.length < 4 + length) return;
+      if (timed) {
+        assert.equal(bytes.readUInt32BE() >>> 30, 2);
+        const request = JSON.parse(bytes.subarray(4,4+length).toString());
+        assert.equal(request.method, 'Wait');
+        assert.ok(Number.isInteger(request.timeout_ms) && request.timeout_ms > 0 && request.timeout_ms < 15000);
+      }
+      received = true;
+      held.push([socket, bytes]);
     });
   });
   await new Promise((resolve) => server.listen(endpoint, resolve));
   const code = `
 const {FrameTransport} = await import(${JSON.stringify(index.href)});
 const {parentPort, workerData} = await import('node:worker_threads');
-for (let i = 0; i < 4; i++) new FrameTransport(workerData, {timeout: 15000}).exchangeFrame(Uint8Array.of(1)).catch(() => {});
+for (let i = 0; i < 4; i++) {
+  const {endpoint, timed} = workerData;
+  const transport = new FrameTransport(endpoint, {timeout: 15000, sessions: timed});
+  const waiting = timed
+    ? transport.exchangeFrameTimed(Buffer.from('{"method":"Wait"}'),Buffer.from('{"method":"Wait","timeout_ms":'),Buffer.from('}'))
+    : transport.exchangeFrame(Uint8Array.of(1));
+  waiting.catch(() => {});
+}
 parentPort.postMessage('started');
 `;
   for (let round = 0; round < rounds; round++) {
-    const worker = new Worker(code, {eval: true, workerData: endpoint, type: 'module'});
+    const worker = new Worker(code, {eval: true, workerData: {endpoint, timed}, type: 'module'});
     await new Promise((resolve) => worker.once('message', resolve));
     const deadline = Date.now() + 5000;
     while (held.length < 4 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -53,18 +79,28 @@ parentPort.postMessage('started');
   console.log('probe alive');
 }
 
-function addonBuilt() {
-  try { createRequire(index).resolve(addonPath()); return true; }
+function addonBuilt(timed) {
+  try {
+    const require = createRequire(index);
+    const path = require.resolve(addonPath());
+    if (!timed) return true;
+    const addon = require(path);
+    return typeof addon.callTimed === 'function' && typeof addon.features === 'function' && !!(addon.features() & 16);
+  }
   catch { return false; }
 }
-const enabled = !globalThis.Bun && (process.platform === 'win32' || process.platform === 'linux') && addonBuilt();
+const supported = !globalThis.Bun && (process.platform === 'win32' || process.platform === 'linux');
 
 if (process.argv[2] === '--probe') {
-  await probe(Number(process.argv[3]));
+  await probe(Number(process.argv[3]),process.argv[4] === 'timed');
 } else {
-  test('terminating a Worker with calls in flight keeps the process alive, five rounds', {skip: !enabled, timeout: 60000}, () => {
-    const result = spawnSync(process.execPath, [self, '--probe', '5'], {encoding: 'utf8', timeout: 50000, windowsHide: true});
-    assert.equal(result.status, 0, `probe exited ${result.status} (${result.signal}):\n${result.stdout}\n${result.stderr}`);
-    assert.match(result.stdout, /round 4 alive\s+probe alive/);
-  });
+  for (const kind of ['ordinary','timed']) {
+    const enabled = supported && addonBuilt(kind === 'timed');
+    const calls = kind === 'timed' ? 'timed calls' : 'calls';
+    test(`terminating a Worker with ${calls} in flight keeps the process alive, five rounds`, {skip: !enabled, timeout: 60000}, () => {
+      const result = spawnSync(process.execPath, [self, '--probe', '5', kind], {encoding: 'utf8', timeout: 50000, windowsHide: true});
+      assert.equal(result.status, 0, `probe exited ${result.status} (${result.signal}):\n${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /round 4 alive\s+probe alive/);
+    });
+  }
 }

@@ -69,8 +69,11 @@ const (
 	//     connection, which excludes every process that could have
 	//     inherited the pid. The reuse race is closed.
 	//   - Linux: a pidfd the kernel derived from the connection itself
-	//     (SO_PEERPIDFD). While it is open the pid cannot be reassigned, so
-	//     /proc read behind it answers about the peer or about nothing.
+	//     (SO_PEERPIDFD). A pid belongs to its process until the process
+	//     is reaped, and the pidfd keeps referring to that process
+	//     afterwards. /proc is read by pid, and a read counts only when a
+	//     liveness check through the pidfd after it finds the process not
+	//     yet reaped, which proves the number had not been freed.
 	//   - macOS: a pid and pidversion from the peer socket, cross-checked
 	//     against the connect-time credentials and refused if the process
 	//     started after the connection. That excludes pid reuse and any

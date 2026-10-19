@@ -183,6 +183,21 @@ class ProofFailure:
     why: str = ""
 
 
+@dataclasses.dataclass(kw_only=True)
+class Container:
+    """The container a native User runs in, read from the kernel with the User.
+    kind names the mechanism: appcontainer on Windows. id is the container's own
+    identifier: the AppContainer SID on Windows. box is the OA box the container
+    is, <app>/<workspace>, present only when the container's name proves it one
+    (abstraction-identity CONTRACT.md ID-O1). A serialized Container never
+    supplies caller identity; native bindings derive it from the accepted
+    connection."""
+
+    kind: str = ""
+    id: str = ""
+    box: str = ""
+
+
 def _write_proof_requirement(out, v, depth):
     _closed_enum(Proof, v.user)
     _closed_enum(Proof, v.process)
@@ -251,6 +266,43 @@ def _write_proof_failure(out, v, depth):
     _esc(out, "why")
     out += b": "
     _esc(out, v.why)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_container(out, v, depth):
+    if isinstance(v.kind, str):
+        _size = len(v.kind.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 32: raise Refusal("bad_value", 0)
+    if isinstance(v.kind, str) and not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.kind): raise Refusal("bad_value", 0)
+    if isinstance(v.id, str):
+        _size = len(v.id.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 256: raise Refusal("bad_value", 0)
+    if isinstance(v.id, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.id): raise Refusal("bad_value", 0)
+    if isinstance(v.box, str):
+        _size = len(v.box.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 64): raise Refusal("bad_value", 0)
+    if isinstance(v.box, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.box): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "kind")
+    out += b": "
+    _esc(out, v.kind)
+    out += b","
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "id")
+    out += b": "
+    _esc(out, v.id)
+    if v.box:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "box")
+        out += b": "
+        _esc(out, v.box)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -711,6 +763,64 @@ def _read_proof_failure(r):
     return v
 
 
+def _read_container(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = Container()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "kind":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.kind = r.string()
+            elif key == "id":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.id = r.string()
+            elif key == "box":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.box = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 3 != 3:
+        raise r.refuse("missing_field")
+    _size = len(v.kind.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 32: raise r.refuse("bad_value")
+    if not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.kind): raise r.refuse("bad_value")
+    _size = len(v.id.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 256: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.id): raise r.refuse("bad_value")
+    _size = len(v.box.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 64): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.box): raise r.refuse("bad_value")
+    return v
+
+
 def decode(data):
     r = _Reader(bytes(data))
     r.ws()
@@ -724,6 +834,7 @@ def decode(data):
 _JSON_RECORDS = {
     ProofRequirement: (_write_proof_requirement, _read_proof_requirement),
     ProofFailure: (_write_proof_failure, _read_proof_failure),
+    Container: (_write_container, _read_container),
 }
 
 
@@ -754,7 +865,7 @@ def from_json(kind, data):
 
 # _REFUSALS is in the order two of them are chosen between.
 
-_REFUSALS = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "trailing_bytes"]
+_REFUSALS = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"]
 
 
 def _refusal_rank(word):

@@ -14,8 +14,12 @@ func Ceiling(endpoint string) (identity.Limits, error) {
 	if err != nil {
 		return identity.Limits{}, err
 	}
+	_, _, handoff, err := handoffParts(endpoint)
+	if err != nil {
+		return identity.Limits{}, err
+	}
 	transport := identity.TransportNative
-	if service != "" {
+	if service != "" || handoff {
 		transport = identity.TransportXPC
 	}
 	return identity.CeilingFor(transport)

@@ -1,5 +1,20 @@
 # Shared IPC client byte transport
 
+*For transport and client-library authors writing C++.*
+
+An application calling a capability resolves a typed client through the
+facade.
+
+Install the runtime first: https://openabstractions.org/adopt.html
+
+Connect generated C++ service clients to a local OA endpoint with bounded reads,
+writes, deadlines and cancellation. `abstraction_ipc` / `abstraction::ipc` uses
+Windows named pipes or POSIX Unix sockets and exposes a stable C ABI plus a C++17
+RAII wrapper. Server listening, framing, service discovery, generated RPC
+interfaces, provider behavior and authorization are separate components.
+
+## File identity
+
 The same Identity C++ SDK also exports local file identity through
 `find_package(abstraction_fileid CONFIG REQUIRED)` and `abstraction::fileid`.
 Include `<abstraction/fileid.h>` for current-process physical folder/leaf
@@ -7,8 +22,7 @@ resolution, locality refusal and native-identity containment. Its static archive
 links the system C++/thread and loader runtimes and imports no IPC target. Missing remainder
 names can be resolved without creating them; `folder(path, true)` explicitly
 creates folders. The header documents that these results supply names rather
-than retained file capabilities or caller authority. CAS uses this target for
-its layout while keeping locking and replacement in CAS.
+than retained file capabilities or caller authority.
 
 On POSIX, FileID bounds native volume queries to 500 ms and eight outstanding
 probes per device. A timed-out native query retains its own close-on-exec
@@ -16,23 +30,11 @@ descriptor until its inspection finishes. Worker TLS lifetime registration
 protects code in an embedding
 shared module; healthy queries finish their workers before returning. On
 Darwin, the OS loader retains an image containing these TLS descriptors until
-process exit. `dlclose` success therefore does not promise memory reclamation
-or unload/reload reset there. Linux/glibc retains a module while worker TLS
-destruction remains pending; a later loader collection can reclaim it. This
-adds no adopter lifecycle call. Existing IPC transport targets are independent.
+process exit. Linux/glibc retains a
+module while worker TLS destruction remains pending; a later loader collection
+can reclaim it.
 
-*For transport and client-library authors writing C++.*
-
-This page is for whoever builds or embeds an OA client transport in C++, or a
-generated C++ service client on top of it. An application calling a capability
-resolves a typed client through the facade instead.
-
-Install the runtime first: https://openabstractions.org/adopt.html
-
-Connect generated C++ service clients to a local OA endpoint with bounded reads,
-writes, deadlines and cancellation. `abstraction_ipc` / `abstraction::ipc` uses
-Windows named pipes or POSIX Unix sockets and exposes a stable C ABI plus a C++17
-RAII wrapper.
+## Transport
 
 On macOS, framed clients also accept an explicit `xpc:service-name` endpoint.
 Supply an independently trusted runtime executable and POSIX user through
@@ -43,18 +45,13 @@ The configured executable must be protected by the installation's trust policy.
 An executable supplied by the responding service cannot establish that trust.
 
 This path requires macOS 12 or newer and a registered Mach service.
-Current source uses the installed LaunchAgent's fixed XPC service name as
-the default endpoint on macOS; the published 0.2.0 package predates it. The raw
+The installed LaunchAgent's fixed XPC service name is the default endpoint on
+macOS. The raw
 `open/read/write` API rejects XPC endpoints; use `FrameTransport` or
 `oa_ipc_session_call`. C++, Python, Rust and Node wrappers check
 `oa_ipc_features()` before routing XPC frames. An older library without that
-feature must be refused before sending data. Bun currently refuses XPC because
-its binding cannot enforce server expectations. Generated capability payloads
+feature must be refused before sending data. Generated capability payloads
 retain their existing form.
-
-This package supplies client byte transport. Server listening, framing, service
-discovery, generated RPC interfaces, provider behavior and authorization remain
-separate components.
 
 The C ABI is in `<abstraction/ipc/client.h>`; its opaque connection is allocated and freed by the same library. Version is `1`. Status values are explicit integers. Buffers belong to callers. A failed open clears the output handle. Close accepts NULL; calls must not race with I/O or another close. Errors and C++ allocation failures return statuses, not exceptions. Invalid arguments perform no I/O.
 
@@ -109,7 +106,6 @@ the [Win32 process environment](https://learn.microsoft.com/en-us/windows/win32/
 is the shared source. Endpoint naming and activation's override refusal use
 that same read. Missing or empty values select the existing default; read or
 encoding failures remain errors. Callers synchronize environment mutation.
-This changes no pipe encoding limits, server trust or installed-runtime policy.
 
 `<abstraction/ipc/client.hpp>` provides a small noncopyable RAII wrapper over the same C ABI, using an absolute steady-clock deadline converted to the ABI's millisecond budget. Its status remains terminal after a failed operation. Consumers of that header need C++17. C callers need only the C header.
 

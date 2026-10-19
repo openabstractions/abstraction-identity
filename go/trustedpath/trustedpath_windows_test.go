@@ -113,6 +113,87 @@ func TestTheExecutableFolderRule(t *testing.T) {
 	}
 }
 
+func TestExecutableVolumeRootChecksOnlyEffectiveMutationRights(t *testing.T) {
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.VolumeName(system) + `\`
+	open := func(path string) windows.Handle {
+		t.Helper()
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { windows.CloseHandle(h) })
+		return h
+	}
+	volume := open(root)
+	directory := open(system)
+	proveRoot := func() string { return fixedVolumeRoot(root, volume) }
+	if proveRoot() == "" {
+		t.Fatalf("the actual fixed system volume root %s could not be proved", root)
+	}
+	trusted, err := MachineOwners().sids()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, access string
+		proveVolume  func() string
+		allowed      bool
+	}{
+		{"Sandbox volume root", "0x1301bf", proveRoot, true},
+		{"same grant on directory", "0x1301bf", func() string { return fixedVolumeRoot(root, directory) }, false},
+		{"same grant on mounted folder", "0x1301bf", func() string { return fixedVolumeRoot(filepath.Join(root, "mounted"), volume) }, false},
+		{"delete child", "0x10040", proveRoot, false},
+		{"write DACL", "0x50000", proveRoot, false},
+		{"write owner", "0x90000", proveRoot, false},
+		{"full control", "GA", proveRoot, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd, err := windows.SecurityDescriptorFromString("O:SYD:(A;;FA;;;SY)(A;;" + tc.access + ";;;AU)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkExecutableRootDescriptor(sd, folderChange, trusted, tc.proveVolume); (err == nil) != tc.allowed {
+				t.Fatalf("access %s allowed=%v, want %v: %v", tc.access, err == nil, tc.allowed, err)
+			}
+		})
+	}
+}
+
+func TestFixedVolumeMountRejectsDOSAliases(t *testing.T) {
+	const rootDevice = `\Device\HarddiskVolume1`
+	mounts := append(windows.StringToUTF16(`C:\mounted\`), windows.StringToUTF16(`C:\`)...)
+	mounts = append(mounts, 0)
+	for _, tc := range []struct {
+		name, root, driveDevice string
+		driveType               uint32
+		ok                      bool
+	}{
+		{"native drive", `C:\`, rootDevice, windows.DRIVE_FIXED, true},
+		{"SUBST whole volume", `X:\`, `\??\C:\`, windows.DRIVE_FIXED, false},
+		{"SUBST to protected subfolder", `X:\`, `\??\C:\Program Files`, windows.DRIVE_FIXED, false},
+		{"redirected drive letter", `C:\`, `\??\D:\`, windows.DRIVE_FIXED, false},
+		{"unregistered direct device alias", `X:\`, rootDevice, windows.DRIVE_FIXED, false},
+		{"network volume", `C:\`, rootDevice, windows.DRIVE_REMOTE, false},
+		{"removable volume", `C:\`, rootDevice, windows.DRIVE_REMOVABLE, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := directFixedVolumeMount(tc.root, tc.driveType, tc.driveDevice, rootDevice, mounts); got != tc.ok {
+				t.Fatalf("allowed=%v, want %v", got, tc.ok)
+			}
+		})
+	}
+}
+
 // ID-D2 on real paths: a file of this account is refused under MachineOwnersOwners and
 // judged by its folders when the account is trusted; a junction on the
 // path, a relative path and a UNC path are refused.

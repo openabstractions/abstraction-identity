@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"github.com/openabstractions/abstraction-identity/placetest"
@@ -53,6 +54,102 @@ func guardOpens(t *testing.T) *[]string {
 	}
 	t.Cleanup(func() { openAt, openRoot = realAt, realRoot })
 	return &seen
+}
+
+func TestReopenMetadataKeepsTheHeldObjectAndReadsNoData(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFile(t, filepath.Join(dir, "journal.json"), "inert journal")
+	retained, err := Open(t.Context(), Self, path, Options{Links: RefuseLinks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retained.Close()
+	seen := guardOpens(t)
+	held := windows.Handle(retained.File().Fd())
+
+	opens := 0
+	realOpen := openMetadataAt
+	openMetadataAt = func(parent windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+		opens++
+		if parent != held || name != "" || access != accessIdentity|windows.READ_CONTROL || disposition != windows.FILE_OPEN ||
+			options != windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT || ntCreateOptions(access, options)&fileOpenNoRecall == 0 {
+			t.Fatalf("metadata reopen parent %x, name %q, access %x, disposition %x, options %x", parent, name, access, disposition, options)
+		}
+		return realOpen(parent, name, access, disposition, options)
+	}
+	t.Cleanup(func() { openMetadataAt = realOpen })
+	file, err := ReopenMetadata(retained.File())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	key, err := FileKeyOf(file)
+	if err != nil || key != retained.FileID().Key() || opens != 1 || len(*seen) != 0 {
+		t.Fatalf("held key %q (%v), open count %d, pathname opens %v", key, err, opens, *seen)
+	}
+	h := windows.Handle(file.Fd())
+	if _, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("metadata handle cannot read the owner: %v", err)
+	}
+	var copied uint32
+	if err := windows.ReadFile(h, make([]byte, 1), &copied, nil); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || copied != 0 {
+		t.Fatalf("metadata handle read %d file bytes: %v", copied, err)
+	}
+}
+
+// A held folder reopens for its metadata. NtCreateFile refuses a directory
+// reopen that asks for no recall, which the explicit Download root check hit.
+func TestReopenMetadataReopensAHeldFolder(t *testing.T) {
+	dir := t.TempDir()
+	held, err := Open(t.Context(), Self, dir, Options{Links: RefuseLinks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	file, err := ReopenMetadata(held.File())
+	if err != nil {
+		t.Fatalf("reopen a held folder for metadata: %v", err)
+	}
+	defer file.Close()
+	if key, err := FileKeyOf(file); err != nil || key != held.FileID().Key() {
+		t.Fatalf("held folder key %q, %v", key, err)
+	}
+	if _, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); err != nil {
+		t.Fatalf("metadata handle cannot read the folder's owner: %v", err)
+	}
+}
+
+func TestReopenMetadataRefusesDifferentObject(t *testing.T) {
+	dir := t.TempDir()
+	first := writeFile(t, filepath.Join(dir, "first"), "first fixture")
+	second := writeFile(t, filepath.Join(dir, "second"), "second fixture")
+	original, err := Open(t.Context(), Self, first, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	unrelated, err := Open(t.Context(), Self, second, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unrelated.Close()
+
+	var opened windows.Handle
+	realOpen := openMetadataAt
+	openMetadataAt = func(_ windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+		h, err := realOpen(windows.Handle(unrelated.File().Fd()), name, access, disposition, options)
+		opened = h
+		return h, err
+	}
+	t.Cleanup(func() { openMetadataAt = realOpen })
+	file, err := ReopenMetadata(original.File())
+	if err == nil || file != nil || opened == 0 {
+		t.Fatalf("different metadata handle returned %v, %v, native handle %x", file, err, opened)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(opened, &info); !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+		t.Fatalf("refused metadata handle was not closed: %v", err)
+	}
 }
 
 // A local junction whose reparse data names a share is refused before
@@ -1098,7 +1195,7 @@ func TestLeafKeyFollowsTheFoldersCaseRule(t *testing.T) {
 }
 
 func TestLeafNameStaysWithItsHeldFolderAfterJunctionSwap(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	folder, other := filepath.Join(dir, "folder"), filepath.Join(dir, "other")
 	for _, p := range []string{folder, other} {
 		if err := os.Mkdir(p, 0o755); err != nil {
@@ -1143,10 +1240,34 @@ func TestLeafNameStaysWithItsHeldFolderAfterJunctionSwap(t *testing.T) {
 	}
 }
 
+// renameAroundScanners renames from over to, retrying while the rename is
+// refused as access denied or a sharing violation, until the test's own
+// deadline or 10 seconds. A real-time scanner such as Defender opens a
+// freshly written file for a moment, and Windows refuses a rename over a
+// file while any handle is open on it. The caller runs it inside the
+// lookup's open observer, where the product is paused at the seam: a handle
+// the product held on the leaf would stay open across every attempt and
+// still fail the rename.
+func renameAroundScanners(t *testing.T, from, to string) error {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := t.Deadline(); ok && d.Add(-time.Second).Before(deadline) {
+		deadline = d.Add(-time.Second)
+	}
+	for wait := 10 * time.Millisecond; ; wait = min(2*wait, 250*time.Millisecond) {
+		err := os.Rename(from, to)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+			time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		time.Sleep(wait)
+	}
+}
+
 // ResolveLeaf reads the canonical name from its held folder. Replacing the
 // entry during that lookup must not require or leave a handle on the leaf.
 func TestResolvingALeafNeverRefusesARenameOverIt(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	const canonical = "Store.JSON"
 	leaf := writeFile(t, filepath.Join(dir, canonical), "old")
 	next := writeFile(t, filepath.Join(dir, "replacement.tmp"), "new")
@@ -1167,7 +1288,7 @@ func TestResolvingALeafNeverRefusesARenameOverIt(t *testing.T) {
 	stop, ok := ObserveOpens(func(path string) {
 		if path == request && !replaced {
 			replaced = true
-			renameErr = os.Rename(next, leaf)
+			renameErr = renameAroundScanners(t, next, leaf)
 		}
 	})
 	if !ok {
@@ -1185,4 +1306,11 @@ func TestResolvingALeafNeverRefusesARenameOverIt(t *testing.T) {
 	if data, err := os.ReadFile(leaf); err != nil || string(data) != "new" {
 		t.Fatalf("replacement contents: %q, %v", data, err)
 	}
+}
+
+// ObserveOpens reports paths through the resolved folder. Resolve the fixture
+// directory first so a junction or 8.3 spelling in GOTMPDIR still matches.
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	return mustResolve(t, t.TempDir(), Options{}).Path()
 }

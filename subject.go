@@ -37,6 +37,8 @@ var (
 // listen.Program for a service acting for its caller, a need naming the user
 // alone for a site that only compares accounts. In order, it refuses:
 //   - a nil peer, with ErrNoPeer;
+//   - when need names a path, package or code proof, a low-integrity
+//     Windows peer (Peer.LowIntegrity), with ErrLowIntegrity;
 //   - a peer that fails Check(need), with Check's error (errors.Is
 //     ErrNotProven);
 //   - a user that is not known at need.User;
@@ -49,6 +51,9 @@ var (
 func SubjectOf(p *Peer, need Need) (Subject, error) {
 	if p == nil {
 		return Subject{}, ErrNoPeer
+	}
+	if (need.Path > ProofNone || need.Package > ProofNone || need.Code > ProofNone) && p.lowIntegrity() {
+		return Subject{}, ErrLowIntegrity
 	}
 	if err := p.Check(need); err != nil {
 		return Subject{}, err

@@ -50,7 +50,7 @@ if [[ $1 == --refusal ]]; then
         exit 1
     fi
     (cd "$ROOT" && "$GO" build -o "$SERVER" ./listen/testdata/xpcrefusal)
-    codesign --force --sign - --identifier org.openabstractions.xpcrefusal "$SERVER" >/dev/null
+    codesign --force --sign - --options runtime,library --identifier org.openabstractions.xpcrefusal "$SERVER" >/dev/null
     cat >"$SERVER_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -85,10 +85,10 @@ clang -std=c17 -fblocks -Wall -Wextra -Werror -O2 \
     -DOA_VARIANT='"before-exec-build"' "$ROOT/listen/testdata/xpcexec/_exec_client.c" -o "$BEFORE"
 clang -std=c17 -fblocks -Wall -Wextra -Werror -O2 \
     -DOA_VARIANT='"after-exec-build"' "$ROOT/listen/testdata/xpcexec/_exec_client.c" -o "$AFTER"
-codesign --force --sign - --identifier org.openabstractions.xpcexec.server "$SERVER" >/dev/null
-codesign --force --sign - --identifier org.openabstractions.xpcexec.broker "$BROKER" >/dev/null
-codesign --force --sign - --identifier org.openabstractions.xpcexec.before "$BEFORE" >/dev/null
-codesign --force --sign - --identifier org.openabstractions.xpcexec.after "$AFTER" >/dev/null
+codesign --force --sign - --options runtime,library --identifier org.openabstractions.xpcexec.server "$SERVER" >/dev/null
+codesign --force --sign - --options runtime,library --identifier org.openabstractions.xpcexec.broker "$BROKER" >/dev/null
+codesign --force --sign - --options runtime,library --identifier org.openabstractions.xpcexec.before "$BEFORE" >/dev/null
+codesign --force --sign - --options runtime,library --identifier org.openabstractions.xpcexec.after "$AFTER" >/dev/null
 
 cdhash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 SERVER_HASH=$(cdhash "$SERVER")

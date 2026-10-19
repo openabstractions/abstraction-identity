@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -43,7 +45,8 @@ func CheckFile(path string, owners Owners) error { return check(path, "", owners
 
 // CheckExecutable is CheckFile for a program that runs elevated (ID-D2's
 // executable folder): the folder holding it also refuses another
-// principal's right to add a file or a subfolder.
+// principal's right to add a file or a subfolder. A verified volume root
+// cannot be moved or deleted through a grant of DELETE on the root itself.
 func CheckExecutable(path string, owners Owners) error { return check(path, "", owners, true) }
 
 // CheckFileWithin is CheckFile with the owner and access rule applied from
@@ -128,7 +131,11 @@ func check(path, root string, owners Owners, executable bool) error {
 		case i > 0 || leafFolder:
 			mask = folderChange
 		}
-		if err := access(p, mask, trusted); err != nil {
+		checkAccess := access
+		if executable && i == len(chain)-1 {
+			checkAccess = accessExecutableRoot
+		}
+		if err := checkAccess(p, mask, trusted); err != nil {
 			return refuse(i, err)
 		}
 	}
@@ -180,6 +187,122 @@ func access(path string, mask windows.ACCESS_MASK, trusted []*windows.SID) error
 		return err
 	}
 	return checkDescriptor(sd, mask, trusted)
+}
+
+// Read both the volume identity and ACL from one handle.
+func accessExecutableRoot(path string, mask windows.ACCESS_MASK, trusted []*windows.SID) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	return checkExecutableRootDescriptor(sd, mask, trusted, func() string {
+		return fixedVolumeRoot(path, h)
+	})
+}
+
+func checkExecutableRootDescriptor(sd *windows.SECURITY_DESCRIPTOR, mask windows.ACCESS_MASK, trusted []*windows.SID, proveVolume func() string) error {
+	err := checkDescriptor(sd, mask, trusted)
+	if err == nil {
+		return nil
+	}
+	volume := proveVolume()
+	if volume == "" {
+		return err
+	}
+	if err := checkDescriptor(sd, mask&^windows.DELETE, trusted); err != nil {
+		return err
+	}
+	log.Printf("trustedpath: ignored self DELETE on fixed volume root %s", volume)
+	return nil
+}
+
+// fixedVolumeRoot accepts only a direct mount-manager drive root. A SUBST
+// alias can open a real volume root without being that volume's mounted drive.
+func fixedVolumeRoot(path string, h windows.Handle) string {
+	if len(path) != 3 || path[1:] != `:\` {
+		return ""
+	}
+	const volumeNameGUID = 1 // GetFinalPathNameByHandle's normalized volume GUID form.
+	const root = `\\?\Volume{00000000-0000-0000-0000-000000000000}\`
+	const prefix = `\\?\Volume`
+	var finalPath [len(root) + 1]uint16
+	n, err := windows.GetFinalPathNameByHandle(h, &finalPath[0], uint32(len(finalPath)), volumeNameGUID)
+	if err != nil || n != uint32(len(root)) {
+		return ""
+	}
+	volume := windows.UTF16ToString(finalPath[:n])
+	if !strings.HasPrefix(volume, prefix) || !strings.HasSuffix(volume, `\`) {
+		return ""
+	}
+	if _, err := windows.GUIDFromString(volume[len(prefix) : len(volume)-1]); err != nil {
+		return ""
+	}
+	// The registered mount checks reject aliases to the whole volume, in
+	// addition to final paths within a volume that fail the root check above.
+	driveType := windows.GetDriveType(&finalPath[0])
+	driveDevice := dosDeviceTarget(path[:2])
+	const volumeNameNT = 2 // The same handle's normalized NT device path.
+	var devicePath [1024]uint16
+	n, err = windows.GetFinalPathNameByHandle(h, &devicePath[0], uint32(len(devicePath)), volumeNameNT)
+	if err != nil || n == 0 || n >= uint32(len(devicePath)) {
+		return ""
+	}
+	volumeDevice, isRoot := strings.CutSuffix(windows.UTF16ToString(devicePath[:n]), `\`)
+	if !isRoot {
+		return ""
+	}
+	mounts := make([]uint16, 32768)
+	var size uint32
+	if err := windows.GetVolumePathNamesForVolumeName(&finalPath[0], &mounts[0], uint32(len(mounts)), &size); err != nil || size > uint32(len(mounts)) {
+		return ""
+	}
+	if directFixedVolumeMount(path, driveType, driveDevice, volumeDevice, mounts[:size]) {
+		return volume
+	}
+	return ""
+}
+
+func dosDeviceTarget(device string) string {
+	name, err := windows.UTF16PtrFromString(device)
+	if err != nil {
+		return ""
+	}
+	target := make([]uint16, 32768)
+	n, err := windows.QueryDosDevice(name, &target[0], uint32(len(target)))
+	if err != nil || n > uint32(len(target)) {
+		return ""
+	}
+	// QueryDosDevice lists the active mapping first and any prior mappings
+	// after it. Only the active mapping describes this process's drive.
+	return windows.UTF16ToString(target[:n])
+}
+
+func directFixedVolumeMount(path string, driveType uint32, driveDevice, volumeDevice string, mounts []uint16) bool {
+	if driveType != windows.DRIVE_FIXED || driveDevice == "" || !strings.EqualFold(driveDevice, volumeDevice) {
+		return false
+	}
+	for len(mounts) > 0 && mounts[0] != 0 {
+		end := slices.Index(mounts, 0)
+		if end < 0 {
+			return false
+		}
+		if strings.EqualFold(windows.UTF16ToString(mounts[:end]), path) {
+			return true
+		}
+		mounts = mounts[end+1:]
+	}
+	return false
 }
 
 // checkDescriptor refuses a descriptor whose owner is not trusted, or whose

@@ -19,6 +19,9 @@ import (
 type imageVersion struct {
 	description  string
 	originalName string
+	// product is ProductName, the product half of a publisher subject
+	// (PublisherSubject).
+	product string
 }
 
 // verifyHeld runs the Authenticode policy over the held file, names its
@@ -59,7 +62,7 @@ func verifyHeldCaptured(file windows.Handle, pathW *uint16, revocation bool, pub
 		}
 		return Code{}, ProofNone, errors.New("the file's version resource changed during verification")
 	}
-	code.Description, code.OriginalName = after.description, after.originalName
+	code.Description, code.OriginalName, code.Product = after.description, after.originalName, after.product
 	return code, verdict, nil
 }
 
@@ -382,7 +385,7 @@ func textValue(value []byte) string {
 	return strings.TrimSpace(string(utf16.Decode(units)))
 }
 
-// parseVersionInfo reads FileDescription and OriginalFilename out of one
+// parseVersionInfo reads FileDescription, OriginalFilename and ProductName out of one
 // string table of a VS_VERSIONINFO resource: the table its first
 // VarFileInfo\Translation entry names, or the first table when none matches.
 // Both come from the same table.
@@ -422,6 +425,8 @@ func parseVersionInfo(data []byte) (imageVersion, error) {
 			version.description = textValue(s.value)
 		case "OriginalFilename":
 			version.originalName = textValue(s.value)
+		case "ProductName":
+			version.product = textValue(s.value)
 		}
 	}
 	return version, nil

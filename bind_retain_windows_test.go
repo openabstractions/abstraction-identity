@@ -28,6 +28,21 @@ func TestRetainProcessWindowsRetiredPipeAndExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
+	if _, release, err := b.DuplicateExitHandle(); release != nil || err != nil {
+		t.Fatal("an independently held process was required")
+	}
+	handle, release, err := pin.Shared().DuplicateExitHandle()
+	if err != nil || release == nil {
+		t.Fatalf("duplicating the retained process object: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := processStartTime(windows.Handle(handle)); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("querying the exit-only duplicate: got %v, want access denied", err)
+	}
 	second, err := pin.RetainProcess()
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +82,9 @@ func TestRetainProcessWindowsRetiredPipeAndExit(t *testing.T) {
 	}
 	if _, err = second.Peer(); err != nil {
 		t.Fatalf("independent duplicate: %v", err)
+	}
+	if live, err := windowsProcessAlive(windows.Handle(handle)); live || err != nil {
+		t.Fatalf("duplicate lost its exit after owner close: live=%v err=%v", live, err)
 	}
 }
 

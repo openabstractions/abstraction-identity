@@ -16,7 +16,8 @@ from .constants import (
     IPC_NO_MEMORY as NO_MEMORY, IPC_INTERNAL_ERROR as INTERNAL_ERROR,
     IPC_CANCELLED as CANCELLED, IPC_UNTRUSTED as UNTRUSTED,
     IPC_PROOF_UNAVAILABLE as PROOF_UNAVAILABLE,
-    IPC_DEFAULT_MAX_FRAME, IPC_CLIENT_MAX_FRAME, IPC_DEFAULT_CALL_BUDGET_MS)
+    IPC_DEFAULT_MAX_FRAME, IPC_CLIENT_MAX_FRAME,
+    IPC_DEFAULT_CALL_BUDGET_MS as IPC_DEFAULT_CALL_BUDGET_MS)
 
 ACTIVATION_NONE = 0
 ACTIVATION_REQUEST_COMPLETED = 1
@@ -73,31 +74,52 @@ class _Expectation(C.Structure):
                 ("program", C.c_char_p), ("program_length", C.c_size_t)]
 
 
+_FEATURE_TIMED_CALL = 16
+_FEATURE_CALLER_BUDGET = 32
+_NO_BUDGET = (1 << 32) - 1
+_RETIME = C.CFUNCTYPE(C.c_int32, C.c_void_p, C.c_uint32, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t))
+
+
+def _call_deadline(timeout, deadline):
+    return deadline if deadline is not None else (time.monotonic() + timeout if timeout else None)
+
+
+def _remaining_millis(deadline, message):
+    if deadline is None:
+        return _NO_BUDGET
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise FrameError(TIMEOUT, message)
+    largest = _NO_BUDGET - 1
+    if seconds >= largest / 1000:
+        return largest
+    return max(1, math.ceil(seconds * 1000))
+
+
 class Library:
     """Load one explicitly installed native library; no PATH or cwd search.
     Without arguments: the wheel's bundled library, ABSTRACTION_IPC_LIBRARY,
     ABSTRACTION_IPC_PREFIX, then the installed runtime's recorded ipc_library."""
     def __init__(self, path=None, *, prefix=None, allow_installed=True):
-        if path is None:
-            if prefix is None:
-                from . import _native
-                path = _native.bundled_library_path()
-                if path is None:
-                    path = os.environ.get("ABSTRACTION_IPC_LIBRARY")
-                    if not path:
-                        prefix = os.environ.get("ABSTRACTION_IPC_PREFIX")
-                        if not prefix:
-                            prefix = None
-                            if allow_installed:
-                                path = _native.installed_library_path()
-            if prefix is not None:
-                prefix = Path(prefix)
-                if not prefix.is_absolute():
-                    raise ValueError("IPC prefix must be absolute")
-                relative = ("bin/abstraction_ipc.dll" if sys.platform == "win32" else
-                            "lib/libabstraction_ipc.dylib" if sys.platform == "darwin" else
-                            "lib/libabstraction_ipc.so")
-                path = prefix / relative
+        if path is None and prefix is None:
+            from . import _native
+            path = _native.bundled_library_path()
+            if path is None:
+                path = os.environ.get("ABSTRACTION_IPC_LIBRARY")
+                if not path:
+                    prefix = os.environ.get("ABSTRACTION_IPC_PREFIX") or None
+                    if prefix is not None:
+                        path = None
+                    elif allow_installed:
+                        path = _native.installed_library_path()
+        if path is None and prefix is not None:
+            prefix = Path(prefix)
+            if not prefix.is_absolute():
+                raise ValueError("IPC prefix must be absolute")
+            relative = ("bin/abstraction_ipc.dll" if sys.platform == "win32" else
+                        "lib/libabstraction_ipc.dylib" if sys.platform == "darwin" else
+                        "lib/libabstraction_ipc.so")
+            path = prefix / relative
         if path is None:
             if not allow_installed:
                 raise ValueError("supply a bundled native client or configure ABSTRACTION_IPC_LIBRARY or ABSTRACTION_IPC_PREFIX")
@@ -116,31 +138,29 @@ class Library:
             "write": (C.c_int32, [C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]),
             "read": (C.c_int32, [C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]),
             "close": (None, [C.c_void_p]),
+            "open_verified": (C.c_int32, [C.c_char_p, C.c_size_t, C.c_uint32, C.c_void_p,
+                                          C.POINTER(_Expectation), C.POINTER(C.c_void_p)]),
+            "current_principal": (C.c_int32, [C.POINTER(C.c_uint32), C.c_void_p,
+                                              C.c_size_t, C.POINTER(C.c_size_t)]),
+            "session_call": (C.c_int32, [C.c_char_p, C.c_size_t, C.c_uint32, C.c_void_p,
+                                         C.POINTER(_Expectation), C.c_char_p, C.c_size_t, C.c_uint32,
+                                         C.c_uint32, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)]),
+            "features": (C.c_uint32, []),
         }
+        # Old ABI-1 libraries may omit the verified and session extensions.
+        optional = {"open_verified", "current_principal", "session_call", "features"}
         for name, (result, args) in specs.items():
-            fn = getattr(self._dll, "oa_ipc_" + name)
-            fn.restype, fn.argtypes = result, args
+            symbol = "oa_ipc_" + name
+            fn = getattr(self._dll, symbol, None) if name in optional else getattr(self._dll, symbol)
+            if fn is not None:
+                fn.restype, fn.argtypes = result, args
             setattr(self, "_" + name, fn)
-        # Old ABI-1 libraries remain usable for unverified explicit bindings.
-        self._open_verified = getattr(self._dll, "oa_ipc_open_verified", None)
-        if self._open_verified is not None:
-            self._open_verified.restype = C.c_int32
-            self._open_verified.argtypes = [C.c_char_p,C.c_size_t,C.c_uint32,C.c_void_p,C.POINTER(_Expectation),C.POINTER(C.c_void_p)]
-        self._current_principal = getattr(self._dll, "oa_ipc_current_principal", None)
-        if self._current_principal is not None:
-            self._current_principal.restype = C.c_int32
-            self._current_principal.argtypes = [C.POINTER(C.c_uint32), C.c_void_p,
-                                               C.c_size_t, C.POINTER(C.c_size_t)]
-        # Session calls (listen/FRAMING.md "Sessions") are an additive ABI-1 extension.
-        self._session_call = getattr(self._dll, "oa_ipc_session_call", None)
-        self._features = getattr(self._dll, "oa_ipc_features", None)
-        if self._features is not None:
-            self._features.restype, self._features.argtypes = C.c_uint32, []
+        self._session_call_timed = getattr(self._dll, "oa_ipc_session_call_timed", None)
         if self._session_call is not None:
-            self._session_call.restype = C.c_int32
-            self._session_call.argtypes = [C.c_char_p, C.c_size_t, C.c_uint32, C.c_void_p, C.POINTER(_Expectation),
-                                           C.c_char_p, C.c_size_t, C.c_uint32, C.c_uint32,
-                                           C.POINTER(C.c_void_p), C.POINTER(C.c_size_t)]
+            if self._session_call_timed is not None:
+                args = self._session_call.argtypes
+                self._session_call_timed.restype = C.c_int32
+                self._session_call_timed.argtypes = args[:-2] + [_RETIME, C.c_void_p] + args[-2:]
             self._reply_data = self._dll.oa_ipc_reply_data
             self._reply_data.restype, self._reply_data.argtypes = C.c_void_p, [C.c_void_p, C.POINTER(C.c_size_t)]
             self._reply_release = self._dll.oa_ipc_reply_release
@@ -183,12 +203,12 @@ class Library:
             return kind.value, principal
         raise FrameError(INVALID_ARGUMENT, "current process principal changed repeatedly")
 
-    def select_runtime(self, *, timeout=IPC_DEFAULT_CALL_BUDGET_MS / 1000, deadline=None, cancellation=None):
+    def select_runtime(self, *, timeout=0, deadline=None, cancellation=None):
         """Select independent installed-runtime trust through the shared C ABI."""
         from .runtime import select_runtime
         return select_runtime(self, timeout=timeout, deadline=deadline, cancellation=cancellation)
 
-    def activate_runtime(self, expected, *, timeout=IPC_DEFAULT_CALL_BUDGET_MS / 1000, deadline=None, cancellation=None):
+    def activate_runtime(self, expected, *, timeout=0, deadline=None, cancellation=None):
         """Request the selected runtime under the caller's existing budget."""
         from .runtime import activate_runtime
         return activate_runtime(self, expected, timeout=timeout, deadline=deadline, cancellation=cancellation)
@@ -282,7 +302,9 @@ class FrameTransport:
     """Framed calls on a fixed endpoint with bounded frames.
 
     deadline is an absolute time.monotonic() value shared across calls. Without
-    it, each call receives timeout seconds. Cancellation stops waiting only.
+    it, a positive timeout configures each call's budget. Zero leaves calls
+    unbudgeted and a negative timeout expires immediately. Cancellation stops
+    waiting only.
     Each call opens a native connection unless sessions is true: then verified
     connections are kept for later calls by the shared library's session pool
     (listen/FRAMING.md "Sessions"). Ask for sessions only where the server
@@ -290,13 +312,13 @@ class FrameTransport:
     Explicit xpc: endpoints always use the shared framed ABI and currently
     establish a fresh authenticated session for each call.
     """
-    def __init__(self, library, endpoint, *, timeout=IPC_DEFAULT_CALL_BUDGET_MS / 1000, deadline=None,
+    def __init__(self, library, endpoint, *, timeout=0, deadline=None,
                  cancellation=None, max_frame=IPC_DEFAULT_MAX_FRAME, server=None, sessions=False):
         if not isinstance(endpoint, str) or not endpoint or "\0" in endpoint:
             raise ValueError("nonempty endpoint without NUL required")
         if not isinstance(max_frame, int) or not 1 <= max_frame <= IPC_CLIENT_MAX_FRAME:
             raise ValueError(f"frame limit must be 1..{IPC_CLIENT_MAX_FRAME}")
-        if not math.isfinite(timeout) or timeout < 0 or timeout > 4294967:
+        if not math.isfinite(timeout) or timeout > 4294967:
             raise ValueError("invalid timeout")
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError("invalid deadline")
@@ -327,46 +349,30 @@ class FrameTransport:
         transports used by composite clients implement this same method and
         enforce their waiting budget across all exchanges on the returned view.
         """
-        deadline = self.deadline if self.deadline is not None else time.monotonic() + self.timeout
-        return FrameTransport(self.library, self.endpoint.decode("utf-8"),
-                              timeout=self.timeout, deadline=deadline,
-                              cancellation=self.cancellation, max_frame=self.max_frame, server=self.server,
-                              sessions=self.sessions)
-
-    def _millis(self):
-        seconds = self.timeout if self.deadline is None else self.deadline - time.monotonic()
-        if seconds <= 0:
-            raise FrameError(TIMEOUT, "call deadline expired")
-        return min(4294967295, max(1, math.ceil(seconds * 1000)))
+        deadline = _call_deadline(self.timeout, self.deadline)
+        return FrameTransport.with_waiting(self, deadline=deadline, cancellation=self.cancellation)
 
     def _expectation(self):
         principal, program = self.server.principal.encode("utf-8"), self.server.program.encode("utf-8")
         return _Expectation(C.sizeof(_Expectation), 1, self.server.principal_kind, 0,
                             principal, len(principal), program, len(program))
 
-    def _session(self, frame, reply, single, report_open):
-        millis = self._millis()
-        token = self.cancellation
-        if token is not None:
-            with token._lock:
-                if token._closing or not token._handle.value:
-                    raise FrameError(CANCELLED, "cancellation signal closed")
-                token._opening += 1
-                signal = token._handle
-        else:
-            signal = None
+    def _session(self, frame, reply, single, report_open, timed, deadline):
+        retime = self._retime(*timed) if timed is not None else None
+        from .runtime import _borrow_signal
         answer, sent = C.c_void_p(), C.c_size_t()
-        try:
+        with _borrow_signal(self.cancellation) as signal:
             expected = self._expectation() if self.server is not None else None
-            status = self.library._session_call(
+            millis = _remaining_millis(deadline, "call deadline expired")
+            args = (
                 self.endpoint, len(self.endpoint), millis, signal, C.byref(expected) if expected is not None else None,
                 frame, len(frame), self.max_frame,
-                (0 if reply else 1) | (2 if single else 0) | (4 if report_open else 0), C.byref(answer), C.byref(sent))
-        finally:
-            if token is not None:
-                with token._lock:
-                    token._opening -= 1
-                    token._condition.notify_all()
+                (0 if reply else 1) | (2 if single else 0) | (4 if report_open else 0))
+            if retime is None:
+                status = self.library._session_call(*args, C.byref(answer), C.byref(sent))
+            else:
+                # The native call invokes retime synchronously on this thread.
+                status = self.library._session_call_timed(*args, retime, None, C.byref(answer), C.byref(sent))
         try:
             if status != OK:
                 raise FrameError(status, "IPC open failed" if status == OPEN_IO_ERROR else
@@ -381,9 +387,35 @@ class FrameTransport:
             if answer.value:
                 self.library._reply_release(answer)
 
-    def _call(self, frame, reply):
+    @staticmethod
+    def _retime(head, tail):
+        try:
+            buffer = C.create_string_buffer(len(head) + 10 + len(tail))
+        except MemoryError:
+            raise FrameError(NO_MEMORY, "timed frame buffer unavailable") from None
+        @_RETIME
+        def retime(_context, remaining, data, size):
+            try:
+                digits = str(remaining).encode("ascii")
+                address = C.addressof(buffer)
+                C.memmove(address, head, len(head))
+                C.memmove(address + len(head), digits, len(digits))
+                C.memmove(address + len(head) + len(digits), tail, len(tail))
+                data[0] = address
+                size[0] = len(head) + len(digits) + len(tail)
+                return OK
+            except MemoryError:
+                return NO_MEMORY
+            except BaseException:
+                return INTERNAL_ERROR
+
+        # The closure retains this buffer for the full native call and repeats.
+        return retime
+
+    def _call(self, frame, reply, timed=None):
         if not isinstance(frame, bytes) or len(frame) > self.max_frame:
             raise FrameError(INVALID_ARGUMENT, "frame must be bounded bytes")
+        deadline = _call_deadline(self.timeout, self.deadline)
         message_endpoint = self.endpoint.startswith(b"xpc:")
         features = getattr(self.library, "_features", None)
         available = features() if features is not None else 0
@@ -393,10 +425,25 @@ class FrameTransport:
         if (getattr(self.library, "_session_call", None) is None or
                 (single and not available & 4)):
             raise FrameError(PROOF_UNAVAILABLE, "native framed transport unavailable")
-        return self._session(frame, reply, single, not message_endpoint and bool(available & 8))
+        if timed is not None and (not reply or single or message_endpoint or not available & _FEATURE_TIMED_CALL or
+                                  (deadline is None and not available & _FEATURE_CALLER_BUDGET) or
+                                  getattr(self.library, "_session_call_timed", None) is None or
+                                  len(timed[0]) + 10 + len(timed[1]) > self.max_frame):
+            timed = None
+        return self._session(frame, reply, single, not message_endpoint and bool(available & 8), timed, deadline)
 
     def exchange_frame(self, frame):
         return self._call(frame, True)
+
+    def _exchange_frame_timed(self, frame, timed_head, timed_tail):
+        # A legacy subclass may own the public exchange without opting into timing.
+        if type(self)._exchange_frame_timed is FrameTransport._exchange_frame_timed:
+            exchange = self.exchange_frame
+            if getattr(exchange, "__func__", None) is not FrameTransport.exchange_frame:
+                return exchange(frame)
+        if type(timed_head) is not bytes or type(timed_tail) is not bytes:
+            raise FrameError(INVALID_ARGUMENT, "timed frame parts must be bytes")
+        return self._call(frame, True, (timed_head, timed_tail))
 
     def write_frame(self, frame):
         self._call(frame, False)

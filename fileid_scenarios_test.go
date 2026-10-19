@@ -183,6 +183,14 @@ var errStoppedOpen = errors.New("an open below a share link was stopped")
 func persistentDir(t *testing.T) (string, string) {
 	t.Helper()
 	tmp := t.TempDir()
+	if runtime.GOOS == "darwin" {
+		// $TMPDIR lies under /var, the system link to /private/var, and a
+		// walk that refuses links refuses every path below it. The test's
+		// own root takes its /private spelling once.
+		if real, err := filepath.EvalSymlinks(tmp); err == nil {
+			tmp = real
+		}
+	}
 	candidates := []func() (string, error){
 		func() (string, error) { return tmp, nil },
 		func() (string, error) { return os.MkdirTemp(".", ".fileid-workdir-") },

@@ -1,6 +1,9 @@
 package identity
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 // ErrNotLocalFile is VerifyFile's refusal of a path it will not verify: a
 // relative, unclean, UNC or device path, a mapped network drive, or a local
@@ -36,5 +39,28 @@ func VerifyFile(path string, opts *Options) (Code, Proof, error) {
 func VerifyFilePublisher(path string, opts *Options) (Code, Proof, string, error) {
 	var key string
 	code, proof, err := verifyPathFileCaptured(path, opts, &key)
+	return code, proof, key, err
+}
+
+// VerifyHeldFile is VerifyFile for a regular file the caller already holds
+// open: it verifies the file f's handle names, read through that handle, so
+// the verdict is about the held bytes and no other file a path could name
+// later. The caller's open decides who else may write, rename or delete the
+// file meanwhile. The handle's final path must meet VerifyFile's local-drive
+// rule, or the answer is ErrNotLocalFile. Every other platform returns
+// ErrUnimplemented (ID-E4).
+func VerifyHeldFile(f *os.File, opts *Options) (Code, Proof, error) {
+	return verifyHeldFileCaptured(f, opts, nil)
+}
+
+// VerifyHeldFilePublisher is VerifyHeldFile that also copies P-06's opaque
+// publisher key from the accepted embedded signer's DER subject, from the same
+// trust check of the same held handle; it opens no path. The key is empty for
+// an error, an untrusted, catalog-signed or unsupported image. Code, Proof,
+// Options and native FFI layouts retain their existing representation. Every
+// other platform returns ErrUnimplemented (ID-E4) and an empty key.
+func VerifyHeldFilePublisher(f *os.File, opts *Options) (Code, Proof, string, error) {
+	var key string
+	code, proof, err := verifyHeldFileCaptured(f, opts, &key)
 	return code, proof, key, err
 }

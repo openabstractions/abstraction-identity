@@ -209,7 +209,11 @@ func timedFrame(ctx context.Context, frame []byte, timed func(int64) ([]byte, er
 	if timed == nil || capabilities&CapabilityTimeout == 0 || !hasDeadline {
 		return frame, nil
 	}
-	remaining := max(time.Until(deadline).Milliseconds(), 0)
+	// Whole milliseconds rounded up, as gRPC's grpc-timeout carries them: the
+	// server's deadline, counted from when it reads the frame, never comes
+	// before the caller's.
+	left := max(time.Until(deadline), 0)
+	remaining := int64((left + time.Millisecond - 1) / time.Millisecond)
 	out, err := timed(remaining)
 	if err != nil {
 		return nil, err

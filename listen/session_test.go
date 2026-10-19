@@ -604,21 +604,37 @@ func TestSessionCarriesSequentialExchangesOnOneConnection(t *testing.T) {
 	}
 }
 
+// A session carries calls until its binding reaches its age during a call.
+// That call finishes, the session retires before it reads another request,
+// and the next call opens a new binding. The binding's age passes inside a
+// call: a request that reaches an idle session as its binding expires ends
+// with the connection (FRAMING.md "Sessions" 5), and a wall-clock MaxAge
+// also expires a new binding whose first request a loaded machine reads late.
 func TestBusySessionRenewsBindingBeforeAnotherRequest(t *testing.T) {
-	s := serveSessions(t, SessionOptions{MaxAge: 40 * time.Millisecond, Idle: time.Second}, framingNeed, echo)
+	s := serveSessions(t, SessionOptions{}, framingNeed, func(k *FramedCall) error {
+		if string(k.Frame) == "ages" {
+			// run waits for this call, and this goroutine alone reads the
+			// binding's expiry until the call closes.
+			session := k.conn.(*sessionCall).s
+			session.mu.Lock()
+			session.expires = time.Now()
+			session.mu.Unlock()
+		}
+		return k.Reply(k.Frame)
+	})
 	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
-	for i := 0; i < 8; i++ {
-		if reply, err := client.ExchangeFrame([]byte("busy")); err != nil || string(reply) != "busy" {
+	calls := []string{"busy", "ages", "busy", "busy", "ages", "busy"}
+	for i, call := range calls {
+		if reply, err := client.ExchangeFrame([]byte(call)); err != nil || string(reply) != call {
 			t.Fatalf("exchange %d: %q, %v", i, reply, err)
 		}
 		<-s.frames
-		time.Sleep(15 * time.Millisecond)
 	}
-	if got := s.calls.Load(); got != 8 {
-		t.Fatalf("%d dispatched calls, want eight", got)
+	if got := s.calls.Load(); got != int32(len(calls)) {
+		t.Fatalf("%d dispatched calls, want %d", got, len(calls))
 	}
-	if got := s.physical.accepted.Load(); got < 2 {
-		t.Fatalf("%d physical connections kept the original binding beyond MaxAge", got)
+	if got := s.physical.accepted.Load(); got != 3 {
+		t.Fatalf("%d physical connections, want 3: one per binding", got)
 	}
 }
 

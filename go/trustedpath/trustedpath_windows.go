@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/openabstractions/abstraction-identity/fileid"
@@ -40,13 +41,13 @@ const executableFolderChange = folderChange | 0x2 | 0x4 | windows.GENERIC_WRITE
 // volume root, no other principal holds a right on the file that changes or
 // removes it or on a folder that deletes, renames or re-permissions what it
 // holds, and neither the file nor any of those folders is a reparse point.
-// It reads attributes and security descriptors only.
+// It reads attributes and security descriptors only. A verified volume root
+// cannot be moved or deleted through a grant of DELETE on the root itself.
 func CheckFile(path string, owners Owners) error { return check(path, "", owners, false) }
 
 // CheckExecutable is CheckFile for a program that runs elevated (ID-D2's
 // executable folder): the folder holding it also refuses another
-// principal's right to add a file or a subfolder. A verified volume root
-// cannot be moved or deleted through a grant of DELETE on the root itself.
+// principal's right to add a file or a subfolder.
 func CheckExecutable(path string, owners Owners) error { return check(path, "", owners, true) }
 
 // CheckFileWithin is CheckFile with the owner and access rule applied from
@@ -132,8 +133,8 @@ func check(path, root string, owners Owners, executable bool) error {
 			mask = folderChange
 		}
 		checkAccess := access
-		if executable && i == len(chain)-1 {
-			checkAccess = accessExecutableRoot
+		if i == len(chain)-1 {
+			checkAccess = accessVolumeRoot
 		}
 		if err := checkAccess(p, mask, trusted); err != nil {
 			return refuse(i, err)
@@ -190,7 +191,7 @@ func access(path string, mask windows.ACCESS_MASK, trusted []*windows.SID) error
 }
 
 // Read both the volume identity and ACL from one handle.
-func accessExecutableRoot(path string, mask windows.ACCESS_MASK, trusted []*windows.SID) error {
+func accessVolumeRoot(path string, mask windows.ACCESS_MASK, trusted []*windows.SID) error {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
@@ -206,12 +207,12 @@ func accessExecutableRoot(path string, mask windows.ACCESS_MASK, trusted []*wind
 	if err != nil {
 		return err
 	}
-	return checkExecutableRootDescriptor(sd, mask, trusted, func() string {
+	return checkVolumeRootDescriptor(sd, mask, trusted, func() string {
 		return fixedVolumeRoot(path, h)
 	})
 }
 
-func checkExecutableRootDescriptor(sd *windows.SECURITY_DESCRIPTOR, mask windows.ACCESS_MASK, trusted []*windows.SID, proveVolume func() string) error {
+func checkVolumeRootDescriptor(sd *windows.SECURITY_DESCRIPTOR, mask windows.ACCESS_MASK, trusted []*windows.SID, proveVolume func() string) error {
 	err := checkDescriptor(sd, mask, trusted)
 	if err == nil {
 		return nil
@@ -223,9 +224,15 @@ func checkExecutableRootDescriptor(sd *windows.SECURITY_DESCRIPTOR, mask windows
 	if err := checkDescriptor(sd, mask&^windows.DELETE, trusted); err != nil {
 		return err
 	}
-	log.Printf("trustedpath: ignored self DELETE on fixed volume root %s", volume)
+	if _, logged := rootDeleteLogged.LoadOrStore(volume, true); !logged {
+		log.Printf("trustedpath: ignored self DELETE on fixed volume root %s", volume)
+	}
 	return nil
 }
+
+// rootDeleteLogged holds the volumes whose ignored root DELETE this process
+// has logged; the line is written once per volume per process.
+var rootDeleteLogged sync.Map
 
 // fixedVolumeRoot accepts only a direct mount-manager drive root. A SUBST
 // alias can open a real volume root without being that volume's mounted drive.

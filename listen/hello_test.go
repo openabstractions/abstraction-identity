@@ -3,6 +3,7 @@ package listen
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -56,6 +57,51 @@ func TestHelloCarriesRemainingTimeToAnAdvertisingServer(t *testing.T) {
 	}
 	if got := s.physical.accepted.Load(); got != 1 {
 		t.Fatalf("%d connections carried four calls, want 1", got)
+	}
+}
+
+// IPC-A1: the remaining time a call sends is rounded up to whole
+// milliseconds, so a server that ends an unanswered call at that deadline
+// ends it no earlier than the caller's own. The caller reads its deadline
+// whether its own timer or the server's close comes first.
+func TestServerDeadlineFromTimeoutNeverPrecedesTheCallers(t *testing.T) {
+	ends := make(chan time.Time, 1)
+	s := serveSessions(t, SessionOptions{Capabilities: CapabilityTimeout}, framingNeed, func(k *FramedCall) error {
+		text, _ := strings.CutPrefix(string(k.Frame), "timed:")
+		ms, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return err
+		}
+		end := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		ends <- end
+		wait, cancel := context.WithDeadline(k.WaitContext(), end)
+		defer cancel()
+		<-wait.Done()
+		return nil // no reply: the session ends with the call
+	})
+	client := FrameClient{Endpoint: s.endpoint, Sessions: true}
+	for i := range 10 {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond) // product wait: the caller's deadline under test
+		deadline, _ := ctx.Deadline()
+		sent := false
+		_, err := client.ExchangeFrameTimedContext(ctx, []byte("plain"), func(ms int64) ([]byte, error) {
+			sent = true
+			return timedProbe(ms)
+		})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call %d ended with %v, want its deadline", i, err)
+		}
+		if !sent {
+			continue // the deadline passed before the frame was built
+		}
+		select {
+		case end := <-ends:
+			if end.Before(deadline) {
+				t.Fatalf("call %d: the server's deadline came %v before the caller's", i, deadline.Sub(end))
+			}
+		case <-t.Context().Done():
+		}
 	}
 }
 

@@ -113,7 +113,7 @@ func TestTheExecutableFolderRule(t *testing.T) {
 	}
 }
 
-func TestExecutableVolumeRootChecksOnlyEffectiveMutationRights(t *testing.T) {
+func TestVolumeRootChecksOnlyEffectiveMutationRights(t *testing.T) {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestExecutableVolumeRootChecksOnlyEffectiveMutationRights(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := checkExecutableRootDescriptor(sd, folderChange, trusted, tc.proveVolume); (err == nil) != tc.allowed {
+			if err := checkVolumeRootDescriptor(sd, folderChange, trusted, tc.proveVolume); (err == nil) != tc.allowed {
 				t.Fatalf("access %s allowed=%v, want %v: %v", tc.access, err == nil, tc.allowed, err)
 			}
 		})

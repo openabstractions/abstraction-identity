@@ -1816,8 +1816,11 @@ before any owner; a file or folder whose owner is not trusted; a file whose
 DACL lets another principal write or append data, write extended
 attributes or attributes, delete it, or change its access or owner; a
 folder whose DACL lets another principal delete children, delete or rename
-the folder, or change its access or owner; and a missing DACL. An
-inherit-only entry does not apply to the object it sits on, and a deny
+the folder, or change its access or owner; and a missing DACL. On the root
+of a local fixed volume, proved from the held handle's volume GUID path and
+the drive's own mount-manager mount, another principal's `DELETE` on the root
+itself is ignored and logged, because a volume root cannot be deleted or
+renamed. An inherit-only entry does not apply to the object it sits on, and a deny
 entry narrows access. Adding a file or subfolder is allowed to anyone: what
 another account adds is owned by that account. `trustedpath.CheckExecutable`
 is the executable-folder mode for a program that runs elevated (abstraction-
@@ -1828,7 +1831,8 @@ loader may pick up a library planted beside the program. Tests:
 every path until a rule is written there. Callers: the storage reader's
 pinned ASUS files (storage-over-local-stores LS-12) and the video
 provider's in-place model files. Tests: `TestTheRuleOnDescriptors`,
-`TestRealPaths`, `TestASUSModelFilesPass`.
+`TestRealPaths`, `TestASUSModelFilesPass`,
+`TestVolumeRootChecksOnlyEffectiveMutationRights`.
 
 **[ID-D3] A model folder of this account.** A folder OA keeps model files in
 for itself is a model folder: on Windows owned by this account, with a

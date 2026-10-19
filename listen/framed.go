@@ -213,7 +213,10 @@ func frameError(ctx context.Context, err error) error {
 	}
 	// Native I/O can report the configured deadline before the context timer's
 	// callback runs. Preserve the same typed waiting outcome in either ordering.
-	if os.IsTimeout(err) {
+	// A server that read timeout_ms ends an unanswered call by closing it at
+	// its deadline, which is never before the caller's. That close can also
+	// arrive before the caller's own timer has run.
+	if os.IsTimeout(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || writeSignalsClosedPeer(err) {
 		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
 		}

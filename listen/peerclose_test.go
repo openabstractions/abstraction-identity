@@ -31,10 +31,16 @@ func TestCustomDialerSeesPeerClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	// The accept loop holds the group, so each Add it makes for a
+	// connection comes while the count is above zero. The listener closes
+	// first and ends the loop; Wait then waits for the loop and its
+	// connections.
 	var served sync.WaitGroup
 	defer served.Wait()
+	defer l.Close()
+	served.Add(1)
 	go func() {
+		defer served.Done()
 		for {
 			c, err := l.Accept()
 			if err != nil {

@@ -166,12 +166,20 @@ func TestFrameErrorDeadlineCallbackOrdering(t *testing.T) {
 	if e := frameError(ctx, os.ErrDeadlineExceeded); !errors.Is(e, context.DeadlineExceeded) {
 		t.Fatal(e)
 	}
-	if e := frameError(ctx, io.EOF); !errors.Is(e, io.EOF) {
+	// A server that read timeout_ms closes the call at its deadline, which
+	// is never before the caller's: that close is the caller's deadline.
+	if e := frameError(ctx, io.EOF); !errors.Is(e, context.DeadlineExceeded) {
+		t.Fatal("expired peer close", e)
+	}
+	if e := frameError(ctx, ErrServerUntrusted); !errors.Is(e, ErrServerUntrusted) {
 		t.Fatal("non-timeout replaced", e)
 	}
 	ctx.deadline = time.Now().Add(time.Hour)
 	if e := frameError(ctx, os.ErrDeadlineExceeded); !errors.Is(e, os.ErrDeadlineExceeded) {
 		t.Fatal("unexpired context replaced timeout", e)
+	}
+	if e := frameError(ctx, io.EOF); !errors.Is(e, io.EOF) {
+		t.Fatal("unexpired context replaced peer close", e)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()

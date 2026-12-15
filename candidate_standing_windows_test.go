@@ -44,7 +44,7 @@ func TestCandidateImageStanding(t *testing.T) {
 	if err := json.Unmarshal(body, &named); err != nil {
 		t.Fatal(err)
 	}
-	key, err := DecodeDevTrustEntry(named.KeyID+".json", body, "windows")
+	key, err := DecodeDevTrustEntry(named.KeyID+".json", body)
 	if err != nil {
 		t.Fatal(err)
 	}

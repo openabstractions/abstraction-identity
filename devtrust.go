@@ -2,7 +2,6 @@ package identity
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
@@ -16,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -29,10 +27,10 @@ import (
 type DevKey struct {
 	// KeyID is the lowercase hex SHA-256 of PublicKey.
 	KeyID string
-	// Platform is windows, darwin or linux.
+	// Platform is windows, darwin or linux, the platform the entry was made
+	// on. It is display data: every platform reads every entry.
 	Platform string
-	// PublicKey is the leaf certificate's DER on Windows and macOS, and the
-	// 32-byte Ed25519 key on Linux.
+	// PublicKey is the leaf certificate's DER.
 	PublicKey []byte
 	// Publisher is the publisher the key stands for, the <publisher> part of
 	// dev-publisher:<publisher>/<product>.
@@ -65,13 +63,12 @@ type devTrustEntry struct {
 	CreatedBy string `json:"created_by"`
 }
 
-// DecodeDevTrustEntry reads one entry file's bytes, named name, as the entry
-// of a list read on platform. It refuses an entry with a missing or unknown
-// field, another format, a key id that is not the public key's SHA-256 or
-// the file's name, another platform, a publisher outside the publisher
-// grammar, a certificate without code-signing usage, or an Ed25519 key of
-// the wrong size.
-func DecodeDevTrustEntry(name string, raw []byte, platform string) (DevKey, error) {
+// DecodeDevTrustEntry reads one entry file's bytes, named name. It refuses
+// an entry with a missing or unknown field, another format, a key id that is
+// not the public key's SHA-256 or the file's name, a platform other than
+// windows, darwin or linux, a publisher outside the publisher grammar, or a
+// key that is not a certificate with code-signing usage.
+func DecodeDevTrustEntry(name string, raw []byte) (DevKey, error) {
 	if len(raw) > MaxDevTrustEntryBytes {
 		return DevKey{}, errors.New("dev trust entry is larger than 16 KiB")
 	}
@@ -96,8 +93,8 @@ func DecodeDevTrustEntry(name string, raw []byte, platform string) (DevKey, erro
 	if e.Format != devTrustFormat {
 		return DevKey{}, fmt.Errorf("dev trust entry format %d", e.Format)
 	}
-	if e.Platform != platform {
-		return DevKey{}, fmt.Errorf("dev trust entry for %q read on %q", e.Platform, platform)
+	if !slices.Contains([]string{"windows", "darwin", "linux"}, e.Platform) {
+		return DevKey{}, fmt.Errorf("dev trust entry platform %q", e.Platform)
 	}
 	if !devTrustPublisher.MatchString(e.Publisher) {
 		return DevKey{}, fmt.Errorf("dev trust entry publisher %q", e.Publisher)
@@ -111,7 +108,7 @@ func DecodeDevTrustEntry(name string, raw []byte, platform string) (DevKey, erro
 	if e.KeyID != id || name != id+".json" {
 		return DevKey{}, fmt.Errorf("dev trust entry %s: key id %s, public key %s", name, e.KeyID, id)
 	}
-	if err := checkDevPublicKey(platform, key); err != nil {
+	if err := checkDevPublicKey(key); err != nil {
 		return DevKey{}, err
 	}
 	created, err := time.Parse(time.RFC3339, e.Created)
@@ -141,33 +138,23 @@ func EncodeDevTrustEntry(k DevKey) (string, []byte, error) {
 		return "", nil, err
 	}
 	raw = append(raw, '\n')
-	if _, err := DecodeDevTrustEntry(id+".json", raw, k.Platform); err != nil {
+	if _, err := DecodeDevTrustEntry(id+".json", raw); err != nil {
 		return "", nil, err
 	}
 	return id + ".json", raw, nil
 }
 
-// checkDevPublicKey checks the public key's form for platform: a certificate
-// with code-signing usage on Windows and macOS, a 32-byte Ed25519 key on
-// Linux.
-func checkDevPublicKey(platform string, key []byte) error {
-	switch platform {
-	case "linux":
-		if len(key) != ed25519.PublicKeySize {
-			return fmt.Errorf("dev trust entry Ed25519 key has %d bytes", len(key))
-		}
-		return nil
-	case "windows", "darwin":
-		cert, err := x509.ParseCertificate(key)
-		if err != nil {
-			return fmt.Errorf("dev trust entry certificate: %w", err)
-		}
-		if !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
-			return errors.New("dev trust entry certificate has no code-signing usage")
-		}
-		return nil
+// checkDevPublicKey checks that key is a certificate with code-signing
+// usage.
+func checkDevPublicKey(key []byte) error {
+	cert, err := x509.ParseCertificate(key)
+	if err != nil {
+		return fmt.Errorf("dev trust entry certificate: %w", err)
 	}
-	return fmt.Errorf("dev trust entry platform %q", platform)
+	if !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return errors.New("dev trust entry certificate has no code-signing usage")
+	}
+	return nil
 }
 
 // ReadDevTrust reads the development trust list in folder. It reads only
@@ -205,7 +192,7 @@ func ReadDevTrust(folder string) ([]DevKey, error) {
 			slog.Warn("identity: dev trust entry unreadable", "entry", path, "error", err)
 			continue
 		}
-		key, err := DecodeDevTrustEntry(name, raw, runtime.GOOS)
+		key, err := DecodeDevTrustEntry(name, raw)
 		if err != nil {
 			slog.Warn("identity: dev trust entry refused", "entry", path, "error", err)
 			continue
@@ -234,9 +221,9 @@ func readLimited(path string, limit int64) ([]byte, error) {
 }
 
 // listedDevKey is the trust list entry for the signing certificate leaf
-// (its DER) on platform, when the list holds it and the certificate is
+// (its DER), when the list holds it and the certificate is
 // valid at now with code-signing usage.
-func listedDevKey(leaf []byte, platform string, now time.Time) (DevKey, bool) {
+func listedDevKey(leaf []byte, now time.Time) (DevKey, bool) {
 	if len(leaf) == 0 {
 		return DevKey{}, false
 	}
@@ -244,7 +231,7 @@ func listedDevKey(leaf []byte, platform string, now time.Time) (DevKey, bool) {
 	id := hex.EncodeToString(sum[:])
 	keys, _ := DevTrustKeys()
 	for _, key := range keys {
-		if key.KeyID != id || key.Platform != platform || !bytes.Equal(key.PublicKey, leaf) {
+		if key.KeyID != id || !bytes.Equal(key.PublicKey, leaf) {
 			continue
 		}
 		cert, err := x509.ParseCertificate(leaf)
@@ -272,10 +259,10 @@ func devKeyListed(keyID, publisher string) bool {
 // the listed development key key meets: signing identifier identifier and
 // a leaf certificate whose SHA-1 is that of the key's certificate. The
 // operating system checks it on the code itself. False for an identifier
-// outside the grammar the requirement quotes, a key of another platform, or
+// outside the grammar the requirement quotes, or
 // a certificate outside its validity or without code-signing usage at now.
 func DevKeyRequirement(key DevKey, identifier string, now time.Time) (string, bool) {
-	if key.Platform != "darwin" || !validBundleID(identifier) {
+	if !validBundleID(identifier) {
 		return "", false
 	}
 	cert, err := x509.ParseCertificate(key.PublicKey)

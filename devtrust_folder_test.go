@@ -29,7 +29,7 @@ func TestDevTrustFolderFirstSetWinsAndEmptyTrustsNothing(t *testing.T) {
 	if keys, _ := DevTrustKeys(); len(keys) != 0 {
 		t.Fatalf("an empty folder listed keys: %v", keys)
 	}
-	if _, ok := listedDevKey([]byte{1, 2, 3}, "windows", time.Now()); ok {
+	if _, ok := listedDevKey([]byte{1, 2, 3}, time.Now()); ok {
 		t.Fatal("an empty folder trusted a development key")
 	}
 }

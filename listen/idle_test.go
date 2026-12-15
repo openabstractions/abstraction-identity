@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -245,9 +246,11 @@ func TestManyWaitingCallsRun(t *testing.T) {
 	replies := make(chan error, waitingCalls)
 	for range waitingCalls {
 		go func() {
-			// A request refused busy, unread, is sent again.
+			// A request refused busy, unread, is sent again, and so is one
+			// macOS refuses while 128 connections wait to be accepted.
 			reply, err := (FrameClient{Endpoint: endpoint, noChannel: true}).ExchangeFrameContext(ctx, []byte("wait"))
-			for errors.Is(err, ErrRequestBusy) && ctx.Err() == nil {
+			for (errors.Is(err, ErrRequestBusy) || errors.Is(err, syscall.ECONNREFUSED)) && ctx.Err() == nil {
+				time.Sleep(5 * time.Millisecond)
 				reply, err = (FrameClient{Endpoint: endpoint, noChannel: true}).ExchangeFrameContext(ctx, []byte("wait"))
 			}
 			if err == nil && string(reply) != "done" {
@@ -259,6 +262,8 @@ func TestManyWaitingCallsRun(t *testing.T) {
 	for range waitingCalls {
 		select {
 		case <-waiting:
+		case err := <-replies:
+			t.Fatalf("a call ended before its answer was due: %v", err)
 		case <-ctx.Done():
 			t.Fatal("not every waiting call ran")
 		}

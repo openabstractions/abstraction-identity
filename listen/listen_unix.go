@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,18 +17,62 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// unixConn is an accepted connection whose binding may still be completing.
+// done is closed once binding and err are final; closed is closed by Close.
 type unixConn struct {
 	net.Conn
-	binding *identity.Binding
-	err     error
+	done      chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	binding   *identity.Binding
+	err       error
+	shut      bool
 }
 
-func (c *unixConn) Bind() (*identity.Binding, error) { return c.binding, c.err }
+func newUnixConn(c net.Conn) *unixConn {
+	return &unixConn{Conn: c, done: make(chan struct{}), closed: make(chan struct{})}
+}
+
+// settle records the binding's outcome. A connection already closed releases
+// the binding at once.
+func (c *unixConn) settle(b *identity.Binding, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.shut {
+		if b != nil {
+			b.Close()
+		}
+		b, err = nil, net.ErrClosed
+	}
+	c.binding, c.err = b, err
+	close(c.done)
+}
+
+// Bind waits for the connection's binding, or for the connection to close.
+func (c *unixConn) Bind() (*identity.Binding, error) {
+	select {
+	case <-c.done:
+	case <-c.closed:
+		select {
+		case <-c.done:
+		default:
+			return nil, net.ErrClosed
+		}
+	}
+	return c.binding, c.err
+}
 
 func (c *unixConn) Close() error {
-	if c.binding != nil {
-		c.binding.Close()
-	}
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		c.mu.Lock()
+		c.shut = true
+		if c.binding != nil {
+			c.binding.Close()
+		}
+		c.mu.Unlock()
+	})
 	return c.Conn.Close()
 }
 
@@ -123,13 +168,54 @@ func clearStale(path string) error {
 	return os.Remove(path)
 }
 
+// Accept pins the peer on the line after accept. Where the program's code
+// check is separate (codeCheckDeferred), it runs for this connection alone,
+// and Bind waits for it; the pin taken here must still name the same image
+// afterwards.
 func (l *unixListener) Accept() (Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	b, berr := identity.BindConn(c, &identity.Options{ConnectedAt: time.Now()})
-	return &unixConn{Conn: c, binding: b, err: berr}, nil
+	at := time.Now()
+	uc := newUnixConn(c)
+	if !codeCheckDeferred {
+		uc.settle(identity.BindConn(c, &identity.Options{ConnectedAt: at}))
+		return uc, nil
+	}
+	pin, err := identity.BindConn(c, &identity.Options{ConnectedAt: at, SkipCodeSignature: true})
+	if err != nil {
+		uc.settle(nil, err)
+		return uc, nil
+	}
+	go func() { uc.settle(checkCode(c, pin, at)) }()
+	return uc, nil
+}
+
+// checkCode binds c again with its code check and keeps that binding only
+// when pin, the binding taken at accept, still holds and names the same
+// process and image. pin is released either way.
+func checkCode(c net.Conn, pin *identity.Binding, at time.Time) (*identity.Binding, error) {
+	defer pin.Close()
+	b, err := identity.BindConn(c, &identity.Options{ConnectedAt: at})
+	if err != nil {
+		return nil, err
+	}
+	first, err := pin.Peer()
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	now := b.Captured()
+	firstPath, _ := first.Path.Get()
+	nowPath, _ := now.Path.Get()
+	firstProc, _ := first.Process.Get()
+	nowProc, _ := now.Process.Get()
+	if firstPath != nowPath || firstProc.PID != nowProc.PID {
+		b.Close()
+		return nil, fmt.Errorf("%w: the peer named another program when its code was checked", identity.ErrPeerMoved)
+	}
+	return b, nil
 }
 
 // The socket is unlinked by the listener it belongs to, and the lock is let go

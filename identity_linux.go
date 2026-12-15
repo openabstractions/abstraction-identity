@@ -27,8 +27,10 @@ package identity
 //	with SO_PEERPIDFD:    path ProofBound,  package ProofBound
 //	without SO_PEERPIDFD: path ProofPID,    package ProofPID
 //
-// There is no per-connection code signature verification for ordinary ELF
-// binaries anywhere in this picture, so Code is ProofNone on Linux, always. See
+// Code comes from a detached signature beside the image, <program>.p7s,
+// checked against the bytes the kernel runs for a pinned peer: ProofBound
+// for a listed development certificate or OA's release certificate,
+// ProofUnsigned otherwise, and ProofNone without SO_PEERPIDFD. See
 // CONTRACT.md.
 
 import (
@@ -49,7 +51,9 @@ const (
 
 	whyNoPidfd = "read from /proc by pid, after the fact: this kernel has no SO_PEERPIDFD (Linux 6.5) to pin the process, so a pid reused between connect and now would answer instead"
 
-	whyNoCode = "Linux has no per-connection code signature verification for ordinary ELF binaries; IMA and dm-verity are not queryable this way, and this is not expected to change"
+	whyNoCode = "the image's detached signature, <program>.p7s, is read only for a peer pinned by its pidfd, through /proc/<pid>/exe"
+
+	whyDetachedCode = "the SHA-256 of the image the kernel runs, read through /proc/<pid>/exe while the pidfd pinned the peer, checked against the detached CMS signature <program>.p7s beside it; the product is the file name"
 
 	whyPackageAdvisory = "a sandbox application id is advisory: it is read from the peer's own mount namespace (Flatpak) or from a cgroup name (Snap), and neither is beyond the reach of a hostile process running as the same user - see CONTRACT.md"
 )
@@ -118,6 +122,10 @@ func ceiling() Limits {
 		binding = "SO_PEERPIDFD: the kernel derives a pidfd from the connection itself, so it names the process instance that connected and cannot follow a later writer; /proc reads are accepted only when its process is not yet reaped after them. It does follow execve, which Bind captures the image path to refuse"
 	}
 
+	codeLimit := ProofNone
+	if pidfd {
+		codeLimit = ProofBound
+	}
 	return Limits{
 		Platform:  "linux",
 		Transport: "unix",
@@ -129,14 +137,14 @@ func ceiling() Limits {
 			Process: ProofKernel,
 			Path:    derived,
 			Package: derived,
-			Code:    ProofNone,
+			Code:    codeLimit,
 		},
 		Why: map[string]string{
 			"user":    userWhy,
 			"process": whyPidKernel,
 			"path":    derivedWhy,
 			"package": derivedWhy + "; " + whyPackageAdvisory,
-			"code":    whyNoCode,
+			"code":    whyDetachedCode,
 		},
 	}
 }
@@ -345,8 +353,13 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		}
 	}
 
-	// 9. Code. There is nothing to verify against.
+	// 9. Code: the detached signature beside the image, checked against the
+	// bytes the kernel runs, for a pinned peer, unless the caller skips it.
 	p.Code = unknown[Code]("code", whyNoCode)
+	if bound && err == nil && !deleted && !opts.skipCodeSignature() {
+		code, verdict := imageCode(read, link)
+		p.Code = attr("code", code, verdict, whyDetachedCode)
+	}
 
 	// 10. Every read above named a number. A pid belongs to its process
 	// until the process is reaped, and a reaped process stays reaped, so a
@@ -366,6 +379,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 			p.Path = unknown[string]("path", why)
 			p.Package = unknown[string]("package", why)
 			p.Sandbox = Attr[Sandbox]{}
+			p.Code = unknown[Code]("code", why)
 			p.note("process: %s", why)
 		}
 	}

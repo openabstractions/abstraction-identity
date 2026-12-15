@@ -264,7 +264,7 @@ func verifyAuditToken(token auditToken, opts *Options) (Code, Proof, string, str
 	}
 	if code.TeamID == "" && leafLen > 0 {
 		der := C.GoBytes(unsafe.Pointer(&leaf[0]), leafLen)
-		if key, ok := listedDevKey(der, "darwin", time.Now()); ok {
+		if key, ok := listedDevKey(der, time.Now()); ok {
 			// The certificate's own names are the developer's choice, and
 			// a release signer's names would match them. The signer names
 			// come from the list entry's publisher instead.

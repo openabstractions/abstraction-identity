@@ -170,15 +170,16 @@ func TestLSMLabelIsReportedOrAbsent(t *testing.T) {
 	}
 }
 
-// TestLinuxRefusesToPromiseASignature: there is no per-connection code
-// signature verification for ELF binaries, so a policy that needs one must fail
-// at startup rather than once per connection.
+// TestLinuxRefusesToPromiseASignature: a policy Linux can never meet fails at
+// startup rather than once per connection. A detached signature proves code at
+// ProofBound for a peer pinned by its pidfd; without pidfds there is none.
 func TestLinuxRefusesToPromiseASignature(t *testing.T) {
 	if err := CanEver(Need{Code: ProofSigned}); err == nil {
 		t.Error("CanEver accepted a policy requiring a verified signature on Linux")
 	}
-	if err := CanEver(Need{Code: ProofPID}); err == nil {
-		t.Error("CanEver accepted a policy requiring any code identity at all on Linux")
+	pinned, _ := pidfdSupport()
+	if err := CanEver(Need{Code: ProofBound}); (err == nil) != pinned {
+		t.Errorf("CanEver of a bound code identity: %v, with pidfds %v", err, pinned)
 	}
 	if err := CanEver(Need{Package: ProofSigned}); err == nil {
 		t.Error("CanEver accepted a policy requiring a signed package identity on Linux")
@@ -198,8 +199,12 @@ func TestLinuxPlatformIsNamed(t *testing.T) {
 	if p.Platform != "linux" {
 		t.Errorf("platform = %q", p.Platform)
 	}
-	if p.Code.Known() {
-		t.Error("Linux reported a code identity; it has none to report")
+	if _, ok := PublisherSubjectOf(p); ok {
+		t.Error("an unsigned program stands as a publisher")
+	}
+	pinned, _ := pidfdSupport()
+	if code, proof := p.Code.Get(); proof >= ProofPID || code.Trusted || p.Code.Known() != pinned {
+		t.Errorf("an unsigned program's code %+v at %v, with pidfds %v", code, proof, pinned)
 	}
 	if !strings.Contains(p.Code.Why(), "signature") {
 		t.Errorf("code why = %q, want it to explain the absence", p.Code.Why())

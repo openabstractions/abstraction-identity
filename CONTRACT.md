@@ -419,7 +419,7 @@ saying so, not by omission. `testdata/scenarios/code-untrusted.txt`
 asserts `ID-C4` and is green; its step 4 stays undecided not because the
 shape is undecided — `ID-C6` settles that — but because the value itself
 is not one token across platforms: `unsigned` on Windows, `unmet` on
-macOS, `none` on Linux, where `Code` never verifies at all.
+macOS, `unsigned` on Linux with `SO_PEERPIDFD` and `none` without it.
 
 ## Self
 
@@ -867,12 +867,25 @@ visible in it — a peer in a container, for instance. The package MUST
 refuse such a connection outright rather than reporting a subject with no
 process attached.
 
-**[ID-U1] `Code` is `none`, permanently.** Linux has no per-connection
-verification of code signatures for ordinary ELF binaries; IMA and
-dm-verity exist and are not queryable this way on a normal desktop. `Code`
-MUST be `none` on Linux, `CanEver(Need{Code: …})` MUST fail for every
-level, and a permission model that needs a publisher name MUST NOT ship on
-Linux claiming to have one.
+**[ID-U1] `Code` comes from a detached signature beside the image.** For a
+peer pinned through `SO_PEERPIDFD`, identity reads the image the kernel runs
+through `/proc/<pid>/exe` and its detached CMS signature `<program>.p7s`
+(RFC 8551), and checks the image's SHA-256 against it (`cms.go`): a
+ContentInfo holding SignedData over detached `id-data`, one SignerInfo
+naming by issuer and serial a certificate in the message, SHA-256, an RSA
+key of 2048 bits or more or an ECDSA key, and a signature over signed
+attributes holding one `contentType` and one `messageDigest`, or, with no
+signed attributes, over the image's SHA-256 for an image whose first byte
+is not `0x31`. A `.p7s` is at most 64 KiB. `Code` is `bound` and trusted
+when the certificate is on the development trust list (ID-G3) or chains,
+with code-signing usage and no system roots, to the release CA the runtime
+gives `SetReleaseSigner` and carries its DER subject byte for byte. Every other
+signature, an unreadable one, a changed image and an unsigned one read as
+`unsigned`. The answer is kept until the image, the signature, the trust
+list or the release anchor changes, or the signer's certificate ends. A peer
+without `SO_PEERPIDFD` has `Code` at `none`. Held by `cms_test.go`
+(`TestSigntoolAndOpensslDetachedSignaturesVerify`) and
+`codesign_linux_test.go`.
 
 There is no standard way to learn what a process *is*: Linux answers *who*
 strongly (uid, gid, the LSM label) and has no portable answer for *what*.
@@ -2218,12 +2231,15 @@ product.** `PublisherSubject(program, code, proof)` MUST answer
    CN, C, serialNumber and jurisdictionOfIncorporationCountryName, read from
    the DER subject, with CN required and a subject carrying any of them more
    than once naming none: two companies of one name in different countries
-   or registries are two publishers; on macOS, the team id of a signature
-   that satisfies ID-G2;
+   or registries are two publishers; on Linux, the same attributes of the
+   release certificate's subject (ID-U1); on macOS, the team id of a
+   signature that satisfies ID-G2;
 4. the product is, on Windows, the signed version resource's ProductName
    and OriginalFilename, read from the held file Windows verified, so a
-   publisher's programs of one product are separate subjects; on macOS, the
-   signing identifier;
+   publisher's programs of one product are separate subjects; on Linux, the
+   program's file name, as both ProductName and OriginalFilename, since an
+   ELF image carries no signed product name; on macOS, the signing
+   identifier;
 5. every part is valid UTF-8 of 1..256 bytes with no control, format, line
    or paragraph separator character, no replacement character and no space
    at either end; `%`, `/` and `;` are escaped as `%25`, `%2F` and `%3B`;
@@ -2310,7 +2326,7 @@ a copy of a Windows program signed with a test key),
 | process | `kernel` | `pid` | `kernel` under `ID-M3` | `kernel` |
 | path | `bound` | `pid` | `bound` | `bound` with `SO_PEERPIDFD`, else `pid` |
 | package | `signed` (MSIX) | at most `pid` with cgo | `none` | `bound` / `pid` (sandbox id, advisory) |
-| code | `bound` (Authenticode) | at most `pid` with cgo | `none` | `none` |
+| code | `bound` (Authenticode) | at most `pid` with cgo | `none` | `bound` with `SO_PEERPIDFD` (detached signature), else `none` |
 | bindable | yes | no | active request | with `SO_PEERPIDFD` |
 | identify before parsing a frame | yes, after a bounded read | yes | yes, from the exact message | yes |
 | fresh lookup after peer exit | pid only | user only | active request required | user and pid |

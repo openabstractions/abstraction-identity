@@ -46,23 +46,26 @@ func TestDevTrustEntryParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := DecodeDevTrustEntry(name, raw, "windows")
+	got, err := DecodeDevTrustEntry(name, raw)
 	if err != nil || got.KeyID+".json" != name || got.Publisher != key.Publisher || !got.Created.Equal(key.Created) {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if _, err := DecodeDevTrustEntry(name, raw, "darwin"); err == nil {
-		t.Fatal("an entry for another platform was read")
+	for platform, ok := range map[string]bool{"darwin": true, "linux": true, "plan9": false} {
+		other := strings.Replace(string(raw), `"platform": "windows"`, `"platform": "`+platform+`"`, 1)
+		if _, err := DecodeDevTrustEntry(name, []byte(other)); (err == nil) != ok {
+			t.Fatalf("entry made on %s: %v", platform, err)
+		}
 	}
-	if _, err := DecodeDevTrustEntry(strings.Repeat("0", 64)+".json", raw, "windows"); err == nil {
+	if _, err := DecodeDevTrustEntry(strings.Repeat("0", 64)+".json", raw); err == nil {
 		t.Fatal("an entry under another key's name was read")
 	}
 	extra := strings.Replace(string(raw), `"format": 1,`, `"format": 1, "extra": true,`, 1)
-	if _, err := DecodeDevTrustEntry(name, []byte(extra), "windows"); err == nil {
+	if _, err := DecodeDevTrustEntry(name, []byte(extra)); err == nil {
 		t.Fatal("an entry with an unknown field was read")
 	}
 	for _, publisher := range []string{"", "-lead", "trail-", "a/b", strings.Repeat("a", 129)} {
 		bad := strings.Replace(string(raw), `"openabstractions-release"`, `"`+publisher+`"`, 1)
-		if _, err := DecodeDevTrustEntry(name, []byte(bad), "windows"); err == nil {
+		if _, err := DecodeDevTrustEntry(name, []byte(bad)); err == nil {
 			t.Fatalf("publisher %q was read", publisher)
 		}
 	}

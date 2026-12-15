@@ -28,7 +28,7 @@ func devPublisherFixture(t *testing.T, service, dir string, write func(string, s
 			write("result", "read entry: "+err.Error())
 			return
 		}
-		key, err := DecodeDevTrustEntry(filepath.Base(path), raw, "darwin")
+		key, err := DecodeDevTrustEntry(filepath.Base(path), raw)
 		if err != nil {
 			write("result", "decode entry: "+err.Error())
 			return

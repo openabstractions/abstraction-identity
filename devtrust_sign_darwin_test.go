@@ -85,7 +85,7 @@ func codesignMeets(t *testing.T, prog, requirement string) bool {
 // program another key signed.
 func TestDevKeyRequirementMatchesTheSigningKey(t *testing.T) {
 	prog, der := devSignedProgram(t, "org.example.devtool")
-	other, otherDER := devSignedProgram(t, "org.example.devtool")
+	other, _ := devSignedProgram(t, "org.example.devtool")
 	key := DevKey{Platform: "darwin", PublicKey: der, Publisher: "openabstractions-release", Created: time.Now().UTC()}
 	requirement, ok := DevKeyRequirement(key, "org.example.devtool", time.Now())
 	if !ok || !strings.Contains(requirement, "certificate leaf = H") {
@@ -102,8 +102,5 @@ func TestDevKeyRequirementMatchesTheSigningKey(t *testing.T) {
 	}
 	if _, ok := DevKeyRequirement(key, "org.example.devtool", time.Now().AddDate(0, 0, 3)); ok {
 		t.Fatal("an expired certificate gives a requirement")
-	}
-	if _, ok := DevKeyRequirement(DevKey{Platform: "windows", PublicKey: otherDER}, "org.example.devtool", time.Now()); ok {
-		t.Fatal("a Windows key gives a macOS requirement")
 	}
 }

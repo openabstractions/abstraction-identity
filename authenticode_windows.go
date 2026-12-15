@@ -165,7 +165,7 @@ func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation revocati
 	}
 	signer, err := winTrustCall(windows.WTD_CHOICE_FILE, unsafe.Pointer(&fi), revocation)
 	if err != nil && errors.Is(err, syscall.Errno(certEUntrustedRoot)) {
-		if key, ok := listedDevKey([]byte(signer.leaf), "windows", time.Now()); ok {
+		if key, ok := listedDevKey([]byte(signer.leaf), time.Now()); ok {
 			// The certificate's own names are the developer's choice, and
 			// a release signer's names would match them. The signer names
 			// come from the list entry's publisher instead.

@@ -22,6 +22,16 @@ func fileKey(path string) (string, error) {
 	return fileKeyInfo(info)
 }
 
+// entryKey reads the device and inode numbers of path as os.Lstat reads
+// them: a link in the last name is keyed itself.
+func entryKey(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	return fileKeyInfo(info)
+}
+
 // FileKeyOf reads device and inode identity from the passed open descriptor.
 // It neither reopens its name nor establishes locality or prevents mutation.
 // Rename, unlink and replacement of that name leave the held identity intact.

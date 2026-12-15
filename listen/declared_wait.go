@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/callwait"
 )
 
@@ -36,7 +37,7 @@ func (k *FramedCall) DeclaredWait(limit time.Duration, run func(expired bool) er
 		}
 	}
 	charged := func() error {
-		release, err := heldBytes.chargeWaiting(room, caller)
+		release, err := heldBytes.waitCharged(room, caller)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -47,7 +48,11 @@ func (k *FramedCall) DeclaredWait(limit time.Duration, run func(expired bool) er
 			}
 			return run(true)
 		}
-		defer release()
+		// A wait that ran and ended by itself, answered or at its maximum,
+		// keeps its place for its caller under pressure; one its caller
+		// ended, or one that did not run, frees it.
+		ended := false
+		defer func() { release(ended) }()
 		// A wait that waited for room is checked again before it runs.
 		if err := k.recheckAdmission(); err != nil {
 			_, err = k.notDispatched(k.Frame, err)
@@ -55,7 +60,9 @@ func (k *FramedCall) DeclaredWait(limit time.Duration, run func(expired bool) er
 		}
 		k.charged.Store(true)
 		defer k.charged.Store(false)
-		return run(false)
+		err = run(false)
+		ended = ctx.Err() == nil
+		return err
 	}
 	return k.withoutPlace(ctx, charged)
 }
@@ -77,14 +84,17 @@ func (k *FramedCall) withoutPlace(ctx context.Context, fn func() error) error {
 func (k *FramedCall) WaitUnplaced(ctx context.Context, wait func() error) error {
 	caller := k.requestCaller()
 	return k.withoutPlace(ctx, func() error {
-		release, err := heldBytes.chargeWaiting(ctx, caller)
+		release, err := heldBytes.waitCharged(ctx, caller)
 		if err != nil {
 			return err
 		}
-		defer release()
+		ended := false
+		defer func() { release(ended) }()
 		k.charged.Store(true)
 		defer k.charged.Store(false)
-		return wait()
+		err = wait()
+		ended = ctx.Err() == nil
+		return err
 	})
 }
 
@@ -93,6 +103,7 @@ func (k *FramedCall) WaitUnplaced(ctx context.Context, wait func() error) error 
 // dispatches a received call under it.
 func DispatchContext(ctx context.Context, call *FramedCall) context.Context {
 	ctx = context.WithValue(ctx, callwait.Key{}, call)
+	ctx = identity.WithCallPeer(ctx, call)
 	return context.WithValue(ctx, declaredWaitKey, call)
 }
 

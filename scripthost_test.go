@@ -75,7 +75,7 @@ func TestSharedInterpreterListsAgree(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"PowerShell.EXE", "pwsh.exe", "pwsh.dll", "Cmd.Exe", "wscript.exe", "cscript.exe", "MSHTA.EXE",
-		"RUNDLL32.EXE", "REGSVR32.EXE", "MSBuild.exe", "wsl.exe", "bash.exe", "python.exe", "pythonw.exe", "node.exe", "bun.exe",
+		"RUNDLL32.EXE", "REGSVR32.EXE", "MSBuild.exe", "wsl.exe", "bash.exe", "python.exe", "pythonw.exe", "py.exe", "pyw.exe", "node.exe", "bun.exe",
 		"git.exe", "dotnet.exe", "java.exe", "deno.exe", "InstallUtil.exe"} {
 		if !SharedInterpreterName(name) {
 			t.Errorf("%s must be a shared interpreter", name)
@@ -199,14 +199,14 @@ func TestSignedSharedInterpreterFileRetriesAFailedRead(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "powershell.exe"}, 0, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if sharedInterpreterFile(program) {
+	if sharedInterpreterFile(program, ClassifierRevision) {
 		t.Fatal("a failed read reads as a shared interpreter")
 	}
 	failing = false
-	if !sharedInterpreterFile(program) || reads != 2 {
+	if !sharedInterpreterFile(program, ClassifierRevision) || reads != 2 {
 		t.Fatalf("after a failed read the file was not read again: reads=%d", reads)
 	}
-	if !sharedInterpreterFile(program) || reads != 2 {
+	if !sharedInterpreterFile(program, ClassifierRevision) || reads != 2 {
 		t.Fatalf("a successful read is not remembered: reads=%d", reads)
 	}
 }
@@ -289,5 +289,24 @@ func TestPackagedScriptHostBySignedName(t *testing.T) {
 		if got := ScriptHostProgram(c.program, c.code); got != c.want {
 			t.Errorf("ScriptHostProgram(%s, %+v) = %t, want %t", c.program, c.code, got, c.want)
 		}
+	}
+}
+
+// Each reason to run foreign code carries the classifier revision that
+// introduced it: the Python launcher's names came with revision 2, and
+// python and node were on the first revision's list.
+func TestForeignCodeSinceNamesTheRevisionOfTheOldestReason(t *testing.T) {
+	dir := t.TempDir()
+	for name, want := range map[string]int{"py.exe": 2, "pyw.exe": 2, "python.exe": 1, "node.exe": 1, "app.exe": 0} {
+		program := filepath.Join(dir, name)
+		if got := ForeignCodeSince(program, Code{}); got != want {
+			t.Fatalf("%s: revision %d, want %d", name, got, want)
+		}
+		if marked := ClassifyProgram(program, Code{}).RunsForeignCode; marked != (want != 0) {
+			t.Fatalf("%s: runs foreign code %v", name, marked)
+		}
+	}
+	if got := ForeignCodeSince(filepath.Join(dir, "app.exe"), Code{Trusted: true, OriginalName: "py.exe"}); got != 2 {
+		t.Fatalf("a signed launcher under another file name: revision %d", got)
 	}
 }

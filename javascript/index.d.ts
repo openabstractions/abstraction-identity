@@ -13,9 +13,9 @@ export declare const Status: Readonly<{
   ProofUnavailable: 9;
   /** Native opt-in proof that initial stream open failed before any protocol write. */
   OpenIoError: 10;
-  /** The request is larger than the endpoint accepts. The call was never dispatched. */
+  /** The request is larger than the binding or the endpoint accepts. The call was never dispatched. */
   TooLarge: 11;
-  /** The endpoint holds as many large requests as it allows. The call was never dispatched and may be sent again. */
+  /** The endpoint did not take the request now. The call was never dispatched and may be sent again. */
   Busy: 12;
 }>;
 export type Status = (typeof Status)[keyof typeof Status];
@@ -24,9 +24,9 @@ export type Status = (typeof Status)[keyof typeof Status];
 export declare function addonPath(): string;
 
 export declare const FrameErrorCode: Readonly<{
-  /** The frame is over the binding's maximum or the endpoint's stated size. The call was never dispatched. */
+  /** The frame is over the binding's maximum, or the endpoint refused it. The call was never dispatched. */
   FrameTooLarge: 'frame_too_large';
-  /** The endpoint holds as many large requests as it allows. The call was never dispatched and may be sent again. */
+  /** The endpoint did not take the request now. The call was never dispatched and may be sent again. */
   RequestBusy: 'request_busy';
 }>;
 export type FrameErrorCode = (typeof FrameErrorCode)[keyof typeof FrameErrorCode];
@@ -43,6 +43,8 @@ export interface ServerExpectation {
   principalKind: 1 | 2;
   principal: string;
   program: string;
+  /** Set by selectRuntime: the library also checks the server image by its publisher. */
+  runtimeSigned?: boolean;
 }
 
 export interface FrameOptions {
@@ -50,7 +52,7 @@ export interface FrameOptions {
   timeout?: number | null;
   deadline?: number | null;
   cancellation?: AbortSignal | null;
-  /** Bounds requests and replies. At the default, 1 MiB, a request may be as large as the endpoint states. */
+  /** Bounds requests and replies; the default is 1 MiB. */
   maxFrame?: number;
   server?: ServerExpectation | null;
   /** Place calls on the endpoint's one channel (the default; FRAMING.md "Channels"); false opens a connection per call. */

@@ -20,7 +20,9 @@ typedef enum oa_xpc_status {
     OA_XPC_UNAVAILABLE = 8,
     OA_XPC_CALLER_PROOF_UNMET = 9,
     /* Local retained-occurrence result; never encoded as a wire status. */
-    OA_XPC_OCCURRENCE_ENDED = 10
+    OA_XPC_OCCURRENCE_ENDED = 10,
+    /* The receiver refused a request in parts as too large (IPC-S13). */
+    OA_XPC_TOO_LARGE = 11
 } oa_xpc_status;
 
 typedef struct oa_xpc_listener oa_xpc_listener;
@@ -54,6 +56,7 @@ typedef struct oa_xpc_identity {
     const char *program_refusal;
 } oa_xpc_identity;
 
+int oa_xpc_self_cdhash(char *out, size_t size, char *why, size_t whysize);
 const char *oa_xpc_error_text(oa_xpc_status status);
 uint64_t oa_xpc_now_ns(void);
 uint8_t oa_xpc_available(void);
@@ -92,7 +95,8 @@ oa_xpc_status oa_xpc_client_open_handoff(const char *id,
                                          size_t max_reply,
                                          uint64_t deadline_ns,
                                          oa_xpc_cancel *cancel,
-                                         oa_xpc_client **out);
+                                         oa_xpc_client **out,
+                                         char *why, size_t why_len);
 void oa_xpc_listener_free(oa_xpc_listener *listener);
 
 oa_xpc_status oa_xpc_request_bytes(oa_xpc_request *request,
@@ -113,6 +117,26 @@ oa_xpc_status oa_xpc_request_wait(oa_xpc_request *request,
                                   uint64_t deadline_ns,
                                   oa_xpc_cancel *cancel);
 uint8_t oa_xpc_request_active(oa_xpc_request *request);
+
+/* The listener answers capabilities, the generated words of the session
+   hello (ipc IPC-S6), in its bootstrap reply. With parts set it takes
+   requests in parts (IPC-S13), and its caller answers the generated
+   capability_continued in capabilities. Such a request reaches the
+   listener at its first part, with no bytes of its own. Each part and the
+   ending message carry the call's "request" token; another call's message
+   neither joins nor ends it. An answer given while no part awaits one goes
+   to the request's next message.
+   oa_xpc_request_read copies its parts in order, asking the sender for each
+   next part once the last is read, and sets *end after the ending message's
+   last byte. oa_xpc_request_refuse_too_large refuses it unread. */
+void oa_xpc_listener_answer_capabilities(oa_xpc_listener *listener,
+                                         uint64_t capabilities,
+                                         uint8_t parts);
+uint8_t oa_xpc_request_continued(oa_xpc_request *request);
+oa_xpc_status oa_xpc_request_read(oa_xpc_request *request, void *buffer,
+                                  size_t capacity, uint64_t deadline_ns,
+                                  size_t *read, uint8_t *end);
+oa_xpc_status oa_xpc_request_refuse_too_large(oa_xpc_request *request);
 void oa_xpc_request_cancel(oa_xpc_request *request);
 void oa_xpc_request_free(oa_xpc_request *request);
 
@@ -131,13 +155,26 @@ oa_xpc_status oa_xpc_process_retain(oa_xpc_process *process,
                                     int32_t *security_status);
 void oa_xpc_process_free(oa_xpc_process *process);
 
+/* why, when not NULL, receives the condition a refused server proof failed. */
 oa_xpc_status oa_xpc_client_open(const char *service,
                                  const char *expected_program,
                                  uint32_t expected_euid,
                                  size_t max_reply,
                                  uint64_t deadline_ns,
                                  oa_xpc_cancel *cancel,
-                                 oa_xpc_client **out);
+                                 oa_xpc_client **out,
+                                 char *why, size_t why_len);
+/* oa_xpc_client_open whose server must also meet publisher_requirement, a
+   code requirement joined to the program's designated requirement. */
+oa_xpc_status oa_xpc_client_open_requiring(const char *service,
+                                           const char *expected_program,
+                                           const char *publisher_requirement,
+                                           uint32_t expected_euid,
+                                           size_t max_reply,
+                                           uint64_t deadline_ns,
+                                           oa_xpc_cancel *cancel,
+                                           oa_xpc_client **out,
+                                           char *why, size_t why_len);
 oa_xpc_status oa_xpc_client_call(oa_xpc_client *client,
                                  const void *request, size_t request_length,
                                  uint8_t one_way,
@@ -147,6 +184,45 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *client,
                                  void **reply, size_t *reply_length,
                                  uint8_t *proof_attribute,
                                  uint8_t *proof_required);
+/* The bootstrap reply's capabilities, the framing words' bits; zero when the
+   reply names none. */
+uint64_t oa_xpc_client_capabilities(oa_xpc_client *client);
+/* A request in parts on the client's session (IPC-S13), for a server whose
+   capabilities carry capability_continued. Every message of the request
+   carries "request", a token fresh per call (oa_xpc_request_token). A part
+   {"generation","frame",part=true} is answered {"status":"continue"} once
+   the handler has taken it, or with the call's own answer, which sets
+   *answered and ends the request: the reply, a refusal ("too_large" is
+   OA_XPC_TOO_LARGE) or "closed". The ending message is the ordinary call
+   message. A part that fails, cancellation and the deadline included, closes
+   the client: the handler takes nothing of the request. */
+void oa_xpc_request_token(char token[17]);
+oa_xpc_status oa_xpc_client_send_part(oa_xpc_client *client, const char *token,
+                                      const void *part, size_t length,
+                                      uint8_t one_way, uint64_t deadline_ns,
+                                      oa_xpc_cancel *cancel, uint8_t *answered,
+                                      void **reply, size_t *reply_length,
+                                      uint8_t *proof_attribute,
+                                      uint8_t *proof_required);
+oa_xpc_status oa_xpc_client_end_parts(oa_xpc_client *client, const char *token,
+                                      const void *last, size_t length,
+                                      uint8_t one_way, uint64_t deadline_ns,
+                                      oa_xpc_cancel *cancel, size_t *sent,
+                                      void **reply, size_t *reply_length,
+                                      uint8_t *proof_attribute,
+                                      uint8_t *proof_required);
+/* A request longer than part bytes in hand, sent as parts of part bytes with
+   a fresh token; *sent counts the request bytes sent. */
+oa_xpc_status oa_xpc_client_call_parts(oa_xpc_client *client,
+                                       const void *request,
+                                       size_t request_length, size_t part,
+                                       uint8_t one_way,
+                                       uint64_t deadline_ns,
+                                       oa_xpc_cancel *cancel,
+                                       size_t *sent,
+                                       void **reply, size_t *reply_length,
+                                       uint8_t *proof_attribute,
+                                       uint8_t *proof_required);
 /* The pid of the bootstrap reply's coherent sender connection (ID-M3). */
 int32_t oa_xpc_client_server_pid(oa_xpc_client *client);
 /* From now on, refuse a call reply whose coherent sender pid is not the

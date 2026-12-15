@@ -14,6 +14,10 @@ use std::{
 #[allow(dead_code)]
 #[path = "../../rs/abstraction/ipc/constants/rec.rs"]
 mod constants;
+/// The header words of the framed transport (IPC-F1, IPC-S1 to IPC-S13),
+/// generated from abstraction-ipc/framing.thrift.
+#[path = "../../rs/abstraction/ipc/framing/rec.rs"]
+pub mod framing;
 
 pub const OK: i32 = constants::IPC_OK;
 pub const TIMEOUT: i32 = constants::IPC_TIMEOUT;
@@ -25,6 +29,9 @@ pub const INTERNAL_ERROR: i32 = constants::IPC_INTERNAL_ERROR;
 pub const CANCELLED: i32 = constants::IPC_CANCELLED;
 pub const UNTRUSTED: i32 = constants::IPC_UNTRUSTED;
 pub const PROOF_UNAVAILABLE: i32 = constants::IPC_PROOF_UNAVAILABLE;
+/// The request was never dispatched: a receiver refused its size, or it is
+/// larger than one frame and goes to a peer or library that takes no parts.
+pub const TOO_LARGE: i32 = constants::IPC_TOO_LARGE;
 /// Optional ABI-1 native proof of an initial open I/O failure before any write.
 /// This status is outside the generated service/wire status records.
 pub const OPEN_IO_ERROR: i32 = 10;
@@ -50,12 +57,21 @@ impl ServerExpectation {
 
     // The returned pointers borrow the strings for one synchronous native call.
     fn native(&self) -> NativeExpectation {
-        NativeExpectation { struct_size: std::mem::size_of::<NativeExpectation>() as u32,
+        NativeExpectation { struct_size: EXPECTATION_V1_SIZE as u32,
             version: 1, principal_kind: self.principal_kind, reserved: 0,
             principal: self.principal.as_ptr().cast(), principal_length: self.principal.len(),
-            program: self.program.as_ptr().cast(), program_length: self.program.len() }
+            program: self.program.as_ptr().cast(), program_length: self.program.len(),
+            require_runtime_signer: 0, reserved2: 0 }
+    }
+
+    // Version 2 asks the library for the runtime publisher check.
+    fn native_runtime(&self) -> NativeExpectation {
+        NativeExpectation { struct_size: std::mem::size_of::<NativeExpectation>() as u32, version: 2,
+            require_runtime_signer: 1, ..self.native() }
     }
 }
+/// The size of a version 1 expectation, the prefix before the version 2 fields.
+const EXPECTATION_V1_SIZE: usize = std::mem::offset_of!(NativeExpectation, require_runtime_signer);
 #[repr(C)]
 struct NativeExpectation {
     struct_size: u32,
@@ -66,6 +82,8 @@ struct NativeExpectation {
     principal_length: usize,
     program: *const c_char,
     program_length: usize,
+    require_runtime_signer: u32,
+    reserved2: u32,
 }
 extern "C" {
     fn oa_ipc_version() -> u32;
@@ -118,6 +136,7 @@ const CALL_REPORT_OPEN_FAILURE: u32 = 4;
 const FEATURE_OPEN_FAILURE: u32 = 8;
 const FEATURE_TIMED_CALL: u32 = 16;
 const FEATURE_CALLER_BUDGET: u32 = 32;
+const FEATURE_RUNTIME_SIGNER: u32 = 64;
 const NO_BUDGET: u32 = u32::MAX;
 const MAX_TIMEOUT_DIGITS: usize = 10;
 
@@ -298,7 +317,7 @@ pub fn select_runtime(
         String::from_utf8(bytes.to_vec())
             .map_err(|_| error(INVALID_ARGUMENT, "runtime identity is not UTF-8"))
     };
-    if server.struct_size as usize != std::mem::size_of::<NativeExpectation>()
+    if server.struct_size as usize != EXPECTATION_V1_SIZE
         || server.version != 1
         || server.reserved != 0
         || ![1, 2].contains(&server.principal_kind)
@@ -393,6 +412,7 @@ pub struct FrameTransport {
     cancellation: Option<Cancellation>,
     limit: usize,
     server: Option<ServerExpectation>,
+    runtime_signed: bool,
     sessions: bool,
 }
 impl FrameTransport {
@@ -413,6 +433,7 @@ impl FrameTransport {
             cancellation: None,
             limit: DEFAULT_MAX_FRAME,
             server: None,
+            runtime_signed: false,
             sessions: false,
         })
     }
@@ -426,6 +447,17 @@ impl FrameTransport {
     pub fn with_server_expectation(mut self, server: ServerExpectation) -> Result<Self, Error> {
         server.validate()?;
         self.server = Some(server);
+        self.runtime_signed = false;
+        Ok(self)
+    }
+    /// `with_server_expectation` for this account's OpenAbstractions runtime,
+    /// as `select_runtime` names it: the library also checks the server's
+    /// image by its publisher, once per server process. A library that cannot
+    /// check it connects as before, and the process logs that once.
+    pub fn with_runtime_expectation(mut self, server: ServerExpectation) -> Result<Self, Error> {
+        server.validate()?;
+        self.server = Some(server);
+        self.runtime_signed = true;
         Ok(self)
     }
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
@@ -449,12 +481,14 @@ impl FrameTransport {
         }
         Ok(if self.timeout.is_zero() { NO_BUDGET } else { finite_millis(self.timeout) })
     }
-    fn call_flags(&self, features: u32, one_way: bool, timed: bool) -> Result<u32, Error> {
+    /// `negotiated` lets the library choose its channel or message path, as a
+    /// timed or continued exchange needs.
+    fn call_flags(&self, features: u32, one_way: bool, negotiated: bool) -> Result<u32, Error> {
         let message = self.endpoint.starts_with("xpc:");
-        if !timed && message && features & 1 == 0 {
+        if !negotiated && message && features & 1 == 0 {
             return Err(error(PROOF_UNAVAILABLE, "native XPC transport unavailable"));
         }
-        let single = !timed && !self.sessions && !message;
+        let single = !negotiated && !self.sessions && !message;
         if single && features & FEATURE_SINGLE_EXCHANGE == 0 {
             return Err(error(PROOF_UNAVAILABLE, "native single-exchange transport unavailable"));
         }
@@ -484,10 +518,16 @@ impl FrameTransport {
         timed: Option<(&[u8], &[u8])>,
     ) -> Result<Vec<u8>, Error> {
         version()?;
-        if frame.len() > self.limit {
-            return Err(error(INVALID_ARGUMENT, "outbound frame too large"));
-        }
         let features = unsafe { oa_ipc_features() };
+        // A request past the default frame travels in parts on the endpoint's
+        // channel whatever the sessions setting (IPC-S13): call flag 8 to a
+        // library with feature 128. A receiver without capability_continued
+        // gets nothing, and the call fails with TOO_LARGE. A limit the caller
+        // set keeps its INVALID_ARGUMENT.
+        let continued = if frame.len() > self.limit { 8 } else { 0 };
+        if continued != 0 && (self.limit != DEFAULT_MAX_FRAME || features & 128 == 0) {
+            return Err(error(if self.limit == DEFAULT_MAX_FRAME { TOO_LARGE } else { INVALID_ARGUMENT }, "outbound frame too large"));
+        }
         let timed = self.timed_parts(
             cfg!(oa_ipc_timed_static),
             features,
@@ -495,13 +535,23 @@ impl FrameTransport {
         );
         // A timed call lets C negotiate or choose its native message path.
         // Ordinary calls keep the entry point and flags they used before.
-        let flags = self.call_flags(features, one_way, timed.is_some())?;
+        let flags = self.call_flags(features, one_way, timed.is_some() || continued != 0)? | continued;
         let millis = self.millis()?;
         // An older ABI-1 library accepts the sentinel as a long local limit.
         // Preserve the session selection but leave that fallback off the wire.
         let timed = timed.filter(|_| millis != NO_BUDGET || features & FEATURE_CALLER_BUDGET != 0);
         let signal = Cancellation::native_handle(self.cancellation.as_ref());
-        let expected = self.server.as_ref().map(ServerExpectation::native);
+        let expected = self.server.as_ref().map(|server| {
+            if !self.runtime_signed {
+                return server.native();
+            }
+            if features & FEATURE_RUNTIME_SIGNER != 0 {
+                return server.native_runtime();
+            }
+            static NOTED: std::sync::Once = std::sync::Once::new();
+            NOTED.call_once(|| eprintln!("abstraction_ipc: this library cannot check the runtime's publisher; connecting as before"));
+            server.native()
+        });
         let mut reply = ptr::null_mut();
         let mut sent = 0usize;
         let server = expected
@@ -690,10 +740,11 @@ mod tests {
         // can select an installation, inspect a profile or start a child.
         let principal="fixture-user";
         let program="relative";
-        let native=NativeExpectation {struct_size:std::mem::size_of::<NativeExpectation>() as u32,
+        let native=NativeExpectation {struct_size:EXPECTATION_V1_SIZE as u32,
             version:1,principal_kind:if cfg!(windows) {1} else {2},reserved:0,
             principal:principal.as_ptr().cast(),principal_length:principal.len(),
-            program:program.as_ptr().cast(),program_length:program.len()};
+            program:program.as_ptr().cast(),program_length:program.len(),
+            require_runtime_signer:0,reserved2:0};
         let mut outcome=123;
         let status=unsafe {oa_ipc_activate_runtime(&native,100,ptr::null_mut(),&mut outcome)};
         assert_eq!(status,INVALID_ARGUMENT);
@@ -1020,5 +1071,20 @@ impl abstraction_frame::FrameTransport for FrameTransport {
         timed_tail: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
         self.session_call(frame, false, Some((timed_head, timed_tail)))
+    }
+    fn exchange_frame_waiting(
+        &self,
+        frame: &[u8],
+        timed_head: &[u8],
+        timed_tail: &[u8],
+        wait_ms: u64,
+    ) -> Result<Vec<u8>, Self::Error> {
+        // A per-call limit gains the call's own wait; a deadline or no limit stays.
+        if self.deadline.is_some() || self.timeout.is_zero() || wait_ms == 0 {
+            return self.session_call(frame, false, Some((timed_head, timed_tail)));
+        }
+        let mut widened = self.clone();
+        widened.timeout = widened.timeout.saturating_add(Duration::from_millis(wait_ms));
+        widened.session_call(frame, false, Some((timed_head, timed_tail)))
     }
 }

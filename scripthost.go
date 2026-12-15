@@ -27,6 +27,8 @@ var sharedInterpreterNames = map[string]bool{
 	"bash.exe":       true, // WSL's bash launcher
 	"python.exe":     true,
 	"pythonw.exe":    true,
+	"py.exe":         true, // the Python launcher
+	"pyw.exe":        true,
 	"node.exe":       true,
 	"bun.exe":        true,
 	"deno.exe":       true,
@@ -69,7 +71,31 @@ var sharedClientNames = map[string]bool{
 // OriginalFilename, names a shared interpreter on the reviewed list's first
 // section. The comparison ignores case.
 func SharedInterpreterName(originalName string) bool {
-	return sharedInterpreterNames[strings.ToLower(originalName)]
+	return sharedInterpreterNameAt(originalName, ClassifierRevision)
+}
+
+// interpreterNamesSince is the classifier revision that put each name on
+// the reviewed list's first section, for the names a revision after the
+// first added: signed OriginalFilenames and file names, lower-cased.
+var interpreterNamesSince = map[string]int{
+	"py.exe": 2, "pyw.exe": 2, // the Python launcher
+	"py": 2, "pyw": 2,
+}
+
+// interpreterNameSince is the classifier revision that put name on the
+// reviewed list: 1 for every name the first revision held.
+func interpreterNameSince(name string) int {
+	if since, ok := interpreterNamesSince[name]; ok {
+		return since
+	}
+	return 1
+}
+
+// sharedInterpreterNameAt is SharedInterpreterName under the rules of
+// classifier revision at.
+func sharedInterpreterNameAt(originalName string, at int) bool {
+	name := strings.ToLower(originalName)
+	return sharedInterpreterNames[name] && interpreterNameSince(name) <= at
 }
 
 // sharedClientName reports whether originalName, a program's signed
@@ -105,7 +131,7 @@ var sharedInterpreterFileNames = map[string]bool{
 	// macOS Open Scripting Architecture.
 	"osascript": true,
 	// Language runtimes.
-	"python": true, "pythonw": true, "pypy": true, "node": true, "nodejs": true, "bun": true,
+	"python": true, "pythonw": true, "py": true, "pyw": true, "pypy": true, "node": true, "nodejs": true, "bun": true,
 	"deno": true, "perl": true, "ruby": true, "php": true, "lua": true, "luajit": true,
 	"tclsh": true, "wish": true, "expect": true, "java": true, "javaw": true, "jshell": true,
 	"dotnet": true, "julia": true, "rscript": true,
@@ -133,8 +159,15 @@ func sharedClientFileName(program string) bool {
 // (rundll32, regsvr32). It is a pure function of the name, so every
 // platform's names test anywhere.
 func SharedInterpreterFileName(program string) bool {
+	return sharedInterpreterFileNameAt(program, ClassifierRevision)
+}
+
+// sharedInterpreterFileNameAt is SharedInterpreterFileName under the rules
+// of classifier revision at.
+func sharedInterpreterFileNameAt(program string, at int) bool {
 	base, stem := interpreterStems(program)
-	return sharedInterpreterFileNames[base] || sharedInterpreterFileNames[stem]
+	return sharedInterpreterFileNames[base] && interpreterNameSince(base) <= at ||
+		sharedInterpreterFileNames[stem] && interpreterNameSince(stem) <= at
 }
 
 // interpreterStems is a program's file name lower-cased without ".exe" or

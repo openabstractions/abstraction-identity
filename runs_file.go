@@ -12,8 +12,10 @@ type fileRunner interface {
 // RunsFile reports whether the bound process is still the process that was
 // bound and runs file. Nil means it is alive and its executable is that
 // file. A reaped process gives [ErrPeerGone], and a process that runs any
-// other file gives [ErrNotProven]. It conveys no rights. Only a Linux
-// [BindStartedProcess] binding answers; others give [ErrUnimplemented].
+// other file gives [ErrNotProven]. It conveys no rights. A Linux
+// [BindStartedProcess] binding compares the executable file; a macOS one
+// compares the running code's code directory hash with the held signed
+// file's. Others give [ErrUnimplemented].
 func (b *Binding) RunsFile(file *os.File) error {
 	if b == nil || b.inner == nil {
 		return ErrNoBinding

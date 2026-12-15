@@ -1,10 +1,10 @@
 import {dlopen, JSCallback, ptr, read, toArrayBuffer} from 'bun:ffi';
+import {requireRuntimeSigner} from './runtime-signer.js';
 
 const OK = 0, INTERNAL_ERROR = 6, PROOF_UNAVAILABLE = 9, FEATURE_XPC = 1, FEATURE_SINGLE_EXCHANGE = 4, CALL_SINGLE_EXCHANGE = 2;
 const FEATURE_OPEN_FAILURE = 8, CALL_REPORT_OPEN_FAILURE = 4;
-const TIMEOUT = 1, FEATURE_TIMED_CALL = 16;
-const TOO_LARGE = 11, FEATURE_LARGE_REQUEST = 64, CALL_LARGE_REQUEST = 8;
-const EXPECTATION_SIZE = 48;
+const TIMEOUT = 1, FEATURE_TIMED_CALL = 16, TOO_LARGE = 11, FEATURE_CONTINUED = 128;
+const EXPECTATION_SIZE = 48, EXPECTATION_V2_SIZE = 56;
 const utf8 = new TextDecoder('utf-8', {fatal: true});
 
 function optional(library, symbols) {
@@ -20,16 +20,21 @@ function features(library) {
   finally { handle?.close(); }
 }
 
-/* oa_ipc_server_expectation, version 1, on the 64-bit little-endian platforms
-   Bun supports: four u32 fields, then pointer/length pairs for the principal and
-   program byte spans. The spans stay referenced until the call returns. */
-function expectation(server, keep) {
+/* oa_ipc_server_expectation on the 64-bit little-endian platforms Bun supports:
+   four u32 fields, then pointer/length pairs for the principal and program byte
+   spans; version 2 adds require_runtime_signer and a zero u32, sent when
+   requireRuntimeSigner asks for the publisher check. The spans stay
+   referenced until the call returns. */
+function expectation(server, keep, capabilities = 0) {
   const principal = new TextEncoder().encode(server.principal);
   const program = new TextEncoder().encode(server.program);
-  const bytes = new Uint8Array(EXPECTATION_SIZE);
+  const signer = requireRuntimeSigner(server, capabilities);
+  const size = signer ? EXPECTATION_V2_SIZE : EXPECTATION_SIZE;
+  const bytes = new Uint8Array(size);
   const view = new DataView(bytes.buffer);
-  view.setUint32(0, EXPECTATION_SIZE, true);
-  view.setUint32(4, 1, true);
+  view.setUint32(0, size, true);
+  view.setUint32(4, signer ? 2 : 1, true);
+  if (signer) view.setUint32(48, 1, true);
   view.setUint32(8, server.principalKind, true);
   view.setUint32(12, 0, true);
   view.setBigUint64(16, BigInt(ptr(principal)), true);
@@ -58,11 +63,7 @@ function call(request) {
           message: 'XPC endpoints require a server identity expectation and a library with XPC support'};
       }
     }
-    // The caller set no maximum, so the endpoint's stated size bounds the request.
     const bound = request.bound ?? request.maxFrame;
-    const large = bound !== request.maxFrame;
-    if (large && !(capabilities & FEATURE_LARGE_REQUEST))
-      return {status: TOO_LARGE, sent: 0, message: 'request too large for this native library'};
     library = dlopen(request.library, {
       oa_ipc_session_call: {args: ['ptr', 'u64', 'u32', 'ptr', 'ptr', 'ptr', 'u64', 'u32', 'u32', 'ptr', 'ptr'], returns: 'i32'},
       oa_ipc_reply_data: {args: ['ptr', 'ptr'], returns: 'ptr'},
@@ -70,12 +71,11 @@ function call(request) {
     });
     const endpoint = new TextEncoder().encode(request.endpoint);
     const frame = new Uint8Array(request.frame);
-    const server = request.server ? expectation(request.server, keep) : null;
+    const server = request.server ? expectation(request.server, keep, capabilities) : null;
     const reply = new BigUint64Array(1);
     const sent = new BigUint64Array(1);
     const flags = (request.reply ? 0 : 1) | (single ? CALL_SINGLE_EXCHANGE : 0) |
-      (!xpc && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0) |
-      (large ? CALL_LARGE_REQUEST : 0);
+      (!xpc && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0);
     const {timedHead, timedTail} = request;
     if (request.reply && request.sessions && !xpc && (capabilities & FEATURE_TIMED_CALL) &&
         timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
@@ -165,6 +165,52 @@ function select(request) {
   }
 }
 
+/* A request in parts (IPC-S13) held by this worker: begin opens the native
+   call, each part and the end send the copy they carry, release frees it. */
+let parts = null;
+function stepParts(request) {
+  if (request.op === 'begin') {
+    const capabilities = features(request.library);
+    if (!(capabilities & FEATURE_CONTINUED)) return {status: TOO_LARGE, sent: 0, message: 'request too large'};
+    const library = dlopen(request.library, {
+      oa_ipc_call_begin: {args: ['ptr', 'u64', 'u32', 'ptr', 'ptr', 'u64', 'u32', 'u32', 'ptr'], returns: 'i32'},
+      oa_ipc_call_part: {args: ['ptr', 'ptr', 'u64', 'ptr'], returns: 'i32'},
+      oa_ipc_call_end: {args: ['ptr', 'ptr', 'u64', 'ptr', 'ptr'], returns: 'i32'},
+      oa_ipc_call_release: {args: ['ptr'], returns: 'void'},
+      oa_ipc_reply_data: {args: ['ptr', 'ptr'], returns: 'ptr'},
+      oa_ipc_reply_release: {args: ['ptr'], returns: 'void'},
+    });
+    const keep = [], endpoint = new TextEncoder().encode(request.endpoint), out = new BigUint64Array(1);
+    const server = request.server ? expectation(request.server, keep, capabilities) : null;
+    const status = library.symbols.oa_ipc_call_begin(endpoint, BigInt(endpoint.byteLength), request.timeout,
+      request.cancellation, server, BigInt(request.frameLength), request.maxFrame, request.reply ? 0 : 1, out);
+    parts = {library, call: Number(out[0]), reply: request.reply};
+    return {status, sent: 0, message: 'request in parts not begun'};
+  }
+  const {library, call} = parts ?? {};
+  if (request.op === 'release') {
+    if (call) library.symbols.oa_ipc_call_release(call);
+    library?.close();
+    parts = null;
+    return {status: OK};
+  }
+  const bytes = request.bytes.byteLength ? request.bytes : null;
+  if (request.op === 'part') {
+    const answered = new Uint8Array(1);
+    const status = library.symbols.oa_ipc_call_part(call, bytes, BigInt(request.bytes.byteLength), answered);
+    return {status, answered: answered[0] !== 0, message: 'request part not sent'};
+  }
+  const reply = new BigUint64Array(1), sent = new BigUint64Array(1), length = new BigUint64Array(1);
+  const status = library.symbols.oa_ipc_call_end(call, bytes, BigInt(request.bytes.byteLength), reply, sent);
+  let answer = null;
+  if (status === OK && parts.reply) {
+    const data = library.symbols.oa_ipc_reply_data(Number(reply[0]), length);
+    answer = length[0] === 0n ? new Uint8Array() : new Uint8Array(toArrayBuffer(data, 0, Number(length[0]))).slice();
+  }
+  if (reply[0]) library.symbols.oa_ipc_reply_release(Number(reply[0]));
+  return {status, sent: Number(sent[0]), reply: answer, message: 'request in parts failed'};
+}
+
 function activate(request) {
   let library;
   const keep=[];
@@ -188,7 +234,8 @@ function activate(request) {
 self.onmessage = (event) => {
   const request = event.data;
   try {
-    const result = request.op === 'select' ? select(request) : request.op === 'activate' ? activate(request) : call(request);
+    const result = request.op === 'select' ? select(request) : request.op === 'activate' ? activate(request) :
+      request.op === 'call' ? call(request) : stepParts(request);
     self.postMessage(result, result.reply ? [result.reply.buffer] : []);
   } catch (error) {
     self.postMessage({status: INTERNAL_ERROR, message: error instanceof Error ? error.message : String(error), sent: 0});

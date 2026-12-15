@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/placetest"
 )
 
 func developerMachineFixture(t *testing.T, folder, name string) windows.Handle {
@@ -61,5 +63,46 @@ func TestDeveloperMachineAdmitsOnlyOAsInstallFolder(t *testing.T) {
 	code := Code{Status: StatusDeveloperMachine, DevMachine: true, CommonName: "openabstractions-release (OpenAbstractions development)"}
 	if _, ok := PublisherOfCode(code, ProofUnsigned); ok {
 		t.Fatal("a developer-machine image names a publisher")
+	}
+}
+
+// DeveloperMachine compares the held image's own final path with the install
+// folder: a file in a user folder whose name ends in a dot is outside it, and
+// machineOwnedFile is asked about the held file only.
+func TestDeveloperMachineComparesTheHeldImagesFinalPath(t *testing.T) {
+	mode, owned := developerMode, machineOwnedFile
+	t.Cleanup(func() { developerMode, machineOwnedFile = mode, owned; SetInstallFolderSource(nil) })
+	root, err := placetest.LongPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	install := filepath.Join(root, "Program Files", "OpenAbstractions")
+	SetInstallFolderSource(func() string { return install })
+	inside := developerMachineFixture(t, filepath.Join(install, "tools"), "residencyd.exe")
+	dotted := filepath.Join(root, "user", "pack.")
+	if err := os.MkdirAll(`\\?\`+dotted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(`\\?\`+filepath.Join(dotted, "residencyd.exe"), []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := placetest.Junction(filepath.Join(root, "user", "pack"), filepath.Join(install, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(filepath.Join(root, "user", "pack")) })
+	held, err := os.Open(`\\?\` + filepath.Join(dotted, "residencyd.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	developerMode = func() bool { return true }
+	var asked []string
+	machineOwnedFile = func(path string) error { asked = append(asked, path); return nil }
+	if err := DeveloperMachine(inside); err != nil {
+		t.Fatalf("the install folder's own file: %v", err)
+	}
+	asked = nil
+	if err := DeveloperMachine(windows.Handle(held.Fd())); err == nil || !strings.Contains(err.Error(), "install folder") {
+		t.Fatalf("a file outside the install folder was admitted: %v (machineOwnedFile asked about %q)", err, asked)
 	}
 }

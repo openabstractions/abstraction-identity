@@ -68,15 +68,9 @@ func (c FrameClient) customCallError(ctx context.Context, err error, attempted b
 // customFrameCall owns the delivery classification for authenticated custom
 // streams. Even a zero-byte failed Write can hide progress inside its transport.
 // A complete proof refusal remains the receiver's authoritative refusal.
-// dialedCapabilities is a connection whose peer states its capability word
-// when the connection opens (the remote oa-framed/2 transport).
-type dialedCapabilities interface {
-	ReadCapabilities() (uint32, error)
-}
-
 func (c FrameClient) customFrameCall(parent context.Context, frame []byte, oneWay bool, timed func(int64) ([]byte, error)) ([]byte, error) {
 	limit := frameLimit(c.MaxFrame)
-	if uint64(len(frame)) > uint64(limit) && !c.defaultFrame() {
+	if uint64(len(frame)) > uint64(c.requestLimit()) {
 		return nil, c.requestError(ErrFrameTooLarge, false)
 	}
 	ctx, cancel := frameContext(parent, c.Timeout)
@@ -88,37 +82,6 @@ func (c FrameClient) customFrameCall(parent context.Context, frame []byte, oneWa
 	defer close()
 	if err := ctx.Err(); err != nil {
 		return nil, c.requestError(err, false)
-	}
-	if answerer, ok := conn.(*serverConn).Conn.(dialedCapabilities); ok {
-		capabilities, err := answerer.ReadCapabilities()
-		if err != nil {
-			return nil, c.customCallError(ctx, err, false)
-		}
-		request := c.requestLimit(capabilities)
-		if uint64(len(frame)) > uint64(request) {
-			return nil, c.requestError(ErrFrameTooLarge, false)
-		}
-		send, err := timedFrame(ctx, frame, timed, capabilities, limit)
-		if err != nil {
-			return nil, c.customCallError(ctx, err, false)
-		}
-		if err := writeFrame(conn, send, request); err != nil {
-			return nil, c.customCallError(ctx, refusalAfterWriteError(ctx, conn, err, false), true)
-		}
-		if oneWay {
-			return nil, c.customCallError(ctx, waitFrameEOF(conn), true)
-		}
-		reply, err := readFrame(conn.(*serverConn).Conn, limit)
-		if err != nil {
-			return nil, c.customCallError(ctx, err, true)
-		}
-		return reply, nil
-	}
-	if uint64(len(frame)) > uint64(limit) {
-		// A custom endpoint that states no capabilities answers a session hello
-		// (the runtime leaf's provider endpoint).
-		close()
-		return c.customAskedCall(parent, frame, oneWay, limit, timed)
 	}
 	if err := writeFrame(conn, frame, limit); err != nil {
 		return nil, c.customCallError(ctx, refusalAfterWriteError(ctx, conn, err, false), true)
@@ -135,102 +98,6 @@ func (c FrameClient) customFrameCall(parent context.Context, frame []byte, oneWa
 		return reply, nil
 	}
 	return reply, c.customCallError(ctx, err, true)
-}
-
-// customAskedCall sends a frame over the client's default maximum through a
-// custom dialer. It reads the endpoint's capability answer first and refuses
-// the frame before any of it is written when the stated size does not hold it.
-// The request travels as a session request when the endpoint opens a
-// session and as one plain exchange when it serves this connection once.
-func (c FrameClient) customAskedCall(parent context.Context, frame []byte, oneWay bool, limit uint32, timed func(int64) ([]byte, error)) ([]byte, error) {
-	ctx, cancel := frameContext(parent, c.Timeout)
-	defer cancel()
-	for attempt := 0; attempt < sessionAttempts; attempt++ {
-		conn, close, err := c.connect(ctx)
-		if err != nil {
-			return nil, c.customCallError(ctx, err, false)
-		}
-		reply, retry, err := c.customAskedOn(ctx, conn, frame, oneWay, limit, timed)
-		close()
-		if retry {
-			continue
-		}
-		return reply, err
-	}
-	return nil, ErrSessionProtocol
-}
-
-func (c FrameClient) customAskedOn(ctx context.Context, conn net.Conn, frame []byte, oneWay bool, limit uint32, timed func(int64) ([]byte, error)) ([]byte, bool, error) {
-	if err := writeFreshSessionHeader(ctx, conn, sessionHello); err != nil {
-		return nil, false, c.customCallError(ctx, err, false)
-	}
-	ack, n, err := readUint32(conn)
-	switch {
-	case err == nil && ack == proofRefusalHeader:
-		return nil, false, readProofRefusal(conn)
-	case helloClosedBeforeReply(ctx, n, err):
-		return nil, false, c.requestError(ErrFrameTooLarge, false)
-	case err != nil:
-		return nil, false, c.customCallError(ctx, err, false)
-	case ack == sessionClosing:
-		return nil, true, nil
-	case ack == sessionAccept || ack == sessionDecline || ack == sessionUnsupported:
-		// A receiver that predates the capability answer read the hello as an
-		// oversized request and refused it: it states no size.
-		return nil, false, c.requestError(ErrFrameTooLarge, false)
-	case ack&helloAnswered == 0 || ack&oneWayFlag != 0 && ack&sessionFlag != 0:
-		return nil, false, ErrSessionProtocol
-	}
-	capabilities := ack & capabilityMask
-	request := c.requestLimit(capabilities)
-	if uint64(len(frame)) > uint64(request) {
-		return nil, false, c.requestError(ErrFrameTooLarge, false)
-	}
-	send, err := timedFrame(ctx, frame, timed, capabilities, limit)
-	if err != nil {
-		return nil, false, c.customCallError(ctx, err, false)
-	}
-	if ack&sessionFlag == 0 {
-		if err := writeFrame(conn, send, request); err != nil {
-			return nil, false, c.customCallError(ctx, refusalAfterWriteError(ctx, conn, err, false), true)
-		}
-		if oneWay {
-			return nil, false, c.customCallError(ctx, waitFrameEOF(conn), true)
-		}
-		reply, err := readFrame(conn, limit)
-		if err != nil {
-			return nil, false, c.customCallError(ctx, err, true)
-		}
-		return reply, false, nil
-	}
-	if _, err := writeHeadedCount(conn, sessionFlags(send, oneWay), send); err != nil {
-		return nil, false, c.customCallError(ctx, refusalAfterWriteError(ctx, conn, err, false), true)
-	}
-	header, _, err := readUint32(conn)
-	if err != nil {
-		return nil, false, c.customCallError(ctx, err, true)
-	}
-	if header == sessionClosing {
-		return nil, true, nil
-	}
-	if refusal, ok := readRefusal(header, conn); ok {
-		return nil, false, refusal
-	}
-	if header&oneWayFlag != 0 {
-		return nil, false, ErrSessionProtocol
-	}
-	length := header & lengthMask
-	if oneWay {
-		if length != 0 {
-			return nil, false, ErrUnexpectedResponse
-		}
-		return nil, false, nil
-	}
-	reply, err := readFrameBody(conn, length, limit)
-	if err != nil {
-		return nil, false, c.customCallError(ctx, err, true)
-	}
-	return reply, false, nil
 }
 
 func frameLimit(n uint32) uint32 {
@@ -482,8 +349,8 @@ func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) err
 		return err
 	}
 	limit := frameLimit(c.MaxFrame)
-	large := uint64(len(frame)) > uint64(limit)
-	if large && !c.asks(len(frame)) {
+	inParts := uint64(len(frame)) > uint64(c.requestLimit())
+	if inParts && !c.mayContinue() {
 		return errRequestTooLarge
 	}
 	ctx, cancel := frameContext(parent, c.Timeout)
@@ -491,11 +358,12 @@ func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) err
 	if _, handled, err := c.messageFrameCall(ctx, frame, true); handled {
 		return frameError(ctx, err)
 	}
-	if large || c.channels(len(frame)) {
+	if inParts {
+		_, err := c.callInParts(ctx, frame, limit, true)
+		return frameError(ctx, err)
+	}
+	if c.channels(len(frame)) {
 		_, err := c.channelCall(ctx, frame, limit, true, nil)
-		if large && errors.Is(err, errNoChannel) {
-			return errRequestTooLarge
-		}
 		if !errors.Is(err, errNoChannel) {
 			return frameError(ctx, err)
 		}
@@ -546,8 +414,8 @@ func (c FrameClient) exchange(parent context.Context, frame []byte, timed func(i
 		return c.customFrameCall(parent, frame, false, timed)
 	}
 	limit := frameLimit(c.MaxFrame)
-	large := uint64(len(frame)) > uint64(limit)
-	if large && !c.asks(len(frame)) {
+	inParts := uint64(len(frame)) > uint64(c.requestLimit())
+	if inParts && !c.mayContinue() {
 		return nil, errRequestTooLarge
 	}
 	ctx, cancel := frameContext(parent, c.Timeout)
@@ -555,12 +423,12 @@ func (c FrameClient) exchange(parent context.Context, frame []byte, timed func(i
 	if reply, handled, err := c.messageFrameCall(ctx, frame, false); handled {
 		return reply, frameError(ctx, err)
 	}
-	if large || c.channels(len(frame)) {
+	if inParts {
+		reply, err := c.callInParts(ctx, frame, limit, false)
+		return reply, frameError(ctx, err)
+	}
+	if c.channels(len(frame)) {
 		reply, err := c.channelCall(ctx, frame, limit, false, timed)
-		if large && errors.Is(err, errNoChannel) {
-			// The endpoint predates the answer, so it states no size.
-			return nil, errRequestTooLarge
-		}
 		if !errors.Is(err, errNoChannel) {
 			return reply, frameError(ctx, err)
 		}
@@ -612,8 +480,8 @@ type FramedCall struct {
 	watchStopping atomic.Bool
 	park          *parkedFramedCall
 	receivedAt    time.Time
-	// ended is when ctx ended, in Unix nanoseconds, once watchOverrun runs.
-	ended atomic.Int64
+	// ended is when ctx ended, once watchOverrun runs.
+	ended atomic.Pointer[time.Time]
 	// timeoutMs is the caller's timeout_ms, read once from the request;
 	// hasTimeout is false when it carries none.
 	timeoutMs  int64
@@ -629,6 +497,11 @@ type FramedCall struct {
 	// need is what the endpoint requires of its caller, checked again
 	// before a request that waited is dispatched.
 	need identity.Need
+	// parts reads a request that arrives in parts; nil for a
+	// request in one frame.
+	parts io.Reader
+	// refuseMessage refuses a request in parts on a message transport.
+	refuseMessage func() error
 }
 
 // KeepRequest hands the count of a large request to the operation that keeps
@@ -702,7 +575,8 @@ func (k *FramedCall) initWait() {
 	k.waitCtx, k.waitCancel = context.WithCancel(k.ctx)
 	k.waitCtx = context.WithValue(k.waitCtx, declaredWaitKey, k)
 	k.waitCtx = context.WithValue(k.waitCtx, callwait.Key{}, callwait.Charged(k))
-	context.AfterFunc(k.waitCtx, func() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) })
+	k.waitCtx = identity.WithCallPeer(k.waitCtx, k)
+	context.AfterFunc(k.waitCtx, k.markEnded)
 }
 
 // End the observation phase before writing the reply. Go's Windows os.File
@@ -751,6 +625,12 @@ func (k *FramedCall) finishWatching() error {
 }
 
 func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame uint32) (*FramedCall, error) {
+	return receiveFramed(parent, c, need, maxFrame, false)
+}
+
+// receiveFramed receives one call. A request in parts reaches the handler
+// when takeParts is set and is refused as too large otherwise.
+func receiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame uint32, takeParts bool) (*FramedCall, error) {
 	// The call runs until the caller's deadline, its close or the
 	// receiver's shutdown; only stalled I/O ends it otherwise.
 	ctx, cancel := context.WithCancel(parent)
@@ -791,7 +671,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		if err != nil {
 			return fail(err)
 		}
-		if uint64(len(message.frame)) > uint64(k.limit) {
+		if message.parts == nil && uint64(len(message.frame)) > uint64(k.limit) {
 			return fail(ErrFrameTooLarge)
 		}
 		if message.binding == nil {
@@ -802,6 +682,13 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		}
 		if err := message.binding.Check(need); err != nil {
 			return fail(err)
+		}
+		if message.parts != nil && !takeParts {
+			slog.Info("listen: a request arrived in parts at a handler that takes none; the call was refused as too large",
+				"caller", SeenBy(message.binding, nil).String())
+			//unchecked: the receiver reports the refusal; a failed reply leaves the caller with a transport failure
+			message.refuseParts()
+			return fail(ErrFrameTooLarge)
 		}
 		k.mu.Lock()
 		if k.closed {
@@ -814,8 +701,14 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		k.Caller = SeenBy(message.binding, nil)
 		k.Frame = append([]byte(nil), message.frame...)
 		k.mu.Unlock()
+		if message.parts != nil {
+			k.Frame, k.parts, k.refuseMessage = nil, message.parts, message.refuseParts
+		}
 		k.timeoutMs, k.hasTimeout = frameTimeoutMs(k.Frame)
-		if err := k.waitForPlace(parent, c, k.callerOf(message.binding), k.Frame); err != nil {
+		if k.parts != nil {
+			// A request in parts takes the host's place at its end.
+			k.parts = &placeAtEnd{k: k, parent: parent, r: k.parts}
+		} else if err := k.waitForPlace(parent, c, k.callerOf(message.binding), k.Frame); err != nil {
 			return fail(err)
 		}
 		if err := k.recheckAdmission(); err != nil {
@@ -843,12 +736,21 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	in := idleReader{r: c, d: d, idle: idle}
 	var h [4]byte
-	if _, err := io.ReadFull(in, h[:]); err != nil {
-		return fail(err)
+	inParts, _ := c.(*channelCall)
+	if inParts != nil && !inParts.continued {
+		inParts = nil
+	}
+	if inParts == nil {
+		if _, err := io.ReadFull(in, h[:]); err != nil {
+			return fail(err)
+		}
 	}
 	canRefuse = true
 	n := binary.BigEndian.Uint32(h[:])
-	if n == sessionHello || n == channelOpen {
+	if inParts != nil {
+		// A request in parts declares no length: each part is held
+		// against the maximum as it arrives.
+	} else if n == sessionHello || n == channelOpen {
 		// A hello to a connection served once: say so, with no capabilities,
 		// and read the one exchange's plain header (IPC-S6).
 		if err := writeUint32(c, sessionUnsupported|helloAnswered); err != nil {
@@ -868,12 +770,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		}
 		n &= lengthMask
 	}
-	var stated uint32
-	var table *RequestTable
-	if sizer, ok := c.(requestSizer); ok {
-		stated, table = sizer.requestSize()
-	}
-	if stated == 0 && n > k.limit {
+	if n > k.limit {
 		return fail(ErrFrameTooLarge)
 	}
 	// Windows requires a read before Bind. Check identity before body allocation.
@@ -909,6 +806,12 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	if err != nil {
 		return fail(err)
 	}
+	if inParts != nil && !takeParts {
+		//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
+		k.refuseParts()
+		k.Close()
+		return nil, ErrFrameTooLarge
+	}
 	// One caller reads at most CallerShare requests at once; this one waits,
 	// unread, for its turn. The idle clock starts with its first read.
 	caller := k.callerOf(b)
@@ -926,7 +829,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		// read starts. A caller with no room, or with a wait waiting for
 		// room, is full: its new connection is refused busy, unread, and its
 		// caller sends it again.
-		release, ok := heldBytes.chargeNew(caller)
+		release, ok := heldBytes.chargeNew(caller, true)
 		if !ok {
 			heldBytes.logFull(caller)
 			k.logBusy(caller, "caller_full")
@@ -937,33 +840,24 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		}
 		unread = release
 	}
-	leave, err := requestReading.enter(ctx, caller)
-	unread()
-	if err != nil {
-		return fail(err)
-	}
-	defer leave()
 	var frame []byte
-	if stated != 0 && n > DefaultMaxFrame {
-		if err := k.countRequest(n, stated, table); err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return fail(err)
-			}
-			//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
-			k.refuseRequest(n, err)
-			k.Close()
-			return nil, err
+	if inParts == nil {
+		// A request in parts takes no reading slot: its channel's reader
+		// offers one part at a time, which bounds what it holds.
+		leave, err := requestReading.enter(ctx, caller)
+		unread()
+		if err != nil {
+			return fail(err)
 		}
-		frame, err = readGrowing(in, n)
-	} else {
-		frame, err = readFrameBody(in, n, max(k.limit, stated))
-	}
-	if err != nil {
-		return fail(err)
-	}
-	// The request is whole: the handler's time is the caller's.
-	if err := d.SetDeadline(time.Time{}); err != nil {
-		return fail(err)
+		defer leave()
+		frame, err = readFrameBody(in, n, k.limit)
+		if err != nil {
+			return fail(err)
+		}
+		// The request is whole: the handler's time is the caller's.
+		if err := d.SetDeadline(time.Time{}); err != nil {
+			return fail(err)
+		}
 	}
 	k.receivedAt = time.Now()
 	k.timeoutMs, k.hasTimeout = frameTimeoutMs(frame)
@@ -984,9 +878,11 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	// The host's place is taken only now: a request still arriving holds
 	// none, and CallerShare bounds one caller's reads. A full host keeps the
-	// whole request in its line.
-	if err := k.waitForPlace(parent, c, k.callerOf(b), frame); err != nil {
-		return fail(err)
+	// whole request in its line. A request in parts takes it at its end.
+	if inParts == nil {
+		if err := k.waitForPlace(parent, c, k.callerOf(b), frame); err != nil {
+			return fail(err)
+		}
 	}
 	// A request may wait in the line past its session's binding age, its
 	// caller's need or a change of its caller's process: all are checked
@@ -995,24 +891,11 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		return k.notDispatched(frame, err)
 	}
 	k.Frame = frame
+	if inParts != nil {
+		k.parts = &placeAtEnd{k: k, parent: parent, r: &partsReader{k: k, ch: inParts}}
+	}
 	k.watchOverrun()
 	return k, nil
-}
-
-// countRequest admits n declared bytes for the bound caller, before any of
-// them is read or allocated for.
-func (k *FramedCall) countRequest(n, stated uint32, table *RequestTable) error {
-	if n > stated {
-		return ErrFrameTooLarge
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.closed {
-		return net.ErrClosed
-	}
-	release, err := table.Take(k.callerOf(k.binding), int64(n))
-	k.release = release
-	return err
 }
 
 // Weigh raises this request's count to weight, the memory its endpoint expects
@@ -1022,11 +905,11 @@ func (k *FramedCall) countRequest(n, stated uint32, table *RequestTable) error {
 // ErrRequestBusy; the caller then has its refusal, the call is closed, and no
 // handler may run. An endpoint without a RequestTable counts nothing.
 func (k *FramedCall) Weigh(weight int64) error {
-	sizer, ok := k.conn.(requestSizer)
+	tabler, ok := k.conn.(requestTabler)
 	if !ok {
 		return nil
 	}
-	_, table := sizer.requestSize()
+	table := tabler.requestTable()
 	if table == nil || len(k.Frame) <= int(DefaultMaxFrame) && weight <= smallRequestWeight {
 		return nil
 	}
@@ -1049,14 +932,7 @@ func (k *FramedCall) raiseCount(table *RequestTable, weight int64) error {
 	if weight > table.perCaller {
 		return ErrFrameTooLarge
 	}
-	counted := int64(0)
-	if k.release != nil && len(k.Frame) > int(DefaultMaxFrame) {
-		counted = int64(len(k.Frame))
-	}
-	if weight <= counted {
-		return nil
-	}
-	more, err := table.take(k.callerOf(k.binding), weight-counted)
+	more, err := table.take(k.callerOf(k.binding), weight)
 	if err != nil {
 		return err
 	}
@@ -1189,6 +1065,9 @@ func (k *FramedCall) replyRechecks() bool {
 // Close and context cancellation. Treat the returned snapshot as read-only;
 // individual attributes retain their proof levels (Get or AtLeast).
 func (k *FramedCall) Peer() (*identity.Peer, error) {
+	if k == nil {
+		return nil, net.ErrClosed
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed {

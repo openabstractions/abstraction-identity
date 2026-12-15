@@ -75,7 +75,16 @@ func (l *xpcListener) Accept() (Conn, error) {
 	}
 	return &xpcConn{request}, nil
 }
-func (l *xpcListener) Close() error                 { return l.native.Close() }
+func (l *xpcListener) Close() error { return l.native.Close() }
+func (l *xpcListener) answerCapabilities(capabilities uint32, parts bool) {
+	l.native.AnswerCapabilities(capabilities, parts)
+}
+
+// xpcParts reads a request in parts from its XPC session, each read under
+// the stalled-I/O clock.
+type xpcParts struct{ request *identity.XPCRequest }
+
+func (p xpcParts) Read(b []byte) (int, error)       { return p.request.ReadPart(b, IOIdle()) }
 func (c *xpcConn) Read([]byte) (int, error)         { return 0, io.EOF }
 func (c *xpcConn) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
 func (c *xpcConn) Bind() (*identity.Binding, error) { return nil, identity.ErrNoBinding }
@@ -89,11 +98,15 @@ func (c *xpcConn) receiveMessage(ctx context.Context, limit uint32) (receivedMes
 	if uint64(len(frame)) > uint64(limit) {
 		return receivedMessage{}, ErrFrameTooLarge
 	}
+	var parts io.Reader
+	if c.request.Continued() {
+		parts = xpcParts{c.request}
+	}
 	binding, err := identity.BindXPCRequest(c.request)
 	if err != nil {
 		return receivedMessage{}, err
 	}
-	return receivedMessage{frame: frame, binding: binding, done: c.request.Done(), matchStarted: func(started *identity.Binding, evidence *identity.SealedResourceEvidence) (identity.Code, identity.Proof, error) {
+	return receivedMessage{frame: frame, parts: parts, refuseParts: c.request.RefuseTooLarge, binding: binding, done: c.request.Done(), matchStarted: func(started *identity.Binding, evidence *identity.SealedResourceEvidence) (identity.Code, identity.Proof, error) {
 		return evidence.MatchStartedXPCRequest(started, c.request)
 	}, reply: func(replyCtx context.Context, reply []byte) error {
 		if err := replyCtx.Err(); err != nil {
@@ -117,9 +130,7 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 	if service == "" && !handoff {
 		return nil, strings.HasPrefix(c.Endpoint, "xpc:"), nil
 	}
-	if uint64(len(frame)) > uint64(frameLimit(c.MaxFrame)) {
-		return nil, true, errRequestTooLarge
-	}
+	inParts := uint64(len(frame)) > uint64(c.requestLimit())
 	if c.Server == nil {
 		return nil, true, ErrServerUntrusted
 	}
@@ -149,7 +160,19 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 			return nil, true, fmt.Errorf("%w: server process instance mismatch: %w", ErrServerUntrusted, err)
 		}
 	}
-	reply, _, err := client.Call(ctx, frame, oneWay)
+	var reply []byte
+	switch {
+	case !inParts:
+		reply, _, err = client.Call(ctx, frame, oneWay)
+	case client.Capabilities()&CapabilityContinued == 0:
+		// A receiver without the bit receives nothing of the request.
+		return nil, true, errRequestTooLarge
+	default:
+		reply, _, err = client.CallParts(ctx, frame, c.partSize(), oneWay)
+		if errors.Is(err, identity.ErrXPCTooLarge) {
+			return nil, true, &requestRefusal{ErrFrameTooLarge}
+		}
+	}
 	var refusal *identity.XPCProofRefusal
 	if errors.As(err, &refusal) {
 		if int(refusal.Attribute) < len(proofAttributes) {

@@ -31,6 +31,9 @@ const (
 	// reply. The client sees the end of stream it would see on a single
 	// exchange: the call may have run.
 	callEnded = uint32(framing.ControlCallEnded)
+	// requestPart, then a call id and one frame, carries part of a request
+	// longer than one frame.
+	requestPart = uint32(framing.ControlRequestPart)
 	// controlFloor and above are control words in either direction;
 	// proofRefusalHeader and sessionClosing are two of them.
 	controlFloor = uint32(framing.ControlFloor)
@@ -63,8 +66,11 @@ type channelSession struct {
 	writeBy time.Time
 	mu      sync.Mutex
 	calls   map[uint32]*channelCall
-	last    uint32
-	slots   chan struct{}
+	// draining holds the calls that ended before their request did: their
+	// later parts and ending request are discarded.
+	draining map[uint32]struct{}
+	last     uint32
+	slots    chan struct{}
 	// reading is false once the reader has stopped: the client closed,
 	// broke the protocol, or the channel was retired.
 	reading bool
@@ -137,7 +143,7 @@ func (c *channelSession) seen() Seen {
 // every shared view is done.
 func newChannelSession(s *session) *channelSession {
 	return &channelSession{s: s, r: bufio.NewReaderSize(s.pc, channelInline+8), calls: map[uint32]*channelCall{},
-		slots: make(chan struct{}, channelCallsInFlight), reading: true, gone: make(chan struct{})}
+		draining: map[uint32]struct{}{}, slots: make(chan struct{}, channelCallsInFlight), reading: true, gone: make(chan struct{})}
 }
 
 func (s *session) runChannel() {
@@ -176,7 +182,7 @@ func (s *session) runChannel() {
 // of once a call.
 func (c *channelSession) idleDeadline() time.Time {
 	now := time.Now()
-	deadline := now.Add(c.s.l.opts.Idle).Truncate(time.Second).Add(time.Second)
+	deadline := roundUp(now.Add(c.s.l.opts.Idle), time.Second)
 	if c.s.expires.After(now) && c.s.expires.Before(deadline) {
 		return c.s.expires
 	}
@@ -248,6 +254,25 @@ func (c *channelSession) read() {
 			}
 			c.cancel(binary.BigEndian.Uint32(h[4:]))
 			continue
+		case word == requestPart:
+			if c.s.capabilities&CapabilityContinued == 0 {
+				// A part on a channel that never answered the bit.
+				c.breakChannel()
+				return
+			}
+			if _, err := io.ReadFull(c.r, h[4:]); err != nil {
+				return
+			}
+			var size [4]byte
+			if _, err := io.ReadFull(c.r, size[:]); err != nil {
+				return
+			}
+			if !c.requestPart(binary.BigEndian.Uint32(h[4:]), binary.BigEndian.Uint32(size[:]), false, false) {
+				return
+			}
+			// The handler moved the read deadline while it read the part.
+			readBy = time.Time{}
+			continue
 		case word >= controlFloor || word&sessionFlag == 0:
 			c.breakChannel()
 			return
@@ -257,6 +282,14 @@ func (c *channelSession) read() {
 		}
 		id := binary.BigEndian.Uint32(h[4:])
 		length := word & lengthMask
+		if c.partsOpen(id) {
+			// The ending request of a call that arrived in parts.
+			if !c.requestPart(id, length, true, word&oneWayFlag != 0) {
+				return
+			}
+			readBy = time.Time{}
+			continue
+		}
 		c.mu.Lock()
 		ordered := id > c.last
 		c.mu.Unlock()
@@ -402,11 +435,16 @@ func (c *channelSession) breakChannel() {
 func (c *channelSession) cancel(id uint32) {
 	c.mu.Lock()
 	k := c.calls[id]
-	c.mu.Unlock()
+	delete(c.draining, id)
 	if k != nil {
 		k.mu.Lock()
 		k.cancelled = true
+		// A cancelled request sends no more parts.
+		k.lastSeen = true
 		k.mu.Unlock()
+	}
+	c.mu.Unlock()
+	if k != nil {
 		k.wake()
 	}
 }
@@ -425,7 +463,7 @@ func (c *channelSession) write(word, id uint32, body []byte, deadline time.Time)
 		return errChannelGone
 	}
 	if !deadline.IsZero() {
-		deadline = deadline.Truncate(writeSlack).Add(writeSlack)
+		deadline = roundUp(deadline, writeSlack)
 	}
 	if !deadline.Equal(c.writeBy) {
 		if err := c.setWriteDeadline(deadline); err != nil {
@@ -452,31 +490,45 @@ func (c *channelSession) write(word, id uint32, body []byte, deadline time.Time)
 
 // channelCall is one call on a channel, as the Conn a handler receives.
 type channelCall struct {
-	c          *channelSession
-	id         uint32
-	oneWay     bool
-	length     uint32
-	header     [4]byte
-	headerAt   int
-	body       []byte
-	bodyAt     int
-	remaining  uint32
-	bodyRead   chan struct{}
-	wakeup     chan struct{}
-	mu         sync.Mutex
-	deadline   time.Time
-	reading    bool
-	readFailed bool
-	out        []byte
-	replied    bool
-	cancelled  bool
-	aborted    bool
-	closed     bool
+	c         *channelSession
+	id        uint32
+	oneWay    bool
+	length    uint32
+	header    [4]byte
+	headerAt  int
+	body      []byte
+	bodyAt    int
+	remaining uint32
+	bodyRead  chan struct{}
+	parts     // a request that arrives in parts
+	// wakeup wakes the call's waiting read after its request (await), and
+	// partWake the handler waiting for its request's next part (readParts).
+	// Each has one waiter: a watch for the caller's end awaits while the
+	// handler reads the parts, and a token one of them took never reaches
+	// the other.
+	wakeup   chan struct{}
+	partWake chan struct{}
+	mu       sync.Mutex
+	deadline time.Time
+	// reading and partReading say await and readParts wait, each for its
+	// own wakeup; a deadline set meanwhile wakes them.
+	reading     bool
+	partReading bool
+	readFailed  bool
+	out         []byte
+	replied     bool
+	cancelled   bool
+	aborted     bool
+	closed      bool
 }
 
 func (k *channelCall) wake() {
 	select {
 	case k.wakeup <- struct{}{}:
+	default:
+	}
+	select {
+	case k.partWake <- struct{}{}:
 	default:
 	}
 }
@@ -509,7 +561,7 @@ func (k *channelCall) SetDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	k.deadline = t
-	waiting := k.reading
+	waiting := k.reading || k.partReading
 	err := k.streamDeadline(t)
 	k.mu.Unlock()
 	if waiting {
@@ -529,6 +581,10 @@ func (k *channelCall) abort() {
 	k.aborted = true
 	//unchecked: best-effort interrupt of a blocked body read; a failure means the connection is already broken
 	k.streamDeadline(time.Now())
+	if k.continued && k.partOffered {
+		//unchecked: as above, for a part being read
+		k.c.s.pc.SetReadDeadline(time.Now())
+	}
 	k.mu.Unlock()
 	k.wake()
 }
@@ -747,8 +803,9 @@ func (k *channelCall) Close() error {
 	}
 	k.closed = true
 	replied, cancelled := k.replied, k.cancelled
-	requestRead := k.remaining == 0 && k.headerAt == len(k.header)
+	requestRead := k.remaining == 0 && k.headerAt == len(k.header) && (!k.continued || k.requestDone)
 	k.releaseBody()
+	k.takePart()
 	deadline := k.deadline
 	k.mu.Unlock()
 	k.wake()
@@ -768,6 +825,12 @@ func (k *channelCall) Close() error {
 	c := k.c
 	c.mu.Lock()
 	delete(c.calls, k.id)
+	k.mu.Lock()
+	if k.continued && !k.lastSeen {
+		// The request's later parts are still coming: they are discarded.
+		c.drainLater(k.id)
+	}
+	k.mu.Unlock()
 	last := c.marked && len(c.calls) == 0
 	c.mu.Unlock()
 	<-c.slots
@@ -777,4 +840,11 @@ func (k *channelCall) Close() error {
 		c.s.pc.SetReadDeadline(time.Now())
 	}
 	return nil
+}
+
+// roundUp moves t up to the next whole unit of the wall clock and keeps its
+// monotonic reading, so a deadline made from it follows elapsed time when
+// the wall clock is corrected.
+func roundUp(t time.Time, unit time.Duration) time.Time {
+	return t.Add(t.Truncate(unit).Sub(t) + unit)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,10 +26,17 @@ var ErrServerUntrusted = errors.New("listen: connected server is not trusted")
 // instance on macOS), compared by identity.SameProcessInstance [ID-M8]. Over
 // XPC only a Generation can pin. Read Process before the client dials, and
 // treat this configuration as immutable while clients use it.
+//
+// RuntimeSigned asks for this account's OpenAbstractions runtime: the image
+// the proven server process runs must stand by identity.RuntimeImageAdmits,
+// with the publisher SetRuntimePublisher names. It is checked once per
+// server process instance. Installed-runtime lookups set it; an expectation
+// built from an explicit endpoint leaves it unset.
 type ServerExpectation struct {
-	Principal identity.User
-	Program   string
-	Process   *identity.Process
+	Principal     identity.User
+	Program       string
+	Process       *identity.Process
+	RuntimeSigned bool
 }
 
 func (e ServerExpectation) validate() error {
@@ -52,7 +60,7 @@ func (e ServerExpectation) check(b *identity.Binding) error {
 	if err != nil {
 		return err
 	}
-	path, err := p.Path.AtLeast(identity.ProofBound)
+	path, err := p.Path.AtLeast(e.pathProof(process))
 	if err != nil {
 		return err
 	}
@@ -67,7 +75,22 @@ func (e ServerExpectation) check(b *identity.Binding) error {
 			return fmt.Errorf("server process instance mismatch: %w", err)
 		}
 	}
+	if e.RuntimeSigned {
+		return checkRuntimeImage(process, path, runtimePeerOf(p, process))
+	}
 	return nil
+}
+
+// pathProof is the proof the server's program path needs. A peer that is
+// this very process, as Process pins it and the kernel proves it, needs its
+// path only at ProofPID: on Linux a package update that replaced the file
+// while the process runs leaves its path at that proof. Every other server
+// needs ProofBound.
+func (e ServerExpectation) pathProof(peer identity.Process) identity.Proof {
+	if e.Process != nil && e.Process.PID == os.Getpid() && peer.PID == os.Getpid() && identity.SameProcessInstance(peer, *e.Process) == nil {
+		return identity.ProofPID
+	}
+	return identity.ProofBound
 }
 
 type serverConn struct {
@@ -102,7 +125,7 @@ func (c *serverConn) authenticate(e *ServerExpectation, at time.Time) error {
 		copy.Process = &process
 	}
 	c.expectation = &copy
-	b, err := identity.BindServerConn(c.Conn, &identity.Options{ConnectedAt: at, SkipCodeSignature: true})
+	b, err := identity.BindServerConn(c.Conn, &identity.Options{ConnectedAt: at, SkipCodeSignature: !e.RuntimeSigned || !peerCodeSignsRuntime})
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrServerUntrusted, err)
 	}

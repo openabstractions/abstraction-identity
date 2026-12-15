@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, DISCONNECTED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, TIMEOUT, UNTRUSTED, PROOF_UNAVAILABLE
+from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, DISCONNECTED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, TIMEOUT, TOO_LARGE, UNTRUSTED, PROOF_UNAVAILABLE
 
 
 def caller_wait():
@@ -327,6 +327,41 @@ class TransportTests(unittest.TestCase):
             FrameTransport(native, "endpoint", max_frame=2).exchange_frame(b"abc")
         self.assertEqual(caught.exception.status, INVALID_ARGUMENT)
         self.assertFalse(native.opened.is_set())
+
+    def test_continued_request_goes_whole_to_a_library_that_sends_parts(self):
+        from abstraction.ipc import IPC_DEFAULT_MAX_FRAME
+        class Parts:
+            features = 4 | 128
+            def __init__(self): self.calls = []
+            def _features(self): return self.features
+            def _session_call(self, ep, n, ms, token, expected, frame, size, limit, flags, out, sent):
+                self.calls.append((size, limit, flags))
+                out._obj.value = 5
+                return 0
+            buffer = C.create_string_buffer(b"ok")
+            def _reply_data(self, reply, length):
+                length._obj.value = 2
+                return C.addressof(self.buffer)
+            def _reply_release(self, reply): pass
+        native = Parts()
+        long = b"x" * (IPC_DEFAULT_MAX_FRAME + 1)
+        self.assertEqual(FrameTransport(native, "endpoint").exchange_frame(long), b"ok")
+        self.assertEqual(FrameTransport(native, "endpoint").exchange_frame(long[:-1]), b"ok")
+        # Sessions off: the request still goes on the channel, never as a single exchange.
+        self.assertEqual(FrameTransport(native, "endpoint", sessions=False).exchange_frame(long), b"ok")
+        self.assertEqual(native.calls, [(len(long), IPC_DEFAULT_MAX_FRAME, 8),
+                                        (len(long) - 1, IPC_DEFAULT_MAX_FRAME, 0),
+                                        (len(long), IPC_DEFAULT_MAX_FRAME, 8)])
+        # A limit the caller raised keeps 0.9.0's refusal; a library without
+        # the feature gets nothing.
+        with self.assertRaises(FrameError) as caught:
+            FrameTransport(native, "endpoint", max_frame=IPC_DEFAULT_MAX_FRAME + 1).exchange_frame(long + b"x")
+        self.assertEqual((caught.exception.status, caught.exception.transferred), (INVALID_ARGUMENT, 0))
+        native.features = 4
+        with self.assertRaises(FrameError) as caught:
+            FrameTransport(native, "endpoint").exchange_frame(long)
+        self.assertEqual((caught.exception.status, caught.exception.transferred), (TOO_LARGE, 0))
+        self.assertEqual(len(native.calls), 3)
 
     def test_native_failure_preserves_payload_count_and_releases_reply_once(self):
         class Partial:

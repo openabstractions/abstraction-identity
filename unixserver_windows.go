@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 // sioAFUnixGetPeerPID is SIO_AF_UNIX_GETPEERPID, _WSAIOR(IOC_VENDOR, 256)
@@ -54,12 +56,14 @@ func bindUnixServer(h Handle, opts *Options) (binder, *Peer, error) {
 		return nil, nil, fmt.Errorf("%w: pid %d could not be opened (%v)", ErrPeerGone, pid, err)
 	}
 	b := &unixServerWindowsBinding{socket: socket, proc: proc, pid: pid}
-	if b.started, err = processStartTime(proc); err != nil {
+	created, err := creation.Of(proc)
+	b.started = created.Wall
+	if err != nil {
 		//unchecked: best-effort handle release on an error path that already returns the processStartTime failure
 		b.release()
 		return nil, nil, fmt.Errorf("%w: the server's start time could not be read: %v", ErrNoBinding, err)
 	}
-	if connectedAt := opts.connectedAt(); b.started.After(connectedAt) {
+	if connectedAt := opts.connectedAt(); created.AfterConnection(connectedAt) {
 		//unchecked: best-effort handle release on an error path that already returns the start-time mismatch
 		b.release()
 		return nil, nil, fmt.Errorf("%w: pid %d belongs to a process created at %s, after this connection existed at %s",

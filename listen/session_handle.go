@@ -73,7 +73,7 @@ func (c FrameClient) OpenSession(ctx context.Context) (*FrameSession, error) {
 	}
 	//unchecked: best-effort close after the session owner cancels.
 	end := context.AfterFunc(ctx, func() { conn.closeFrom(ctx) })
-	return &FrameSession{conn: conn, lifetime: ctx, timeout: c.Timeout, limit: frameLimit(c.MaxFrame), request: c.requestLimit(conn.capabilities), stop: end, calls: make(chan struct{}, 1)}, nil
+	return &FrameSession{conn: conn, lifetime: ctx, timeout: c.Timeout, limit: frameLimit(c.MaxFrame), request: c.requestLimit(), stop: end, calls: make(chan struct{}, 1)}, nil
 }
 
 // RetainParkedServerProcess takes an independent pin from this verified
@@ -155,7 +155,7 @@ func (s *FrameSession) exchangeFrameContext(parent context.Context, frame []byte
 	defer s.endCall()
 	if timed != nil {
 		var err error
-		frame, err = timedFrame(ctx, frame, timed, s.conn.capabilities, timedLimit(frame, s.request, s.conn.capabilities))
+		frame, err = timedFrame(ctx, frame, timed, s.conn.capabilities, s.request)
 		if err != nil {
 			return nil, err
 		}

@@ -65,6 +65,21 @@ struct oa_xpc_request {
   struct oa_xpc_request *next;
   struct oa_xpc_request *active_next;
   struct oa_xpc_listener *listener;
+  /* Go's reference and, for a request in parts, its session peer's. */
+  atomic_uint refs;
+  /* A request in parts (ipc IPC-S13). part_mutex guards message and the
+     fields below. The message awaiting an answer carries the part on offer;
+     its answer "continue" goes when the reader asks for the next part, so
+     the sender has one part in flight. */
+  uint8_t continued;
+  pthread_mutex_t part_mutex;
+  pthread_cond_t part_ready;
+  const uint8_t *part;
+  size_t part_length, part_read;
+  uint8_t part_offered, part_final, awaiting, request_done;
+  /* An answer given while no message awaited one: the request's next
+     message receives it. */
+  xpc_object_t deferred;
 };
 typedef struct oa_xpc_tracked_connection {
   xpc_connection_t connection;
@@ -89,6 +104,11 @@ struct oa_xpc_listener {
   uint8_t anonymous;
   atomic_int bound_pid;
   uint32_t bound_euid;
+  /* The capability word of the session hello (ipc IPC-S6), answered in the
+     bootstrap reply; zero answers none. parts says the listener takes
+     requests in parts (IPC-S13). */
+  _Atomic uint64_t capabilities;
+  atomic_uchar parts;
 };
 struct oa_xpc_client {
   xpc_connection_t bootstrap, session;
@@ -102,6 +122,8 @@ struct oa_xpc_client {
      later reply must come from that pid (ID-M8). Zero until then. */
   atomic_int pinned_pid;
   size_t max_reply;
+  /* The bootstrap reply's capabilities, zero when it names none. */
+  uint64_t capabilities;
   atomic_uchar closed;
   oa_xpc_waits *waits;
   uint8_t bootstrap_watched, session_watched;
@@ -139,6 +161,8 @@ const char *oa_xpc_error_text(oa_xpc_status s) {
     return "caller proof unmet";
   case OA_XPC_OCCURRENCE_ENDED:
     return "captured process occurrence ended";
+  case OA_XPC_TOO_LARGE:
+    return "request too large";
   default:
     return "system error";
   }
@@ -310,6 +334,47 @@ static const char *program_refusal(SecCodeRef code, CFDictionaryRef info,
     return "the code allows dyld environment variables";
   return NULL;
 }
+/* The running process's own cdhash, when its own code proves a program
+   under ID-M6. Otherwise why names the failed step. */
+int oa_xpc_self_cdhash(char *out, size_t size, char *why, size_t whysize) {
+  out[0] = 0;
+  why[0] = 0;
+  SecCodeRef code = NULL;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &code) != errSecSuccess || !code) {
+    snprintf(why, whysize, "the running code could not be read");
+    return 0;
+  }
+  if (SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL) != errSecSuccess) {
+    CFRelease(code);
+    snprintf(why, whysize, "the running code is not valid");
+    return 0;
+  }
+  CFDictionaryRef info = NULL;
+  if (SecCodeCopySigningInformation(code,
+                                    kSecCSSigningInformation |
+                                        kSecCSDynamicInformation,
+                                    &info) != errSecSuccess ||
+      !info) {
+    CFRelease(code);
+    snprintf(why, whysize, "the running code's signature could not be read");
+    return 0;
+  }
+  char path[PATH_MAX];
+  copy_url(CFDictionaryGetValue(info, kSecCodeInfoMainExecutable), path,
+           sizeof(path));
+  const char *refusal = program_refusal(code, info, path);
+  if (refusal) {
+    snprintf(why, whysize, "%s", refusal);
+  } else {
+    copy_hex(CFDictionaryGetValue(info, kSecCodeInfoUnique), out, size);
+    if (!out[0])
+      snprintf(why, whysize, "the running code carries no cdhash");
+  }
+  CFRelease(info);
+  CFRelease(code);
+  return out[0] != 0;
+}
+
 static oa_xpc_status identify(xpc_object_t message,
                               xpc_connection_t handler_peer,
                               oa_xpc_request *r) {
@@ -381,14 +446,30 @@ static oa_xpc_status identify(xpc_object_t message,
   return r->identity.connection_path_matches_message ? OA_XPC_OK
                                                      : OA_XPC_UNTRUSTED;
 }
+/* why, when not NULL, receives the condition that failed. */
 static oa_xpc_status validate_expected(xpc_object_t message, const char *path,
-                                       uint32_t euid, int32_t *pid) {
+                                       uint32_t euid, int32_t *pid,
+                                       char *why, size_t why_len) {
   oa_xpc_request proof = {0};
   oa_xpc_status status = identify(message, NULL, &proof);
-  if (status == OA_XPC_OK &&
-      (!proof.identity.program_code || proof.identity.connection_euid != euid ||
-       strcmp(proof.path, path) != 0))
+  const char *failed = NULL;
+  int other_file = 0;
+  if (status != OA_XPC_OK)
+    failed = "the server's code could not be read";
+  else if (!proof.identity.program_code)
+    failed = proof.refusal;
+  else if (proof.identity.connection_euid != euid)
+    failed = "the server runs under another account";
+  else if ((other_file = strcmp(proof.path, path) != 0))
+    failed = "the server's program is another file";
+  if (failed && status == OA_XPC_OK)
     status = OA_XPC_UNTRUSTED;
+  if (failed && why && why_len) {
+    if (other_file)
+      snprintf(why, why_len, "%s: expected %s, proved %s", failed, path, proof.path);
+    else
+      snprintf(why, why_len, "%s", failed);
+  }
   if (status == OA_XPC_OK && pid)
     *pid = proof.identity.connection_pid;
   if (proof.message)
@@ -618,8 +699,29 @@ static void close_untracked_session(oa_xpc_session_state *state) {
   }
 }
 
+static void request_unref(oa_xpc_request *r);
+/* A request token: 16 lowercase hexadecimal characters, fresh per call. */
+static int valid_request_token(const char *token) {
+  if (!token || strlen(token) != 16)
+    return 0;
+  for (size_t i = 0; i < 16; ++i)
+    if (!((token[i] >= 'a' && token[i] <= 'f') ||
+          (token[i] >= '0' && token[i] <= '9')))
+      return 0;
+  return 1;
+}
+static int offer_part(oa_xpc_request *r, xpc_object_t event,
+                      const void *bytes, size_t length, int final);
 static void session_peer(oa_xpc_session_state *state, xpc_connection_t peer) {
   __block uint8_t finished = 0;
+  /* The request whose parts are arriving on this connection, with the
+     peer's reference, and the token its sender put on each of its
+     messages. */
+  __block oa_xpc_request *open_parts = NULL;
+  /* In a struct: a block cannot refer to an array. */
+  __block struct {
+    char text[17];
+  } open_token = {{0}};
   int same = xpc_connection_get_pid(peer) == state->bootstrap_pid &&
              xpc_connection_get_euid(peer) == state->bootstrap_euid;
   if (!track_connection(state->listener, peer)) {
@@ -634,6 +736,11 @@ static void session_peer(oa_xpc_session_state *state, xpc_connection_t peer) {
         return;
       finished = 1;
       cancel_peer_requests(state->listener, peer);
+      if (open_parts) {
+        oa_xpc_request_cancel(open_parts);
+        request_unref(open_parts);
+        open_parts = NULL;
+      }
       xpc_connection_set_event_handler(peer, ^(xpc_object_t ignored) {
         (void)ignored;
       });
@@ -650,9 +757,36 @@ static void session_peer(oa_xpc_session_state *state, xpc_connection_t peer) {
     const char *got = xpc_dictionary_get_string(event, "generation");
     size_t length = 0;
     const void *bytes = xpc_dictionary_get_data(event, "frame", &length);
+    int part = xpc_dictionary_get_bool(event, "part");
     if (!got || strcmp(got, state->generation) || !bytes ||
-        length > state->listener->max_frame) {
+        length > state->listener->max_frame ||
+        (part && !atomic_load(&state->listener->parts))) {
       send_refusal(event, peer, state->generation);
+      if (open_parts) {
+        oa_xpc_request_cancel(open_parts);
+        request_unref(open_parts);
+        open_parts = NULL;
+      }
+      return;
+    }
+    const char *token = xpc_dictionary_get_string(event, "request");
+    if (open_parts && (!token || strcmp(token, open_token.text))) {
+      /* A message of another call while a request in parts is open: it
+         neither ends nor joins that request. */
+      send_refusal(event, peer, state->generation);
+      return;
+    }
+    if (!open_parts && part && !valid_request_token(token)) {
+      send_refusal(event, peer, state->generation);
+      return;
+    }
+    if (open_parts) {
+      /* The next part, or the ending message, of the request in parts. */
+      oa_xpc_request *r = open_parts;
+      if (!offer_part(r, event, bytes, length, !part) || !part) {
+        request_unref(r);
+        open_parts = NULL;
+      }
       return;
     }
     oa_xpc_request *r = calloc(1, sizeof(*r));
@@ -661,25 +795,43 @@ static void session_peer(oa_xpc_session_state *state, xpc_connection_t peer) {
       return;
     }
     r->done = dispatch_semaphore_create(0);
+    atomic_init(&r->refs, 1);
     if (identify(event, peer, r) != OA_XPC_OK ||
         strcmp(r->cdhash, state->cdhash)) {
       oa_xpc_request_free(r);
       send_refusal(event, peer, state->generation);
       return;
     }
-    r->bytes = malloc(length ? length : 1);
-    if (!r->bytes) {
-      oa_xpc_request_free(r);
-      return;
+    if (part) {
+      /* The first part: the request reaches the handler now, and its bytes
+         stay in the message until the handler reads them. */
+      r->continued = 1;
+      pthread_mutex_init(&r->part_mutex, NULL);
+      pthread_cond_init(&r->part_ready, NULL);
+      r->part = bytes;
+      r->part_length = length;
+      r->part_offered = r->awaiting = 1;
+    } else {
+      r->bytes = malloc(length ? length : 1);
+      if (!r->bytes) {
+        oa_xpc_request_free(r);
+        return;
+      }
+      memcpy(r->bytes, bytes, length);
+      r->length = length;
+      r->one_way = xpc_dictionary_get_bool(event, "one_way");
     }
-    memcpy(r->bytes, bytes, length);
-    r->length = length;
-    r->one_way = xpc_dictionary_get_bool(event, "one_way");
     snprintf(r->generation, sizeof(r->generation), "%s", state->generation);
     if (!enqueue(state->listener, r)) {
       atomic_store(&r->replied, 1);
       send_busy(event, peer, state->generation);
       oa_xpc_request_free(r);
+      return;
+    }
+    if (part) {
+      atomic_fetch_add(&r->refs, 1);
+      open_parts = r;
+      snprintf(open_token.text, sizeof(open_token.text), "%s", token);
     }
   });
   xpc_connection_activate(peer);
@@ -985,6 +1137,9 @@ static void bootstrap_peer(oa_xpc_listener *l, xpc_connection_t peer) {
     xpc_dictionary_set_string(reply, "challenge", challenge);
     xpc_dictionary_set_string(reply, "generation", state->generation);
     xpc_dictionary_set_value(reply, "endpoint", endpoint);
+    uint64_t capabilities = atomic_load(&l->capabilities);
+    if (capabilities)
+      xpc_dictionary_set_uint64(reply, "capabilities", capabilities);
     xpc_connection_send_message(peer, reply);
     xpc_release(reply);
     xpc_release(endpoint);
@@ -1235,19 +1390,62 @@ void oa_xpc_process_free(oa_xpc_process *p) {
     free(p);
   }
 }
+/* The message a reply answers, retained, or NULL when none awaits one. A
+   request in parts answers its awaiting message once. */
+/* The answer to r, to be filled and passed to send_answer: a reply to its
+   message, or for a request in parts a dictionary of the answer's fields
+   (*fields set), which send_answer gives to the message awaiting one or, when
+   none awaits, to the request's next message. */
+static xpc_object_t reply_to(oa_xpc_request *r, int *fields) {
+  *fields = r->continued;
+  if (r->continued)
+    return xpc_dictionary_create(NULL, NULL, 0);
+  return r->message ? xpc_dictionary_create_reply(r->message) : NULL;
+}
+static xpc_object_t answer_from(xpc_object_t message, xpc_object_t fields) {
+  xpc_object_t q = xpc_dictionary_create_reply(message);
+  if (q)
+    xpc_dictionary_apply(fields, ^bool(const char *key, xpc_object_t value) {
+      xpc_dictionary_set_value(q, key, value);
+      return true;
+    });
+  return q;
+}
+static void send_answer(oa_xpc_request *r, xpc_object_t q, int fields) {
+  if (fields) {
+    xpc_object_t m = NULL;
+    pthread_mutex_lock(&r->part_mutex);
+    if (r->awaiting && r->message) {
+      m = xpc_retain(r->message);
+      r->awaiting = 0;
+    } else if (!r->deferred) {
+      r->deferred = xpc_retain(q);
+    }
+    pthread_mutex_unlock(&r->part_mutex);
+    xpc_object_t fields_object = q;
+    q = m ? answer_from(m, fields_object) : NULL;
+    if (m)
+      xpc_release(m);
+    xpc_release(fields_object);
+    if (!q)
+      return;
+  }
+  xpc_connection_send_message(r->remote, q);
+  xpc_release(q);
+}
 oa_xpc_status oa_xpc_request_reply(oa_xpc_request *r, const void *b, size_t n) {
   if (!r || (!b && n) || atomic_load(&r->closed) ||
       atomic_exchange(&r->replied, 1))
     return OA_XPC_INVALID_ARGUMENT;
-  xpc_object_t q = xpc_dictionary_create_reply(r->message);
+  int fields;
+  xpc_object_t q = reply_to(r, &fields);
   if (!q)
     return OA_XPC_CLOSED;
   xpc_dictionary_set_string(q, "status", "ok");
   if (!r->one_way)
     xpc_dictionary_set_data(q, "frame", b, n);
   xpc_dictionary_set_string(q, "generation", r->generation);
-  xpc_connection_send_message(r->remote, q);
-  xpc_release(q);
+  send_answer(r, q, fields);
   dispatch_semaphore_signal(r->done);
   return OA_XPC_OK;
 }
@@ -1259,7 +1457,8 @@ oa_xpc_status oa_xpc_request_refuse_unmet_proof(oa_xpc_request *r,
     return OA_XPC_INVALID_ARGUMENT;
   if (atomic_load(&r->closed) || atomic_exchange(&r->replied, 1))
     return OA_XPC_CLOSED;
-  xpc_object_t q = xpc_dictionary_create_reply(r->message);
+  int fields;
+  xpc_object_t q = reply_to(r, &fields);
   if (!q)
     return OA_XPC_CLOSED;
   xpc_dictionary_set_string(q, "status", "refused");
@@ -1267,8 +1466,7 @@ oa_xpc_status oa_xpc_request_refuse_unmet_proof(oa_xpc_request *r,
   xpc_dictionary_set_uint64(q, "proof_attribute", attribute);
   xpc_dictionary_set_uint64(q, "proof_required", required);
   xpc_dictionary_set_string(q, "generation", r->generation);
-  xpc_connection_send_message(r->remote, q);
-  xpc_release(q);
+  send_answer(r, q, fields);
   dispatch_semaphore_signal(r->done);
   return OA_XPC_OK;
 }
@@ -1284,13 +1482,18 @@ uint8_t oa_xpc_request_active(oa_xpc_request *r) {
 void oa_xpc_request_cancel(oa_xpc_request *r) {
   if (!r || atomic_exchange(&r->closed, 1))
     return;
-  if (!atomic_exchange(&r->replied, 1) && r->message && r->remote) {
-    xpc_object_t q = xpc_dictionary_create_reply(r->message);
+  if (r->continued) {
+    pthread_mutex_lock(&r->part_mutex);
+    pthread_cond_broadcast(&r->part_ready);
+    pthread_mutex_unlock(&r->part_mutex);
+  }
+  if (!atomic_exchange(&r->replied, 1) && r->remote) {
+    int fields;
+    xpc_object_t q = reply_to(r, &fields);
     if (q) {
       xpc_dictionary_set_string(q, "status", r->one_way ? "ok" : "closed");
       xpc_dictionary_set_string(q, "generation", r->generation);
-      xpc_connection_send_message(r->remote, q);
-      xpc_release(q);
+      send_answer(r, q, fields);
     }
   }
   dispatch_semaphore_signal(r->done);
@@ -1314,6 +1517,17 @@ void oa_xpc_request_free(oa_xpc_request *r) {
     pthread_mutex_unlock(&l->mutex);
     listener_release(l);
   }
+  request_unref(r);
+}
+static void request_unref(oa_xpc_request *r) {
+  if (atomic_fetch_sub(&r->refs, 1) != 1)
+    return;
+  if (r->continued) {
+    pthread_cond_destroy(&r->part_ready);
+    pthread_mutex_destroy(&r->part_mutex);
+  }
+  if (r->deferred)
+    xpc_release(r->deferred);
   if (r->message)
     xpc_release(r->message);
   if (r->remote)
@@ -1323,6 +1537,135 @@ void oa_xpc_request_free(oa_xpc_request *r) {
   dispatch_release(r->done);
 #endif
   free(r);
+}
+
+/* Puts the next part, or the ending message when final, before the request's
+   reader. Returns 0 when the request takes no more: the message is then
+   answered closed, or refused when it broke the order. */
+static int offer_part(oa_xpc_request *r, xpc_object_t event,
+                      const void *bytes, size_t length, int final) {
+  pthread_mutex_lock(&r->part_mutex);
+  xpc_object_t deferred = r->deferred;
+  r->deferred = NULL;
+  if (deferred) {
+    /* The handler answered while no message awaited it: this message
+       receives the answer, and the request takes no more. */
+    pthread_mutex_unlock(&r->part_mutex);
+    xpc_object_t q = answer_from(event, deferred);
+    xpc_release(deferred);
+    if (q) {
+      xpc_connection_send_message(r->remote, q);
+      xpc_release(q);
+    }
+    return 0;
+  }
+  int ok = !atomic_load(&r->closed) && !r->part_offered && !r->request_done;
+  if (ok) {
+    if (r->message)
+      xpc_release(r->message);
+    r->message = xpc_retain(event);
+    r->part = bytes;
+    r->part_length = length;
+    r->part_read = 0;
+    r->part_offered = r->awaiting = 1;
+    r->part_final = (uint8_t)final;
+    if (final)
+      r->one_way = xpc_dictionary_get_bool(event, "one_way");
+    pthread_cond_broadcast(&r->part_ready);
+  }
+  int broke = !ok && !atomic_load(&r->closed);
+  pthread_mutex_unlock(&r->part_mutex);
+  if (!ok) {
+    xpc_object_t q = xpc_dictionary_create_reply(event);
+    if (q) {
+      xpc_dictionary_set_string(q, "status", broke ? "refused" : "closed");
+      xpc_dictionary_set_string(q, "generation", r->generation);
+      xpc_connection_send_message(r->remote, q);
+      xpc_release(q);
+    }
+    if (broke)
+      oa_xpc_request_cancel(r);
+  }
+  return ok;
+}
+uint8_t oa_xpc_request_continued(oa_xpc_request *r) {
+  return r && r->continued;
+}
+oa_xpc_status oa_xpc_request_read(oa_xpc_request *r, void *buffer,
+                                  size_t capacity, uint64_t deadline,
+                                  size_t *read, uint8_t *end) {
+  if (!r || !r->continued || !read || !end || (!buffer && capacity))
+    return OA_XPC_INVALID_ARGUMENT;
+  *read = 0;
+  *end = 0;
+  pthread_mutex_lock(&r->part_mutex);
+  for (;;) {
+    if (r->request_done) {
+      *end = 1;
+      break;
+    }
+    if (atomic_load(&r->closed)) {
+      pthread_mutex_unlock(&r->part_mutex);
+      return OA_XPC_CLOSED;
+    }
+    if (r->part_offered && r->part_read < r->part_length) {
+      size_t n = r->part_length - r->part_read;
+      if (n > capacity)
+        n = capacity;
+      memcpy(buffer, r->part + r->part_read, n);
+      r->part_read += n;
+      *read = n;
+      break;
+    }
+    if (r->part_offered && r->part_final) {
+      r->request_done = 1;
+      continue;
+    }
+    if (r->part_offered && r->awaiting) {
+      /* The part is read: its answer asks the sender for the next. */
+      xpc_object_t q = xpc_dictionary_create_reply(r->message);
+      r->awaiting = 0;
+      if (q) {
+        xpc_dictionary_set_string(q, "status", "continue");
+        xpc_dictionary_set_string(q, "generation", r->generation);
+        xpc_connection_send_message(r->remote, q);
+        xpc_release(q);
+      }
+    }
+    r->part_offered = 0;
+    uint64_t now = oa_xpc_now_ns();
+    if (deadline && now >= deadline) {
+      pthread_mutex_unlock(&r->part_mutex);
+      return OA_XPC_TIMEOUT;
+    }
+    cond_deadline_wait(&r->part_ready, &r->part_mutex, deadline);
+  }
+  pthread_mutex_unlock(&r->part_mutex);
+  return OA_XPC_OK;
+}
+oa_xpc_status oa_xpc_request_refuse_too_large(oa_xpc_request *r) {
+  if (!r)
+    return OA_XPC_INVALID_ARGUMENT;
+  if (atomic_load(&r->closed) || atomic_exchange(&r->replied, 1))
+    return OA_XPC_CLOSED;
+  int fields;
+  xpc_object_t q = reply_to(r, &fields);
+  if (!q)
+    return OA_XPC_CLOSED;
+  xpc_dictionary_set_string(q, "status", "refused");
+  xpc_dictionary_set_string(q, "reason", "too_large");
+  xpc_dictionary_set_string(q, "generation", r->generation);
+  send_answer(r, q, fields);
+  dispatch_semaphore_signal(r->done);
+  return OA_XPC_OK;
+}
+void oa_xpc_listener_answer_capabilities(oa_xpc_listener *l,
+                                         uint64_t capabilities,
+                                         uint8_t parts) {
+  if (!l)
+    return;
+  atomic_store(&l->capabilities, capabilities);
+  atomic_store(&l->parts, parts ? 1 : 0);
 }
 
 /* Client implementation follows the same content-free bootstrap protocol. */
@@ -1494,9 +1837,10 @@ static char *static_requirement(const char *path) {
   return out;
 }
 static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
-                                  const char *program, uint32_t euid,
-                                  size_t max, uint64_t d, oa_xpc_cancel *k,
-                                  oa_xpc_client **out);
+                                  const char *program, const char *publisher,
+                                  uint32_t euid, size_t max, uint64_t d,
+                                  oa_xpc_cancel *k, oa_xpc_client **out,
+                                  char *why, size_t why_len);
 static oa_xpc_status set_requirement(xpc_connection_t c, const char *r) {
   if (__builtin_available(macOS 12.0, *))
     return xpc_connection_set_peer_code_signing_requirement(c, r) == 0
@@ -1506,16 +1850,45 @@ static oa_xpc_status set_requirement(xpc_connection_t c, const char *r) {
 }
 oa_xpc_status oa_xpc_client_open(const char *service, const char *program,
                                  uint32_t euid, size_t max, uint64_t d,
-                                 oa_xpc_cancel *k, oa_xpc_client **out) {
+                                 oa_xpc_cancel *k, oa_xpc_client **out,
+                                 char *why, size_t why_len) {
   if (!valid_service_name(service) || !program || !*program || !out)
     return OA_XPC_INVALID_ARGUMENT;
-  return client_start(service, NULL, program, euid, max, d, k, out);
+  return client_start(service, NULL, program, NULL, euid, max, d, k, out, why,
+                      why_len);
+}
+oa_xpc_status oa_xpc_client_open_requiring(const char *service,
+                                           const char *program,
+                                           const char *publisher, uint32_t euid,
+                                           size_t max, uint64_t d,
+                                           oa_xpc_cancel *k,
+                                           oa_xpc_client **out, char *why,
+                                           size_t why_len) {
+  if (!valid_service_name(service) || !program || !*program || !publisher ||
+      !*publisher || !out)
+    return OA_XPC_INVALID_ARGUMENT;
+  return client_start(service, NULL, program, publisher, euid, max, d, k, out,
+                      why, why_len);
+}
+/* The designated requirement of the file at path, joined with publisher
+   when one is given. */
+static char *joined_requirement(const char *path, const char *publisher) {
+  char *designated = static_requirement(path);
+  if (!designated || !publisher)
+    return designated;
+  size_t n = strlen(designated) + strlen(publisher) + 16;
+  char *out = malloc(n);
+  if (out)
+    snprintf(out, n, "(%s) and (%s)", designated, publisher);
+  free(designated);
+  return out;
 }
 /* One client bootstrap for a Mach service name or a handed-off endpoint. */
 static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
-                                  const char *program, uint32_t euid,
-                                  size_t max, uint64_t d, oa_xpc_cancel *k,
-                                  oa_xpc_client **out) {
+                                  const char *program, const char *publisher,
+                                  uint32_t euid, size_t max, uint64_t d,
+                                  oa_xpc_cancel *k, oa_xpc_client **out,
+                                  char *why, size_t why_len) {
   char resolved[PATH_MAX];
   if (!realpath(program, resolved))
     return OA_XPC_UNTRUSTED;
@@ -1525,7 +1898,7 @@ static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
   c->expected_path = strdup(resolved);
   c->expected_euid = euid;
   c->max_reply = max;
-  c->requirement = static_requirement(resolved);
+  c->requirement = joined_requirement(resolved, publisher);
   c->waits = waits_create();
   c->queue = dispatch_queue_create("org.openabstractions.xpc.client",
                                    DISPATCH_QUEUE_SERIAL);
@@ -1565,7 +1938,7 @@ static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
     return st;
   }
   if (validate_expected(reply, c->expected_path, c->expected_euid,
-                        &c->server_pid) != OA_XPC_OK) {
+                        &c->server_pid, why, why_len) != OA_XPC_OK) {
     xpc_release(reply);
     oa_xpc_client_free(c);
     return OA_XPC_UNTRUSTED;
@@ -1584,6 +1957,9 @@ static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
   }
   c->generation = strdup(gen);
   c->session = xpc_connection_create_from_endpoint(endpoint);
+  xpc_object_t capabilities = xpc_dictionary_get_value(reply, "capabilities");
+  if (capabilities && xpc_get_type(capabilities) == XPC_TYPE_UINT64)
+    c->capabilities = xpc_uint64_get_value(capabilities);
   xpc_release(reply);
   if (!c->generation || !c->session) {
     oa_xpc_client_free(c);
@@ -1600,37 +1976,17 @@ static oa_xpc_status client_start(const char *service, xpc_endpoint_t handed,
   *out = c;
   return OA_XPC_OK;
 }
-oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
-                                 uint8_t one, uint64_t d, oa_xpc_cancel *k,
-                                 size_t *sent, void **reply, size_t *rn,
-                                 uint8_t *proof_attribute,
-                                 uint8_t *proof_required) {
-  if (!c || (!b && n) || !sent || !reply || !rn)
-    return OA_XPC_INVALID_ARGUMENT;
-  *sent = 0;
-  *reply = NULL;
-  *rn = 0;
-  if (proof_attribute)
-    *proof_attribute = 0;
-  if (proof_required)
-    *proof_required = 0;
-  if (atomic_load(&c->closed))
-    return OA_XPC_CLOSED;
-  xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
-  xpc_dictionary_set_string(m, "generation", c->generation);
-  xpc_dictionary_set_data(m, "frame", b, n);
-  xpc_dictionary_set_bool(m, "one_way", one != 0);
-  oa_xpc_status st;
-  uint8_t did_send = 0;
-  xpc_object_t r = send_wait(c->session, m, d, k, c->waits, &st, &did_send);
-  if (did_send)
-    *sent = n;
-  xpc_release(m);
-  if (!r)
-    return st;
+/* Reads one answer of the session and releases it. A part's answer is
+   "continue", which sets *continued; any other answer is the call's own: "ok"
+   with its frame, a refusal or "closed". */
+static oa_xpc_status client_answer(oa_xpc_client *c, xpc_object_t r, uint8_t one,
+                                   int part, int *continued, void **reply,
+                                   size_t *rn, uint8_t *proof_attribute,
+                                   uint8_t *proof_required) {
   int32_t reply_pid = 0;
   int32_t pinned = atomic_load(&c->pinned_pid);
-  if (validate_expected(r, c->expected_path, c->expected_euid, &reply_pid) !=
+  if (validate_expected(r, c->expected_path, c->expected_euid, &reply_pid,
+                        NULL, 0) !=
           OA_XPC_OK ||
       (pinned && reply_pid != pinned)) {
     xpc_release(r);
@@ -1659,8 +2015,9 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
       xpc_release(r);
       return OA_XPC_CALLER_PROOF_UNMET;
     }
+    int too_large = reason && strcmp(reason, "too_large") == 0;
     xpc_release(r);
-    return OA_XPC_UNTRUSTED;
+    return too_large ? OA_XPC_TOO_LARGE : OA_XPC_UNTRUSTED;
   }
   if (status && strcmp(status, "busy") == 0) {
     xpc_release(r);
@@ -1670,6 +2027,13 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
     xpc_release(r);
     return OA_XPC_CLOSED;
   }
+  if (part && status && strcmp(status, "continue") == 0) {
+    int taken = reply_generation && strcmp(reply_generation, c->generation) == 0 &&
+                !xpc_dictionary_get_value(r, "frame");
+    xpc_release(r);
+    *continued = taken;
+    return taken ? OA_XPC_OK : OA_XPC_PROTOCOL;
+  }
   if (!status || strcmp(status, "ok") || !reply_generation ||
       strcmp(reply_generation, c->generation)) {
     xpc_release(r);
@@ -1678,12 +2042,8 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
   size_t len = 0;
   const void *p = xpc_dictionary_get_data(r, "frame", &len);
   if (one) {
-    if (p) {
-      xpc_release(r);
-      return OA_XPC_PROTOCOL;
-    }
     xpc_release(r);
-    return OA_XPC_OK;
+    return p ? OA_XPC_PROTOCOL : OA_XPC_OK;
   }
   if (!p || len > c->max_reply) {
     xpc_release(r);
@@ -1699,6 +2059,124 @@ oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
   *reply = copy;
   *rn = len;
   return OA_XPC_OK;
+}
+/* Sends one message of a call and reads its answer: the ordinary call
+   message, or with token a request in parts' part or ending message
+   (IPC-S13). A part answered with the call's own answer sets *answered. */
+static oa_xpc_status client_message(oa_xpc_client *c, const char *token,
+                                    int part, const void *b, size_t n,
+                                    uint8_t one, uint64_t d, oa_xpc_cancel *k,
+                                    size_t *sent, uint8_t *answered,
+                                    void **reply, size_t *rn,
+                                    uint8_t *proof_attribute,
+                                    uint8_t *proof_required) {
+  if (!c || (!b && n) || !sent || !reply || !rn)
+    return OA_XPC_INVALID_ARGUMENT;
+  *sent = 0;
+  *reply = NULL;
+  *rn = 0;
+  if (answered)
+    *answered = 0;
+  if (proof_attribute)
+    *proof_attribute = 0;
+  if (proof_required)
+    *proof_required = 0;
+  if (atomic_load(&c->closed))
+    return OA_XPC_CLOSED;
+  xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_string(m, "generation", c->generation);
+  xpc_dictionary_set_data(m, "frame", b, n);
+  if (part)
+    xpc_dictionary_set_bool(m, "part", 1);
+  else
+    xpc_dictionary_set_bool(m, "one_way", one != 0);
+  if (token)
+    xpc_dictionary_set_string(m, "request", token);
+  oa_xpc_status st;
+  uint8_t did_send = 0;
+  xpc_object_t r = send_wait(c->session, m, d, k, c->waits, &st, &did_send);
+  if (did_send)
+    *sent = n;
+  xpc_release(m);
+  if (!r)
+    return st;
+  int continued = 0;
+  st = client_answer(c, r, one, part, &continued, reply, rn, proof_attribute,
+                     proof_required);
+  if (part && !continued && answered)
+    *answered = 1;
+  return st;
+}
+oa_xpc_status oa_xpc_client_call(oa_xpc_client *c, const void *b, size_t n,
+                                 uint8_t one, uint64_t d, oa_xpc_cancel *k,
+                                 size_t *sent, void **reply, size_t *rn,
+                                 uint8_t *proof_attribute,
+                                 uint8_t *proof_required) {
+  return client_message(c, NULL, 0, b, n, one, d, k, sent, NULL, reply, rn,
+                        proof_attribute, proof_required);
+}
+uint64_t oa_xpc_client_capabilities(oa_xpc_client *c) {
+  return c ? c->capabilities : 0;
+}
+void oa_xpc_request_token(char token[17]) {
+  snprintf(token, 17, "%08x%08x", arc4random(), arc4random());
+}
+oa_xpc_status oa_xpc_client_send_part(oa_xpc_client *c, const char *token,
+                                      const void *b, size_t n, uint8_t one,
+                                      uint64_t d, oa_xpc_cancel *k,
+                                      uint8_t *answered, void **reply,
+                                      size_t *rn, uint8_t *proof_attribute,
+                                      uint8_t *proof_required) {
+  size_t sent = 0;
+  if (!token || !answered)
+    return OA_XPC_INVALID_ARGUMENT;
+  oa_xpc_status st = client_message(c, token, 1, b, n, one, d, k, &sent,
+                                    answered, reply, rn, proof_attribute,
+                                    proof_required);
+  /* A sender that stops cancels its session: the handler takes nothing of
+     the request (IPC-S13). */
+  if (st != OA_XPC_OK)
+    oa_xpc_client_close(c);
+  return st;
+}
+oa_xpc_status oa_xpc_client_end_parts(oa_xpc_client *c, const char *token,
+                                      const void *b, size_t n, uint8_t one,
+                                      uint64_t d, oa_xpc_cancel *k,
+                                      size_t *sent, void **reply, size_t *rn,
+                                      uint8_t *proof_attribute,
+                                      uint8_t *proof_required) {
+  if (!token)
+    return OA_XPC_INVALID_ARGUMENT;
+  return client_message(c, token, 0, b, n, one, d, k, sent, NULL, reply, rn,
+                        proof_attribute, proof_required);
+}
+oa_xpc_status oa_xpc_client_call_parts(oa_xpc_client *c, const void *b,
+                                       size_t n, size_t part, uint8_t one,
+                                       uint64_t d, oa_xpc_cancel *k,
+                                       size_t *sent, void **reply, size_t *rn,
+                                       uint8_t *proof_attribute,
+                                       uint8_t *proof_required) {
+  if (!c || !b || !part || n <= part || !sent || !reply || !rn)
+    return OA_XPC_INVALID_ARGUMENT;
+  char token[17];
+  oa_xpc_request_token(token);
+  const unsigned char *at = b;
+  size_t left = n, last = 0;
+  *sent = 0;
+  for (; left > part; at += part, left -= part) {
+    uint8_t answered = 0;
+    oa_xpc_status st = oa_xpc_client_send_part(c, token, at, part, one, d, k,
+                                               &answered, reply, rn,
+                                               proof_attribute, proof_required);
+    if (st != OA_XPC_OK || answered)
+      return st;
+    *sent += part;
+  }
+  oa_xpc_status st = oa_xpc_client_end_parts(c, token, at, left, one, d, k,
+                                             &last, reply, rn, proof_attribute,
+                                             proof_required);
+  *sent += last;
+  return st;
 }
 int32_t oa_xpc_client_server_pid(oa_xpc_client *c) {
   return c ? c->server_pid : 0;
@@ -1817,7 +2295,8 @@ oa_xpc_status oa_xpc_listener_handoff(oa_xpc_listener *l, const char *service,
 oa_xpc_status oa_xpc_client_open_handoff(const char *id, const char *program,
                                          uint32_t euid, size_t max,
                                          uint64_t d, oa_xpc_cancel *k,
-                                         oa_xpc_client **out) {
+                                         oa_xpc_client **out, char *why,
+                                         size_t why_len) {
   if (!valid_handoff_id(id) || !program || !*program || !out)
     return OA_XPC_INVALID_ARGUMENT;
   char resolved[PATH_MAX];
@@ -1852,7 +2331,8 @@ oa_xpc_status oa_xpc_client_open_handoff(const char *id, const char *program,
   cancel_watch_cond(k, NULL, NULL);
   if (!endpoint)
     return st;
-  st = client_start(NULL, endpoint, program, euid, max, d, k, out);
+  st = client_start(NULL, endpoint, program, NULL, euid, max, d, k, out, why,
+                    why_len);
   xpc_release(endpoint);
   return st;
 }

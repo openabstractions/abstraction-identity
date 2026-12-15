@@ -11,6 +11,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Verbatim is path in the \\?\ form Win32 takes as written: the one form
+// that makes, opens and starts a name ending in a dot or a space.
+func Verbatim(path string) string { return `\\?\` + path }
+
 // ShortName returns the 8.3 spelling of an existing path, or an error when
 // the volume keeps no short names for it.
 func ShortName(path string) (string, error) {

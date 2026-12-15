@@ -58,6 +58,9 @@ type loopbackLinuxBinding struct {
 	pidfd          int
 	pid            int
 	exe            string
+	// file is the device and inode of the image the process ran at bind,
+	// when its path named that file; a recheck requires the same file.
+	file *linuxUnixImage
 	// table and scan read the socket table and the descriptor tables on
 	// recheck; nil reads them through socketRow and holders. Tests set them
 	// to inject a failed read.
@@ -295,7 +298,33 @@ func bindLoopback(client, server netip.AddrPort, opts *Options) (binder, *Peer, 
 	if startErr != nil {
 		return fail(fmt.Errorf("%w: pid %d start time could not be read: %v", ErrNoBinding, pid, startErr))
 	}
-	if connectedAt := opts.connectedAt(); started.After(connectedAt.Add(startTimeSlop)) {
+	// An image the kernel does not mark deleted is held as a Unix socket
+	// peer's is: the file at its path is the file the process runs, and the
+	// process-instance record keeps it through the pidfd, so its digest is
+	// read through the running process. A record that could not be made
+	// leaves the image unread.
+	var record *instance
+	recordUnread := false
+	if !deleted {
+		image, err := readLinuxUnixImage(read)
+		if err != nil {
+			return fail(fmt.Errorf("%w: /proc/%d/exe: %v", ErrPeerGone, pid, err))
+		}
+		if image.path != exe || image.checkPathOf(pid) != nil {
+			return fail(fmt.Errorf("%w: the captured image and its path in the service could not be matched", ErrNoBinding))
+		}
+		b.file = &image
+		first, entry, ok := firstImage(pidfd, pid, started.UnixNano(), exe)
+		switch {
+		case !ok:
+			recordUnread = true
+		case first != exe:
+			return fail(fmt.Errorf("%w: pid %d was first captured running %s and runs %s now", ErrNoBinding, pid, strconvQuote(first), strconvQuote(exe)))
+		default:
+			record = entry
+		}
+	}
+	if connectedAt := opts.connectedAt(); startedAfterConnection(read, started, connectedAt) {
 		return fail(fmt.Errorf("%w: pid %d started at %s, after this connection existed at %s", ErrPeerMoved, pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano)))
 	}
 	user := User{Kind: "posix", UID: row.uid, GID: -1}
@@ -316,6 +345,10 @@ func bindLoopback(client, server netip.AddrPort, opts *Options) (binder, *Peer, 
 		return fail(fmt.Errorf("%w: pid %d exited while it was being bound", ErrPeerGone, pid))
 	}
 	p := &Peer{Platform: "linux", Transport: TransportLoopback, ObservedAt: time.Now(), Code: unknown[Code]("code", whyNoCode)}
+	if record != nil {
+		p.image = record
+	}
+	p.imageUnread = recordUnread
 	p.User = attr("user", user, ProofKernel, "the uid /proc/net/tcp reports is the credential the kernel attached to the socket when it was created; the gid is the pinned holder's")
 	p.Process = attr("process", Process{PID: pid, StartTime: started}, ProofBound,
 		"the one same-uid process whose descriptor table holds the client socket, pinned with pidfd_open, scanned again and checked through the pin after the reads")
@@ -337,6 +370,9 @@ func bindLoopback(client, server netip.AddrPort, opts *Options) (binder, *Peer, 
 }
 
 func (b *loopbackLinuxBinding) recheck() error {
+	// pause separates two reads that wait for the kernel to finish a step of
+	// a closing or exiting client.
+	pause := func() { time.Sleep(time.Millisecond) }
 	// An unreadable table proves nothing about the peer and is refused.
 	row, found, err := b.socketRow()
 	if err != nil {
@@ -371,7 +407,7 @@ func (b *loopbackLinuxBinding) recheck() error {
 		if attempt+1 == emptyHolderAttempts {
 			break
 		}
-		time.Sleep(time.Millisecond)
+		pause()
 		if pids, err = b.holders(); err != nil {
 			return fmt.Errorf("%w: scanning /proc for the holder of %s: %v", ErrNoBinding, b.client, err)
 		}
@@ -379,7 +415,8 @@ func (b *loopbackLinuxBinding) recheck() error {
 	if len(pids) != 1 || pids[0] != b.pid {
 		return fmt.Errorf("%w: the client socket is now held by %v; it was held by pid %d alone when the connection was accepted", ErrPeerMoved, pids, b.pid)
 	}
-	exe, _, exeErr := b.processImage()
+	current, exeErr := b.processImage()
+	exe := current.path
 	// The scan and the image read named a number. The pidfd taken at accept
 	// still naming that number proves the number belonged to the pinned
 	// process through both reads.
@@ -401,7 +438,7 @@ func (b *loopbackLinuxBinding) recheck() error {
 	if exeErr != nil {
 		// Linux releases an exiting process's memory, and with it the image
 		// path, before it closes the files or signals the pidfd.
-		if exitingPeer(b.pid, b.alive) {
+		if exitingPeer(b.pid, b.alive, pause) {
 			return peerExited(b.pid, b.client.String())
 		}
 		// The process may have finished exiting, and been reaped, before its
@@ -414,6 +451,9 @@ func (b *loopbackLinuxBinding) recheck() error {
 	}
 	if exe != b.exe {
 		return fmt.Errorf("%w: pid %d was %s when this connection was accepted and is %s now", ErrPeerMoved, b.pid, strconvQuote(b.exe), strconvQuote(exe))
+	}
+	if b.file != nil && b.image == nil && (current.dev != b.file.dev || current.inode != b.file.inode) {
+		return fmt.Errorf("%w: pid %d runs another file at %s than when this connection was accepted", ErrPeerMoved, b.pid, strconvQuote(exe))
 	}
 	return nil
 }
@@ -468,11 +508,18 @@ func (b *loopbackLinuxBinding) finishedExiting() (bool, error) {
 	return true, fmt.Errorf("%w: the process pinned as pid %d has exited, and the client socket is still held", ErrPeerMoved, b.pid)
 }
 
-func (b *loopbackLinuxBinding) processImage() (string, bool, error) {
+// processImage reads the image path, and the device and inode of the file
+// the process runs when bind held one.
+func (b *loopbackLinuxBinding) processImage() (linuxUnixImage, error) {
 	if b.image != nil {
-		return b.image(b.pid)
+		path, deleted, err := b.image(b.pid)
+		return linuxUnixImage{path: path, deleted: deleted}, err
 	}
-	return processExe(b.pid)
+	if b.file == nil {
+		path, deleted, err := processExe(b.pid)
+		return linuxUnixImage{path: path, deleted: deleted}, err
+	}
+	return readLinuxUnixImage(b.pid)
 }
 
 func (b *loopbackLinuxBinding) exitedPin() (bool, error) {

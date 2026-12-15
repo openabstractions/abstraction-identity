@@ -265,6 +265,9 @@ func TestSessionsDeliversMessageTransportWithoutStreamHandshake(t *testing.T) {
 func TestMessageReplyDeadlineInterruptsCallback(t *testing.T) {
 	binding := messageTestBinding(t)
 	entered := make(chan struct{})
+	// The call's deadline passes once the reply callback runs, however long
+	// the receive before it took.
+	ctx := &deadlineAt{Context: context.Background(), done: make(chan struct{}), until: time.Now().Add(channelTestCall)}
 	conn := &testMessageConn{message: receivedMessage{
 		frame: []byte("request"), binding: binding, done: make(chan struct{}),
 		reply: func(ctx context.Context, _ []byte) error {
@@ -273,8 +276,7 @@ func TestMessageReplyDeadlineInterruptsCallback(t *testing.T) {
 			return ctx.Err()
 		},
 	}}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
+	go func() { <-entered; close(ctx.done) }()
 	call, err := ReceiveFramed(ctx, conn, framingNeed, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -300,5 +302,24 @@ func TestMessageReplyDeadlineInterruptsCallback(t *testing.T) {
 	}
 	if conn.closes.Load() != 1 {
 		t.Fatalf("deadline closed request %d times", conn.closes.Load())
+	}
+}
+
+// deadlineAt is a context whose deadline passes when done closes; until is
+// the deadline it reports before then.
+type deadlineAt struct {
+	context.Context
+	done  chan struct{}
+	until time.Time
+}
+
+func (c *deadlineAt) Deadline() (time.Time, bool) { return c.until, true }
+func (c *deadlineAt) Done() <-chan struct{}       { return c.done }
+func (c *deadlineAt) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
 }

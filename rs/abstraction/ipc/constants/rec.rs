@@ -29,8 +29,6 @@ pub const IPC_WIRE_MAX_FRAME: i32 = 1073741823;
 
 pub const IPC_DEFAULT_CALL_BUDGET_MS: i32 = 5000;
 
-pub const IPC_REQUEST_MAX_FRAME: i32 = 67108864;
-
 pub const IPC_TOO_LARGE: i32 = 11;
 
 pub const IPC_BUSY: i32 = 12;

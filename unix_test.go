@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openabstractions/abstraction-identity/internal/personfolders"
+	"github.com/openabstractions/abstraction-identity/testisolation/personfolders"
 )
 
 const (
@@ -40,6 +40,13 @@ func TestMain(m *testing.M) {
 	}
 	if ran, code := loopbackHelperMain(); ran {
 		os.Exit(code)
+	}
+	if ran, code := reexecHelperMain(); ran {
+		os.Exit(code)
+	}
+	if os.Getenv(waitStdinEnv) != "" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
 	}
 	if path := os.Getenv(unixClientEnv); path != "" {
 		os.Exit(runChildClient(path, os.Getenv(unixPayloadEnv), os.Getenv(unixLingerEnv) != ""))

@@ -133,8 +133,6 @@ export const ipcWireMaxFrame = 1073741823;
 
 export const ipcDefaultCallBudgetMs = 5000;
 
-export const ipcRequestMaxFrame = 67108864;
-
 export const ipcTooLarge = 11;
 
 export const ipcBusy = 12;

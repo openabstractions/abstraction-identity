@@ -16,3 +16,18 @@ func LimitCallerRoom(waits int) (restore func()) {
 	heldBytes = newHeldAccount(int64(waits) * waitCharge)
 	return func() { heldBytes = had }
 }
+
+// HeldMost reports the most declared waits and the most connections any one
+// caller holds, in charges. Service tests use it to check each count's bound
+// under memory pressure.
+func HeldMost() (waits, connections int) {
+	a := heldBytes
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for c, n := range a.callers {
+		w := a.waits[c]
+		waits = max(waits, int(w/waitCharge))
+		connections = max(connections, int((n-w)/waitCharge))
+	}
+	return waits, connections
+}

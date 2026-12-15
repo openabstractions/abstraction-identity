@@ -10,5 +10,5 @@ requires-python = ">=3.10"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["abstraction.ipc*"]
+include = ["abstraction.ipc*", "abstraction.identity.testisolation*"]
 namespaces = true

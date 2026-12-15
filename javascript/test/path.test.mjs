@@ -63,4 +63,31 @@ if (process.platform === 'win32') {
     await assert.rejects(within(join(folder, 'NUL.txt', 'image.png'), folder), refused);
     await assert.rejects(within(join(folder, 'COM¹:stream', 'image.png'), folder), refused);
   });
+
+  test('within refuses a last name of "." or ".." with an error that says so', async () => {
+    const folder = tmpdir();
+    const refused = {code: 'ERR_PATH_DOT_NAME', message: /last name is "\." or "\.\."/};
+    for (const path of [folder + '\\x\\..', folder + '\\x\\.', folder + '\\x\\..\\']) {
+      await assert.rejects(within(path, folder), refused, path);
+    }
+  });
+
+  test('within keeps a verbatim name ending in a dot and a space apart from the plain name', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'oa-path-identity-'));
+    const literal = '\\\\?\\' + join(parent, 'literal. ');
+    const plain = join(parent, 'literal');
+    try {
+      await mkdir(literal);
+      await mkdir(plain);
+      assert.equal(await within(literal + '\\image.png', literal), true);
+      assert.equal(await within(literal + '\\image.png', plain), false);
+      assert.equal(await within(join(plain, 'image.png'), literal), false);
+      assert.equal(await within(plain + '\\', plain), false, 'a folder is not inside itself');
+      assert.equal(await within(join(plain, 'new', 'image.png'), plain), true, 'a missing path is inside by its folders');
+    } finally {
+      await rmdir(literal);
+      await rmdir(plain);
+      await rmdir(parent);
+    }
+  });
 }

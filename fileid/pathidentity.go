@@ -3,7 +3,6 @@ package fileid
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +94,28 @@ func withLocalityDeadline(ctx context.Context) (context.Context, context.CancelF
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, defaultLocalityBudget)
+	return withDefaultBudget(ctx)
+}
+
+// callerKey holds, in a context withDefaultBudget made, the caller's own
+// context, which has no deadline.
+type callerKey struct{}
+
+// withDefaultBudget ends after defaultLocalityBudget and remembers caller, a
+// context the caller passed without a deadline. A probe on a mount proven
+// local keeps waiting for its answer past the default budget while caller
+// lives (callerWithoutDeadline). Calls that take no context keep the default
+// budget as their bound.
+func withDefaultBudget(caller context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(caller, defaultLocalityBudget)
+	return context.WithValue(ctx, callerKey{}, caller), cancel
+}
+
+// callerWithoutDeadline answers the caller's own context when ctx carries
+// only the default budget.
+func callerWithoutDeadline(ctx context.Context) (context.Context, bool) {
+	caller, ok := ctx.Value(callerKey{}).(context.Context)
+	return caller, ok
 }
 
 // defaultLocalityBudget is the time LocalPath and identity's other callers
@@ -161,23 +181,7 @@ func olderPath(path string) error {
 // twins that differ by a KELVIN SIGN or a LONG S, are two. When either side
 // is refused (LocalPath) or cannot be read, SameFile answers false with that
 // error.
-func SameFile(a, b string) (bool, error) {
-	if err := olderPath(a); err != nil {
-		return false, err
-	}
-	if err := olderPath(b); err != nil {
-		return false, err
-	}
-	ka, err := fileKey(a)
-	if err != nil {
-		return false, err
-	}
-	kb, err := fileKey(b)
-	if err != nil {
-		return false, err
-	}
-	return ka == kb, nil
-}
+func SameFile(a, b string) (bool, error) { return at(a).sameFile(at(b)) }
 
 // Within reports whether path lies strictly inside folder, by file identity:
 // the deepest existing folder above path is first resolved through links, so
@@ -194,31 +198,7 @@ func Within(path, folder string) (bool, error) {
 
 // WithinRel is Within that also returns the resolved path's remainder below
 // folder, with the platform's separators.
-func WithinRel(path, folder string) (string, bool, error) {
-	if err := olderPath(folder); err != nil {
-		return "", false, err
-	}
-	if err := olderPath(path); err != nil {
-		return "", false, err
-	}
-	target, err := fileKey(folder)
-	if err != nil {
-		return "", false, err
-	}
-	resolved, err := resolveExisting(path, false)
-	if err != nil {
-		return "", false, err
-	}
-	for p := filepath.Dir(resolved); ; p = filepath.Dir(p) {
-		if key, err := fileKey(p); err == nil && key == target {
-			rel := strings.TrimLeft(resolved[len(p):], `/`+string(filepath.Separator))
-			return rel, rel != "", nil
-		}
-		if filepath.Dir(p) == p {
-			return "", false, nil
-		}
-	}
-}
+func WithinRel(path, folder string) (string, bool, error) { return at(path).within(at(folder)) }
 
 // Inside is Within for a folder that may not exist yet: when folder exists,
 // Within answers. When folder does not exist, nothing can lie in it except a
@@ -239,23 +219,7 @@ func Inside(path, folder string) bool {
 // *LocalityUnknownError for a volume that did not answer, or the
 // read error when folder exists but the question could not be asked. A
 // caller tells "outside" (nil error) from "not answered" by the error.
-func InsideRel(path, folder string) (string, bool, error) {
-	rel, inside, err := WithinRel(path, folder)
-	if err == nil || errors.Is(err, ErrNotLocalPath) || errors.Is(err, ErrLocalityUnknown) {
-		return rel, inside, err
-	}
-	// WithinRel checked both paths with OlderPath, so folder passed its
-	// locality and stream guards here.
-	if _, lerr := os.Lstat(folder); !errors.Is(lerr, fs.ErrNotExist) {
-		return "", false, err
-	}
-	prefix := strings.TrimRight(filepath.Clean(folder), `/`+string(filepath.Separator)) + string(filepath.Separator)
-	rest, ok := strings.CutPrefix(filepath.Clean(path), prefix)
-	if !ok || rest == "" {
-		return "", false, nil
-	}
-	return rest, true, nil
-}
+func InsideRel(path, folder string) (string, bool, error) { return at(path).Rel(at(folder)) }
 
 // resolveExisting cleans path to an absolute path and resolves the deepest
 // existing part of it through links; the rest stays as written. With self
@@ -304,12 +268,14 @@ func resolveExisting(path string, self bool) (string, error) {
 // FileKey is a key for a set or map of existing files: the volume serial
 // number and file ID, which two paths share exactly when SameFile reports
 // them one file. A path refused (LocalPath) or unreadable has no key.
-func FileKey(path string) (string, error) {
-	if err := olderPath(path); err != nil {
-		return "", err
-	}
-	return fileKey(path)
-}
+func FileKey(path string) (string, error) { return at(path).ID() }
+
+// EntryKey is the key of the entry path names, read as os.Lstat reads it: a
+// link in the last name is keyed itself and not followed, and links earlier
+// on the path are followed. It equals FileKey of the same path exactly when
+// the last name is no link. A path refused (LocalPath) or unreadable has no
+// key.
+func EntryKey(path string) (string, error) { return at(path).entryID() }
 
 // PlaceKey is a key for a file or folder that may not exist yet, such as a
 // folder an install is about to create. The part of path that exists is
@@ -320,16 +286,7 @@ func FileKey(path string) (string, error) {
 // names. The key stays the same as folders on the way are created, so a lock
 // keyed by it serialises work started before and after. A path refused by
 // LocalPath has no key.
-func PlaceKey(path string) (string, error) {
-	if err := olderPath(path); err != nil {
-		return "", err
-	}
-	resolved, err := resolveExisting(trimCreatedNames(path), true)
-	if err != nil {
-		return "", err
-	}
-	return PathNameKey(resolved), nil
-}
+func PlaceKey(path string) (string, error) { return at(path).FinalKey() }
 
 type pathError struct {
 	op, path string

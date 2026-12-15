@@ -3,7 +3,8 @@
 package identity
 
 import (
-	"errors"
+	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -16,6 +17,16 @@ type IdentityTestFacts struct {
 	Path        string
 	Package     string
 	PackageRoot string
+	// A package folder's parent stands for the OS package root.
+	// PackageLoose marks a package registered from a folder outside it;
+	// PackageDeveloper one without a Store, Enterprise or
+	// System signature.
+	PackageLoose     bool
+	PackageDeveloper bool
+	// PackageUnread, when set, runs before each read of the package's
+	// signature and of the OS package root; an error it returns is the
+	// read's error.
+	PackageUnread func() error
 }
 
 var identityTestPackageMu sync.Mutex
@@ -27,6 +38,8 @@ var identityTestPackageMu sync.Mutex
 func IdentityTestPeers(t testing.TB, facts ...IdentityTestFacts) []*Peer {
 	t.Helper()
 	roots := map[string]string{}
+	loose, developer := map[string]bool{}, map[string]bool{}
+	var unread []func() error
 	for _, f := range facts {
 		if f.Package == "" {
 			continue
@@ -38,20 +51,54 @@ func IdentityTestPeers(t testing.TB, facts ...IdentityTestFacts) []*Peer {
 			t.Fatal("identitytest: conflicting package roots")
 		}
 		roots[f.Package] = f.PackageRoot
+		loose[filepath.Clean(f.PackageRoot)] = f.PackageLoose
+		developer[f.Package] = f.PackageDeveloper
+		if f.PackageUnread != nil {
+			unread = append(unread, f.PackageUnread)
+		}
 	}
 	if len(roots) != 0 {
 		if !identityTestPackageMu.TryLock() {
 			t.Fatal("identitytest: package resolver already in use")
 			return nil
 		}
-		prior := packageInstallPath
+		prior, priorRooted, priorSigned := packageInstallPath, packageRooted, packageSigned
+		fail := func() error {
+			for _, read := range unread {
+				if err := read(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		packageRooted = func(folder string) (bool, error) {
+			if err := fail(); err != nil {
+				return false, err
+			}
+			for root, isLoose := range loose {
+				if !isLoose && SamePathName(filepath.Dir(filepath.Clean(folder)), filepath.Dir(root)) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		packageSigned = func(full string) (bool, error) {
+			if err := fail(); err != nil {
+				return false, err
+			}
+			_, ok := developer[full]
+			return ok && !developer[full], nil
+		}
 		packageInstallPath = func(full string) (string, error) {
 			if root, ok := roots[full]; ok {
 				return root, nil
 			}
-			return "", errors.New("identitytest: undeclared package")
+			return "", fmt.Errorf("identitytest: undeclared package: %w", fs.ErrNotExist)
 		}
-		t.Cleanup(func() { packageInstallPath = prior; identityTestPackageMu.Unlock() })
+		t.Cleanup(func() {
+			packageInstallPath, packageRooted, packageSigned = prior, priorRooted, priorSigned
+			identityTestPackageMu.Unlock()
+		})
 	}
 	peers := make([]*Peer, len(facts))
 	for i, f := range facts {

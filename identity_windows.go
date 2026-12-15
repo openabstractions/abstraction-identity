@@ -10,6 +10,8 @@ import (
 	"github.com/openabstractions/abstraction-identity/fileid"
 	"github.com/openabstractions/abstraction-identity/internal/winpath"
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 // These lookups are variables so tests can exercise their failure paths
@@ -134,7 +136,8 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	}
 	defer windows.CloseHandle(proc)
 
-	started, err := processStartTime(proc)
+	created, err := creation.Of(proc)
+	started := created.Wall
 	if err != nil {
 		p.Process = attr("process", Process{PID: int(pid)}, ProofKernel,
 			"the process start time could not be read ("+err.Error()+"), so pid reuse could not be excluded")
@@ -145,7 +148,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		return p, nil
 	}
 
-	if started.After(connectedAt) {
+	if created.AfterConnection(connectedAt) {
 		reused := fmt.Sprintf("pid %d now belongs to a process created at %s, after this connection existed at %s; it is not the peer",
 			pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano))
 		p.Process = attr("process", Process{PID: int(pid), StartTime: started, Recycled: true}, ProofKernel, reused)
@@ -186,6 +189,8 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 			if image != 0 {
 				defer closeRecordHandle(image)
 			}
+		} else {
+			p.imageUnread = true
 		}
 		p.Path = attr("path", imagePath, ProofBound,
 			"read through a process handle that cannot be a recycled pid, as first captured for this process; a path is not an identity - see CONTRACT.md")
@@ -267,11 +272,8 @@ func packageOf(proc windows.Handle, signedWhy string) Attr[string] {
 }
 
 func processStartTime(proc windows.Handle) (time.Time, error) {
-	var creation, exit, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(proc, &creation, &exit, &kernel, &user); err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(0, creation.Nanoseconds()), nil
+	c, err := creation.Of(proc)
+	return c.Wall, err
 }
 
 // processImagePath is the path the kernel names proc's image by, spelled so

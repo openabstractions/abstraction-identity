@@ -50,11 +50,16 @@ type instance struct {
 	hashed sync.Mutex
 	sum    string
 	size   int64
+
+	spelling keptSpelling
 }
+
+func (e *instance) recordPath() string          { return e.path }
+func (e *instance) keptSpelling() *keptSpelling { return &e.spelling }
 
 // fileKey is the recorded image file's identity in fileid.FileKey's form.
 func (e *instance) fileKey() (string, bool) {
-	return fmt.Sprintf("%016x-%x", e.file.VolumeSerialNumber, e.file.FileID), true
+	return e.file.key(), true
 }
 
 // digest is the SHA-256 and size of the recorded image file, read once by
@@ -65,6 +70,9 @@ func (e *instance) digest() (string, int64, bool) {
 	defer e.hashed.Unlock()
 	if e.sum != "" {
 		return e.sum, e.size, true
+	}
+	if identityTestImageReadFailure(e.path) {
+		return "", 0, false
 	}
 	// An open that lets no one write finds a file no one holds for writing,
 	// a writable mapping included, and keeps that so while it is held. Only
@@ -160,6 +168,11 @@ type fileIDInfo struct {
 	FileID             [16]byte
 }
 
+// key is the identity in fileid.FileKey's form.
+func (f fileIDInfo) key() string {
+	return fmt.Sprintf("%016x-%x", f.VolumeSerialNumber, f.FileID)
+}
+
 // fileIDDescriptor is FILE_ID_DESCRIPTOR with an ExtendedFileIdType ID.
 type fileIDDescriptor struct {
 	size   uint32
@@ -200,6 +213,9 @@ const (
 // file can no longer be opened by its ID; the caller then verifies at path,
 // which fails for a moved image.
 func firstImage(proc windows.Handle, pid uint32, started int64, path string) (first string, image windows.Handle, record *instance, ok bool) {
+	if identityTestImageRecordFailure(path) {
+		return "", 0, nil, false
+	}
 	key := instanceKey{pid: pid, started: started}
 	instances.Lock()
 	entry := instances.byKey[key]
@@ -241,6 +257,13 @@ func openRecordedImageShared(volume string, file fileIDInfo, share uint32) windo
 		return 0
 	}
 	defer closeRecordHandle(hint)
+	return openFileByID(hint, file, share)
+}
+
+// openFileByID opens the file whose identity is file, on the volume of the
+// open file or folder hint, for reading with the given share mode, and
+// confirms its identity.
+func openFileByID(hint windows.Handle, file fileIDInfo, share uint32) windows.Handle {
 	desc := fileIDDescriptor{size: uint32(unsafe.Sizeof(fileIDDescriptor{})), kind: extendedFileIDType, fileID: file.FileID}
 	r, _, _ := procOpenFileByID.Call(uintptr(hint), uintptr(unsafe.Pointer(&desc)), uintptr(windows.GENERIC_READ),
 		uintptr(share), 0, 0)

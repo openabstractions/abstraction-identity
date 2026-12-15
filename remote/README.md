@@ -10,10 +10,7 @@ Install the runtime first: https://openabstractions.org/adopt.html
 `remote.Client` and [`remote.Server`](https://openabstractions.github.io/reference.html#concept-identity.remote-server) carry the shared bounded frame protocol over
 mutually authenticated TLS 1.3. Generated capability protocols retain their exact
 payloads. The transport identifier is `oa-framed-mtls@1`; TLS negotiates the ALPN
-name `oa-framed/2` when both ends offer it, else `oa-framed/1`. Under
-`oa-framed/2` the server writes one capability word after admission, before the
-exchange; its bits state the endpoint's largest request (`capability_request_shift`).
-An `oa-framed/1` endpoint states no size and keeps the 1 MiB request bound.
+name `oa-framed/1`.
 
 The host supplies an address, expected server DNS name, explicit certificate
 roots and client credential. Server construction supplies its certificate,

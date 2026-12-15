@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -12,10 +13,6 @@ import (
 	"github.com/openabstractions/abstraction-identity/fileid"
 	"golang.org/x/sys/windows"
 )
-
-// waitStdinEnv, when set, makes this test binary read its standard input to
-// the end and exit. See TestMain.
-const waitStdinEnv = "IDENTITY_TEST_WAIT_STDIN"
 
 // startImageChild copies this test binary to a fresh folder under name and
 // starts it as a child that ends when its standard input closes.
@@ -131,4 +128,28 @@ func TestProcessInstancesOfImageKeepsOwnAccountAndSession(t *testing.T) {
 func fileidKey(path string) (string, error) {
 	id, err := fileid.Resolve(context.Background(), fileid.Self, path, fileid.Options{})
 	return id.Key(), err
+}
+
+// A watch of a running child gives no ErrPeerGone; a pid read with another
+// start time, and a child that ended with no handle left open, give
+// ErrPeerGone.
+func TestWatchProcessInstanceEndTellsAnEndedProcess(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, cmd, in := startImageChild(t, "ended.exe")
+	instance := childInstance(t, cmd)
+	other := Process{PID: instance.PID, StartTime: instance.StartTime.Add(-time.Second)}
+	if _, err := WatchProcessInstanceEnd(ctx, other); !errors.Is(err, ErrPeerGone) {
+		t.Fatalf("a pid with another start time: %v", err)
+	}
+	in.Close()
+	//unchecked: the child's exit code says nothing here.
+	_ = cmd.Wait()
+	if _, err := WatchProcessInstanceEnd(ctx, instance); !errors.Is(err, ErrPeerGone) {
+		t.Fatalf("an ended child: %v", err)
+	}
+	_, running, _ := startImageChild(t, "running.exe")
+	if _, err := WatchProcessInstanceEnd(ctx, childInstance(t, running)); err != nil {
+		t.Fatalf("a running child: %v", err)
+	}
 }

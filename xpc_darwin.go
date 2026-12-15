@@ -78,9 +78,25 @@ func xpcError(status C.oa_xpc_status) error {
 		return errors.New("identity: authenticated XPC requires macOS 12 or later")
 	case C.OA_XPC_CALLER_PROOF_UNMET:
 		return &XPCProofRefusal{}
+	case C.OA_XPC_TOO_LARGE:
+		return ErrXPCTooLarge
 	default:
 		return errors.New("identity: XPC system failure")
 	}
+}
+
+// xpcWhyLength holds a refused server proof's condition and two program
+// paths of at most PATH_MAX (1024 on macOS).
+const xpcWhyLength = 2*1024 + 128
+
+// xpcServerError is xpcError for a client open, carrying the condition a
+// refused server proof failed.
+func xpcServerError(status C.oa_xpc_status, why *[xpcWhyLength]C.char) error {
+	err := xpcError(status)
+	if status == C.OA_XPC_UNTRUSTED && why[0] != 0 {
+		return fmt.Errorf("%w: %s", err, C.GoString(&why[0]))
+	}
+	return err
 }
 
 func OpenXPCListener(service string, maxFrame uint32) (*XPCListener, error) {
@@ -191,7 +207,8 @@ func OpenXPCHandoffClient(ctx context.Context, id, expectedProgram string, expec
 	}
 	defer release()
 	var native *C.oa_xpc_client
-	if err := xpcError(C.oa_xpc_client_open_handoff(text, program, C.uint32_t(expectedEUID), C.size_t(maxReply), xpcDeadline(ctx), token, &native)); err != nil {
+	var why [xpcWhyLength]C.char
+	if err := xpcServerError(C.oa_xpc_client_open_handoff(text, program, C.uint32_t(expectedEUID), C.size_t(maxReply), xpcDeadline(ctx), token, &native, &why[0], xpcWhyLength), &why); err != nil {
 		return nil, err
 	}
 	client := &XPCClient{native: native}
@@ -471,6 +488,8 @@ func BindXPCRequest(request *XPCRequest) (*Binding, error) {
 	// inject into proves the user and process only.
 	if observed.program_code == 0 {
 		peer.Path = unknown[string]("path", "the message's code proves no program (ID-M6): "+C.GoString(observed.program_refusal)+"; observed path "+path)
+	} else {
+		peer.cdhash = C.GoString(observed.cdhash)
 	}
 	peer.Package = unknown[string]("package", "message code validity does not establish a trusted publisher; observed signing identifier "+identifier)
 	peer.Code = unknown[Code]("code", "message-bound code passed structural validity, but no trusted publisher requirement was applied; team "+team+" status "+C.GoString(observed.signing_status))
@@ -557,7 +576,8 @@ func OpenXPCClient(ctx context.Context, service, expectedProgram string, expecte
 	}
 	defer release()
 	var native *C.oa_xpc_client
-	if err := xpcError(C.oa_xpc_client_open(name, program, C.uint32_t(expectedEUID), C.size_t(maxReply), xpcDeadline(ctx), token, &native)); err != nil {
+	var why [xpcWhyLength]C.char
+	if err := xpcServerError(C.oa_xpc_client_open(name, program, C.uint32_t(expectedEUID), C.size_t(maxReply), xpcDeadline(ctx), token, &native, &why[0], xpcWhyLength), &why); err != nil {
 		return nil, err
 	}
 	client := &XPCClient{native: native}
@@ -683,4 +703,16 @@ func (c *XPCClient) Close() error {
 	c.mu.Unlock()
 	runtime.SetFinalizer(c, nil)
 	return nil
+}
+
+// SelfCDHash is the code directory hash, in lower-case hex, of the code
+// this process runs, when its own running code passes the code signature check. The error names
+// the condition that failed.
+func SelfCDHash() (string, error) {
+	var out [129]C.char
+	var why [160]C.char
+	if C.oa_xpc_self_cdhash(&out[0], C.size_t(len(out)), &why[0], C.size_t(len(why))) == 0 {
+		return "", fmt.Errorf("%w: %s", ErrNotProven, C.GoString(&why[0]))
+	}
+	return C.GoString(&out[0]), nil
 }

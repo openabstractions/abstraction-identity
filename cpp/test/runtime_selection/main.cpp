@@ -255,7 +255,7 @@ int main(int argc,char** argv) { try {
     require(oa_ipc_activate_runtime(&activation_expected,1000,nullptr,nullptr)==OA_IPC_INVALID_ARGUMENT,"activation requires outcome storage");
     for(auto field:{0,1,2}){
         auto invalid=activation_expected;
-        if(field==0)invalid.struct_size--;else if(field==1)invalid.version++;else invalid.reserved=1;
+        if(field==0)invalid.struct_size=OA_IPC_SERVER_EXPECTATION_V1_SIZE-1;else if(field==1)invalid.version=0;else invalid.reserved=1;
         activation_outcome=99;
         require(oa_ipc_activate_runtime(&invalid,1000,nullptr,&activation_outcome)==OA_IPC_INVALID_ARGUMENT&&
             activation_outcome==OA_IPC_ACTIVATION_NONE,"activation input layout validation");

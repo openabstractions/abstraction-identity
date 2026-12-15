@@ -380,3 +380,73 @@ func TestCheckFileWithinNeedsMediumAboveTheRoot(t *testing.T) {
 		t.Fatalf("the state folder under a Low folder: %v", err)
 	}
 }
+
+// openFolderForCheck opens path with READ_CONTROL as a folder handle.
+func openFolderForCheck(t *testing.T, path string) windows.Handle {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	return h
+}
+
+// A program folder another principal may add files to is refused, and so is
+// a program folder below a folder another principal may empty.
+func TestExecutableFolderHandleChecksAddRightsAndTheFoldersAbove(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := user.User.Sid.String()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	icacls := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("icacls", args...).CombinedOutput(); err != nil {
+			t.Fatalf("icacls %q: %v %s", args, err, out)
+		}
+	}
+	owners := MachineOwners()
+	owners.Account = true
+	protect := func(path string) {
+		icacls(path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*"+account+":(OI)(CI)F")
+	}
+
+	open := filepath.Join(dir, "open", "tools")
+	if err := os.MkdirAll(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	protect(filepath.Dir(open))
+	protect(open)
+	icacls(open, "/grant", "*S-1-1-0:(WD)")
+	h := openFolderForCheck(t, open)
+	if err := CheckHandle(h, true, owners); err != nil {
+		t.Fatalf("the folder rule refused a folder that only lets Everyone add files: %v", err)
+	}
+	if err := CheckExecutableFolderHandle(h, owners); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("a program folder Everyone may add files to: %v", err)
+	}
+
+	outer := filepath.Join(dir, "emptied")
+	tools := filepath.Join(outer, "tools")
+	if err := os.MkdirAll(tools, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	protect(outer)
+	protect(tools)
+	icacls(outer, "/grant", "*S-1-1-0:(DC)")
+	err = CheckExecutableFolderHandle(openFolderForCheck(t, tools), owners)
+	if !errors.Is(err, ErrUntrusted) || !strings.Contains(err.Error(), "folder "+outer+":") {
+		t.Fatalf("a program folder below a folder Everyone may empty: %v", err)
+	}
+}

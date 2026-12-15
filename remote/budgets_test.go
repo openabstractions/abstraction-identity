@@ -1,7 +1,7 @@
 package remote
 
 import (
-	"github.com/openabstractions/abstraction-identity/internal/personfolders"
+	"github.com/openabstractions/abstraction-identity/testisolation/personfolders"
 	"net"
 	"os"
 	"testing"

@@ -56,7 +56,9 @@ func VerifyFilePublisher(path string, opts *Options) (Code, Proof, string, error
 // the verdict is about the held bytes and no other file a path could name
 // later. The caller's open decides who else may write, rename or delete the
 // file meanwhile. The handle's final path must meet VerifyFile's local-drive
-// rule, or the answer is ErrNotLocalFile. Every other platform returns
+// rule, or the answer is ErrNotLocalFile. On macOS the Security framework
+// checks the held file and a team names the code only when Apple anchors
+// it; Linux reads the detached signature. Every other platform returns
 // ErrUnimplemented (ID-E4).
 func VerifyHeldFile(f *os.File, opts *Options) (Code, Proof, error) {
 	return verifyHeldFileCaptured(f, opts, nil)

@@ -65,12 +65,14 @@ func (c *fileCache[V]) put(stamp string, v V) {
 }
 
 // keep caches v, read from f after f was stamped stamp, when f's stamp is
-// still stamp. A fact read while the file changed is returned to its caller
-// and read again next time.
-func (c *fileCache[V]) keep(f *os.File, stamp string, v V) {
+// still stamp, and reports whether it did. A fact read while the file
+// changed is returned to its caller and read again next time.
+func (c *fileCache[V]) keep(f *os.File, stamp string, v V) bool {
 	if now, _, err := fileStamp(f); err == nil && now == stamp {
 		c.put(stamp, v)
+		return true
 	}
+	return false
 }
 
 // stampInputs are the parts of a file stamp, all read from one open handle.

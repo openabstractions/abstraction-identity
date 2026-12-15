@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -56,7 +57,13 @@ func verifyOpenFileCaptured(f *os.File, path string, opts *Options, keys *Signer
 	if err != nil {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
-	return verifyHeldCaptured(windows.Handle(f.Fd()), p, opts.checkRevocation(), keys)
+	revocation := opts.checkRevocation()
+	// A verification of the same bytes under the same policy that runs now
+	// answers this one too (joinHeldVerification).
+	policy := path + "\x00" + strconv.Itoa(int(revocation)) + "\x00" + strconv.FormatBool(developerMode())
+	return joinHeldVerification(f, policy, func(keys *SignerKeys) (Code, Proof, error) {
+		return verifyHeldCaptured(windows.Handle(f.Fd()), p, revocation, keys)
+	}, keys)
 }
 
 // verifyHeldFileCaptured uses the handle's final path as a native policy

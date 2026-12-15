@@ -2,8 +2,10 @@ package identity
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // ClassifyProgram returns code with the program's script-host facts set
@@ -36,8 +38,33 @@ import (
 // boundary between cooperating programs of one account: an interpreter
 // compiled to carry none of the table's markers is not caught.
 func ClassifyProgram(program string, code Code) Code {
+	return classifyAt(program, code, ClassifierRevision)
+}
+
+// ClassifierRevision is the revision of the rules ClassifyProgram applies.
+// Revision 1 is the rule set every runtime applied before revisions were
+// recorded; revision 2 adds the Python launcher (py, pyw) to the shared
+// interpreters. A revision only adds reasons to run foreign code.
+const ClassifierRevision = 2
+
+// ForeignCodeSince is the earliest classifier revision whose rules mark
+// program as running foreign code: the revision that introduced the oldest
+// reason that marks it now, and 0 when the current rules find none. A
+// program a revision's rules read as running none, and that ForeignCodeSince
+// places after that revision, is marked only by reasons introduced later.
+func ForeignCodeSince(program string, code Code) int {
+	for at := 1; at <= ClassifierRevision; at++ {
+		if classifyAt(program, code, at).RunsForeignCode {
+			return at
+		}
+	}
+	return 0
+}
+
+// classifyAt is ClassifyProgram under the rules of classifier revision at.
+func classifyAt(program string, code Code, at int) Code {
 	code.SharedInterpreter, code.RunsForeignCode, code.ForeignCode = false, false, ""
-	shared, own := sharedInterpreter(program, code)
+	shared, own := sharedInterpreter(program, code, at)
 	switch {
 	case shared:
 		code.SharedInterpreter, code.RunsForeignCode, code.ForeignCode = true, true, ForeignCodeSharedInterpreter
@@ -56,7 +83,7 @@ func ClassifyProgram(program string, code Code) Code {
 // list's first section, the interpreters (TD83). A shared command-line
 // client is not one; ScriptHostProgram reads both sections.
 func SharedInterpreterProgram(program string, code Code) bool {
-	shared, _ := sharedInterpreter(program, code)
+	shared, _ := sharedInterpreter(program, code, ClassifierRevision)
 	return shared
 }
 
@@ -85,7 +112,7 @@ func ScriptHostProgram(program string, code Code) bool {
 		return code.Trusted && scriptHostName(code.OriginalName) && !bunFileName(code.OriginalName)
 	}
 	if code.Trusted && sharedClientName(code.OriginalName) ||
-		sharedClientFileName(program) || sharedClientFileName(CanonicalProgramPath(program)) {
+		sharedClientFileName(program) || sharedClientFileName(longFileName(program)) {
 		return true
 	}
 	names := programFileNames(program)
@@ -93,13 +120,14 @@ func ScriptHostProgram(program string, code Code) bool {
 }
 
 // sharedInterpreter reports whether program is a shared interpreter, and
-// whether it is an application's own interpreter copy instead.
-func sharedInterpreter(program string, code Code) (shared, own bool) {
+// whether it is an application's own interpreter copy instead, under the
+// rules of classifier revision at.
+func sharedInterpreter(program string, code Code, at int) (shared, own bool) {
 	if family, ok := strings.CutPrefix(program, PackagedProgramPrefix); ok {
 		return SharedInterpreterPackage(family), false
 	}
-	named := code.Trusted && SharedInterpreterName(code.OriginalName) ||
-		SharedInterpreterFileName(program) || SharedInterpreterFileName(CanonicalProgramPath(program))
+	named := code.Trusted && sharedInterpreterNameAt(code.OriginalName, at) ||
+		sharedInterpreterFileNameAt(program, at) || sharedInterpreterFileNameAt(longFileName(program), at)
 	if !named && !filepath.IsAbs(program) {
 		return false, false
 	}
@@ -107,12 +135,12 @@ func sharedInterpreter(program string, code Code) (shared, own bool) {
 	case venvHomeFile, venvUnverified:
 		return true, false
 	case venvOwnCopy:
-		if named || sharedInterpreterFile(program) {
+		if named || sharedInterpreterFile(program, at) {
 			return false, true
 		}
 		return false, false
 	}
-	if !named && !sharedInterpreterFile(program) {
+	if !named && !sharedInterpreterFile(program, at) {
 		return false, false
 	}
 	// A Bun standalone executable keeps the runtime's version resource
@@ -136,11 +164,22 @@ func sharedInterpreter(program string, code Code) (shared, own bool) {
 // other evidence set.
 func bunNamed(program string, code Code, named bool) bool {
 	if code.Trusted && bunFileName(code.OriginalName) ||
-		bunFileName(program) || bunFileName(CanonicalProgramPath(program)) {
+		bunFileName(program) || bunFileName(longFileName(program)) {
 		return true
 	}
 	names := programFileNames(program)
 	return bunFileName(names.signed) || !named && bunFileName(names.unsigned)
+}
+
+// longFileName is program with its file name in long form, for the checks
+// that read the file name alone: CanonicalProgramPath when the file name
+// itself is shaped like a short (8.3) alias, and program as it is otherwise,
+// whose file name a short folder leaves unchanged.
+func longFileName(program string) string {
+	if !HasShortNameComponent(program[strings.LastIndexAny(program, `/\`)+1:]) {
+		return program
+	}
+	return CanonicalProgramPath(program)
 }
 
 // bunImages caches bunStandalone by file stamp.
@@ -195,12 +234,12 @@ var signedInterpreters fileCache[fileNames]
 var verifyProgramFile = verifyOpenFile
 
 // sharedInterpreterFile reports whether the contents of the file at program
-// name a shared interpreter: its trusted OriginalName, so a renamed signed
+// name a shared interpreter under the rules of classifier revision at: its trusted OriginalName, so a renamed signed
 // copy is still caught, or, without a trusted signature, its version
 // resource, so a renamed copy stripped of its signature is too.
-func sharedInterpreterFile(program string) bool {
+func sharedInterpreterFile(program string, at int) bool {
 	names := programFileNames(program)
-	return SharedInterpreterName(names.signed) || SharedInterpreterFileName(names.unsigned)
+	return sharedInterpreterNameAt(names.signed, at) || sharedInterpreterFileNameAt(names.unsigned, at)
 }
 
 // programFileNames reads the reviewed-list names the file at program carries
@@ -224,28 +263,84 @@ func programFileNames(program string) fileNames {
 	if names, ok := signedInterpreters.get(stamp); ok {
 		return names
 	}
+	// A reading of the same file running now (the background scan starts
+	// one) answers this one.
+	reading, lead := fileNameReadings.join(stamp)
+	if !lead {
+		<-reading.done
+		if reading.kept {
+			return reading.names
+		}
+		names, _ := readFileNames(f, program, stamp)
+		return names
+	}
+	defer fileNameReadings.end(stamp, reading)
+	reading.names, reading.kept = readFileNames(f, program, stamp)
+	return reading.names
+}
+
+// readFileNames reads the names f carries; kept is whether they were
+// remembered for stamp.
+func readFileNames(f *os.File, program, stamp string) (names fileNames, kept bool) {
 	path, ok := heldFilePath(f, program)
 	if !ok {
-		return fileNames{}
+		return fileNames{}, false
 	}
 	code, _, err := verifyProgramFile(f, path, nil)
 	if errors.Is(err, ErrUnimplemented) {
 		// A platform that verifies no file reads no names; that holds for the stamp.
-		signedInterpreters.keep(f, stamp, fileNames{})
-		return fileNames{}
+		return fileNames{}, signedInterpreters.keep(f, stamp, fileNames{})
 	}
 	if err != nil {
-		return fileNames{}
+		return fileNames{}, false
 	}
-	var names fileNames
 	switch {
 	case code.Trusted && scriptHostName(code.OriginalName):
 		names.signed = code.OriginalName
 	case !code.Trusted:
 		names.unsigned = versionFieldName(f)
 	}
-	signedInterpreters.keep(f, stamp, names)
-	return names
+	return names, signedInterpreters.keep(f, stamp, names)
+}
+
+// fileNameReading is one reading of a file's names, by stamp, running now.
+type fileNameReading struct {
+	done  chan struct{}
+	names fileNames
+	kept  bool
+}
+
+// fileNameReadings are the readings of file names running now, by file
+// stamp.
+var fileNameReadings fileNameReadingTable
+
+type fileNameReadingTable struct {
+	sync.Mutex
+	running map[string]*fileNameReading
+}
+
+// join answers the reading of stamp running now, or starts one: lead is
+// true for the caller that reads and then ends it.
+func (t *fileNameReadingTable) join(stamp string) (reading *fileNameReading, lead bool) {
+	t.Lock()
+	defer t.Unlock()
+	if running, ok := t.running[stamp]; ok {
+		return running, false
+	}
+	if t.running == nil {
+		t.running = map[string]*fileNameReading{}
+	}
+	reading = &fileNameReading{done: make(chan struct{})}
+	t.running[stamp] = reading
+	return reading, true
+}
+
+// end ends the reading of stamp.
+func (t *fileNameReadingTable) end(stamp string, reading *fileNameReading) {
+	t.Lock()
+	delete(t.running, stamp)
+	t.Unlock()
+	close(reading.done)
 }
 
 // PublisherPermitRefusal is the sentence a refused publisher permit, licence

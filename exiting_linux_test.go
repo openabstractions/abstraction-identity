@@ -28,6 +28,7 @@ func fakeThreads(t *testing.T, pid int, flags map[string]uint64) string {
 		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		writeSigPnd(t, filepath.Join(dir, "status"), 0)
 	}
 	old := procRoot
 	procRoot = root
@@ -39,6 +40,74 @@ func fakeThreads(t *testing.T, pid int, flags map[string]uint64) string {
 // close-paren, as a real one may, with flags and start time in place.
 func threadStatLine(tid string, flags uint64, start int) string {
 	return fmt.Sprintf("%s (closer) x) S 1 %s %s 0 -1 %d 0 0 0 0 0 0 0 0 20 0 2 0 %d 0 0\n", tid, tid, tid, flags, start)
+}
+
+// writeSigPnd writes a thread status file whose own pending mask is mask.
+func writeSigPnd(t *testing.T, name string, mask uint64) {
+	t.Helper()
+	status := fmt.Sprintf("Name:\tcloser\nState:\tR (running)\nShdPnd:\t0000000000000000\nSigPnd:\t%016x\nSigBlk:\t0000000000000000\n", mask)
+	if err := os.WriteFile(name, []byte(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRecheckGroupExitWithKillPendingIsGone builds the state exit_group leaves
+// for a moment: the leader carries PF_EXITING and has released the memory, and
+// the other thread has SIGKILL pending without PF_EXITING yet. That process is
+// exiting. The same thread with another signal pending still runs.
+func TestRecheckGroupExitWithKillPendingIsGone(t *testing.T) {
+	tasks := fakeThreads(t, 4242, map[string]uint64{"4242": 0x4, "4243": 0x40})
+	status := filepath.Join(tasks, "4243", "status")
+	writeSigPnd(t, status, 1<<(unix.SIGTERM-1))
+	var order []string
+	if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
+		t.Fatal("a thread with only SIGTERM pending was taken for exiting")
+	}
+	writeSigPnd(t, status, 1<<(unix.SIGKILL-1)|1<<(unix.SIGTERM-1))
+	if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
+		t.Fatal("a thread with SIGKILL pending kept the process from being taken for exiting")
+	}
+	if err := os.WriteFile(status, []byte("Name:\tcloser\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
+		t.Fatal("a status without SigPnd was taken for exiting")
+	}
+}
+
+// TestRecheckGroupExitBetweenKillAndExitingIsGone builds the moment a thread
+// of a group exit has taken SIGKILL off its pending mask and has not yet set
+// PF_EXITING: the first read of the flags shows it with neither, the next shows
+// PF_EXITING. That process is exiting.
+func TestRecheckGroupExitBetweenKillAndExitingIsGone(t *testing.T) {
+	tasks := fakeThreads(t, 4242, map[string]uint64{"4242": 0x4, "4243": 0x40})
+	reads := 0
+	hookFlagsRead(t, func() {
+		reads++
+		if reads > 1 {
+			return
+		}
+		if err := os.WriteFile(filepath.Join(tasks, "4243", "stat"), []byte(threadStatLine("4243", 0x44, 500)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var order []string
+	if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
+		t.Fatal("a thread between its SIGKILL and PF_EXITING kept the process from being taken for exiting")
+	}
+	if reads != 2 {
+		t.Fatalf("the flags were read %d times; want 2", reads)
+	}
+}
+
+// TestKillPendingReadsTheKernelsStatus: this running thread's own status file
+// parses and holds no SIGKILL.
+func TestKillPendingReadsTheKernelsStatus(t *testing.T) {
+	tid := itoa(unix.Gettid())
+	killed, err := killPending("/proc/self/task/" + tid + "/status")
+	if err != nil || killed {
+		t.Fatalf("killPending of a running thread = %v, %v", killed, err)
+	}
 }
 
 func aliveAfter(order *[]string, live bool, err error) func() (bool, error) {
@@ -54,7 +123,7 @@ func aliveAfter(order *[]string, live bool, err error) func() (bool, error) {
 func TestRecheckExitingPeerIsGone(t *testing.T) {
 	fakeThreads(t, 4242, map[string]uint64{"4242": 0x404044, "4243": 0x4})
 	var order []string
-	if !exitingPeer(4242, aliveAfter(&order, true, nil)) {
+	if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 		t.Fatal("a process whose every thread is exiting was not taken for exiting")
 	}
 	err := peerExited(4242, "127.0.0.1:50000")
@@ -68,7 +137,7 @@ func TestRecheckExitingPeerIsGone(t *testing.T) {
 func TestRecheckLeaderExitedThreadsRunIsNoBinding(t *testing.T) {
 	fakeThreads(t, 4242, map[string]uint64{"4242": 0x4, "4243": 0x40})
 	var order []string
-	if exitingPeer(4242, aliveAfter(&order, true, nil)) {
+	if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 		t.Fatal("a process with a running thread was taken for exiting")
 	}
 }
@@ -79,7 +148,7 @@ func TestRecheckFlagsUnreadableIsNoBinding(t *testing.T) {
 	t.Run("no task list", func(t *testing.T) {
 		fakeThreads(t, 4242, nil)
 		var order []string
-		if exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 			t.Fatal("a process whose task list could not be read was taken for exiting")
 		}
 	})
@@ -89,7 +158,7 @@ func TestRecheckFlagsUnreadableIsNoBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		var order []string
-		if exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 			t.Fatal("a process whose flags could not be read was taken for exiting")
 		}
 	})
@@ -101,7 +170,7 @@ func TestRecheckFlagsUnreadableIsNoBinding(t *testing.T) {
 			}
 		})
 		var order []string
-		if exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 			t.Fatal("a process was taken for exiting with a thread the flags read did not cover")
 		}
 	})
@@ -115,7 +184,7 @@ func TestRecheckFlagsUnreadableIsNoBinding(t *testing.T) {
 			}
 		})
 		var order []string
-		if exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		if exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 			t.Fatal("a new thread under a reused number was taken for an exiting one")
 		}
 	})
@@ -125,7 +194,7 @@ func TestRecheckFlagsUnreadableIsNoBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		var order []string
-		if !exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 			t.Fatal("a thread whose stat vanished kept the process from being taken for exiting")
 		}
 	})
@@ -156,7 +225,7 @@ func TestRecheckPidfdAfterFlags(t *testing.T) {
 	fakeThreads(t, 4242, map[string]uint64{"4242": 0x4})
 	var order []string
 	hookFlagsRead(t, func() { order = append(order, "flags") })
-	if !exitingPeer(4242, aliveAfter(&order, true, nil)) {
+	if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 		t.Fatal("an exiting process with a live pidfd was not taken for exiting")
 	}
 	if fmt.Sprint(order) != "[flags pidfd]" {
@@ -166,7 +235,7 @@ func TestRecheckPidfdAfterFlags(t *testing.T) {
 		"reaped":     aliveAfter(&order, false, nil),
 		"unreadable": aliveAfter(&order, false, errors.New("fdinfo: no such file")),
 	} {
-		if exitingPeer(4242, check) {
+		if exitingPeer(4242, check, func() {}) {
 			t.Fatalf("%s pidfd: the exiting answer was given", name)
 		}
 	}
@@ -192,7 +261,7 @@ func TestRecheckThreadGoneDuringItsReadCountsAsExited(t *testing.T) {
 		return os.ReadFile(name)
 	}
 	var order []string
-	if !exitingPeer(4242, aliveAfter(&order, true, nil)) {
+	if !exitingPeer(4242, aliveAfter(&order, true, nil), func() {}) {
 		t.Fatal("a thread that finished exiting during its read kept the process from being taken for exiting")
 	}
 }

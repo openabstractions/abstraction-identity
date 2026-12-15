@@ -1,10 +1,9 @@
 package listen
 
 import (
-	"time"
-
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/fileid"
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 	"golang.org/x/sys/windows"
 )
 
@@ -32,13 +31,13 @@ func acceptCaller(c Conn) (RequestCaller, bool) {
 		return RequestCaller{}, false
 	}
 	defer windows.CloseHandle(proc)
-	// A process created after the pipe connected took a reused id.
-	var creation, exit, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(proc, &creation, &exit, &kernel, &user); err != nil {
+	// A process created after the pipe connected took a reused id. The
+	// order is read on a clock that does not jump.
+	created, err := creation.Of(proc)
+	if err != nil {
 		return RequestCaller{}, false
 	}
-	started := time.Unix(0, creation.Nanoseconds())
-	if !p.at.IsZero() && started.After(p.at) {
+	if !p.at.IsZero() && created.AfterConnection(p.at) {
 		return RequestCaller{}, false
 	}
 	// The account is read when the token allows; a higher-integrity client
@@ -65,7 +64,7 @@ func acceptCaller(c Conn) (RequestCaller, bool) {
 	if caller.account == "" {
 		return RequestCaller{}, false
 	}
-	caller.program = unprovenProgram(identity.Process{PID: int(pid), StartTime: started}, nil)
+	caller.program = unprovenProgram(identity.Process{PID: int(pid), StartTime: created.Wall}, nil)
 	caller.unproven = caller.program != ""
 	if !caller.unproven {
 		return RequestCaller{}, false

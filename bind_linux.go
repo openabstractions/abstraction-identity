@@ -4,6 +4,7 @@ package identity
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
@@ -73,6 +74,26 @@ func (i linuxUnixImage) checkLocalPath() error {
 	return nil
 }
 
+// checkPathOf is checkLocalPath for the peer pid. This process itself may run
+// an image the kernel marks as deleted, as after a package update replaced its
+// file: its device and inode stay the pin, and only the reachable-path test is
+// skipped. Every other peer needs a reachable path.
+func (i linuxUnixImage) checkPathOf(pid int) error {
+	if pid == os.Getpid() && i.deleted && filepath.IsAbs(i.path) {
+		return nil
+	}
+	return i.checkLocalPath()
+}
+
+// sameImageOf reports whether a later read of pid's image names the captured
+// one. For this process itself the deleted mark may appear between the reads.
+func sameImageOf(pid int, captured, current linuxUnixImage) bool {
+	if pid == os.Getpid() {
+		return current.path == captured.path && current.dev == captured.dev && current.inode == captured.inode
+	}
+	return current == captured
+}
+
 func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 	fd := int(h)
 	if err := requireAcceptedUnixSocket(fd); err != nil {
@@ -117,7 +138,7 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 		}
 		return nil, nil, fmt.Errorf("%w: /proc/%d/exe could not be read while the peer runs: %v", ErrNoBinding, b.pid, err)
 	}
-	firstPathErr := image.checkLocalPath()
+	firstPathErr := image.checkPathOf(b.pid)
 
 	peer, err := ofHandle(h, opts)
 	if err != nil {
@@ -130,7 +151,7 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 	namespaces, namespacesErr := readProcessNamespaces(b.pid)
 	var currentPathErr error
 	if imageErr == nil {
-		currentPathErr = current.checkLocalPath()
+		currentPathErr = current.checkPathOf(b.pid)
 	}
 
 	// The image read above and ofHandle's reads named a number, and the
@@ -146,9 +167,13 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 		b.release()
 		return nil, nil, fmt.Errorf("%w: pid %d exited while it was being bound", ErrPeerGone, b.pid)
 	}
-	capturedPath, pathErr := peer.Path.AtLeast(ProofBound)
+	pathProof := ProofBound
+	if b.pid == os.Getpid() && image.deleted {
+		pathProof = ProofPID
+	}
+	capturedPath, pathErr := peer.Path.AtLeast(pathProof)
 	if firstPathErr != nil || imageErr != nil || currentPathErr != nil ||
-		pathErr != nil || capturedPath != image.path || current != image {
+		pathErr != nil || capturedPath != image.path || !sameImageOf(b.pid, image, current) {
 		b.release()
 		return nil, nil, fmt.Errorf("%w: the captured image and its path in the service could not be matched", ErrNoBinding)
 	}
@@ -178,7 +203,7 @@ func (b *linuxBinding) recheck() error {
 	} else {
 		image, err = readLinuxUnixImage(b.pid)
 		if err == nil {
-			pathErr = image.checkLocalPath()
+			pathErr = image.checkPathOf(b.pid)
 		}
 	}
 	// The image read named a number; the pidfd read after it says whether the
@@ -198,7 +223,7 @@ func (b *linuxBinding) recheck() error {
 		}
 		// A process whose every thread has begun to exit has lost its image
 		// before its pidfd signals; it is answered as an exited one.
-		if exitingPeer(b.pid, b.alive) {
+		if exitingPeer(b.pid, b.alive, nil) {
 			if b.retained {
 				return b.afterExit()
 			}
@@ -215,7 +240,7 @@ func (b *linuxBinding) recheck() error {
 		return fmt.Errorf("%w: it was %s when this connection was accepted and is %s now",
 			ErrPeerMoved, strconvQuote(b.exe), strconvQuote(image.path))
 	}
-	if b.image != nil && (image != *b.image || pathErr != nil) {
+	if b.image != nil && (!sameImageOf(b.pid, *b.image, image) || pathErr != nil) {
 		return fmt.Errorf("%w: the captured executable no longer matches its file identity at the service path", ErrPeerMoved)
 	}
 	return nil

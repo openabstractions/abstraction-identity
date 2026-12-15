@@ -1,12 +1,10 @@
 package remote
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,43 +16,9 @@ import (
 // about 99ms of the 100ms observation window as margin.
 const v1RefusalObservation = 100 * time.Millisecond
 
-// TestRemoteV2LargeRequestFollowsTheStatedSize sends a frame over 1 MiB on the
-// oa-framed/2 transport to a server that states 64 MiB: it arrives whole, and
-// a frame over the stated size is refused in the client with nothing sent.
-func TestRemoteV2LargeRequestFollowsTheStatedSize(t *testing.T) {
-	server, client := credentials(t)
-	var calls atomic.Int32
-	var received atomic.Int64
-	address := startServer(t, Server{TLS: server, Admit: remoteTestPin(t, client), Timeout: 5 * time.Second,
-		MaxFrame: 8 << 20, MaxRequestFrame: listen.MaxRequestFrame,
-		Handler: func(_ context.Context, _ Peer, frame []byte) ([]byte, error) {
-			calls.Add(1)
-			received.Store(int64(len(frame)))
-			return []byte("arrived"), nil
-		}})
-	c, err := Client(address, client, 5*time.Second, 0, remoteTestPin(t, server))
-	if err != nil {
-		t.Fatal(err)
-	}
-	frame := bytes.Repeat([]byte{7}, 4<<20)
-	reply, err := c.ExchangeFrame(frame)
-	if err != nil || string(reply) != "arrived" || received.Load() != int64(len(frame)) {
-		t.Fatalf("4 MiB: reply %q, received %d, err %v", reply, received.Load(), err)
-	}
-	before := calls.Load()
-	over := make([]byte, int(listen.MaxRequestFrame)+1)
-	if _, err := c.ExchangeFrame(over); !errors.Is(err, listen.ErrFrameTooLarge) ||
-		!errors.Is(err, listen.ErrRequestNotSent) || errors.Is(err, listen.ErrRequestUncertain) {
-		t.Fatalf("over the stated size: %v", err)
-	}
-	if calls.Load() != before {
-		t.Fatal("a refused request reached the handler")
-	}
-}
-
 // TestRemoteV1ClientKeepsTheOneMiBRequestBound has a new client meet an
-// oa-framed/1 server: the server states no size, so a frame over 1 MiB is
-// refused in the client with nothing sent, and a small frame is served.
+// server: a frame over 1 MiB is refused in the client with nothing sent, and a
+// small frame is served.
 func TestRemoteV1ClientKeepsTheOneMiBRequestBound(t *testing.T) {
 	serverTLS, clientTLS := credentials(t)
 	handlerCalls := make(chan []byte, 4)
@@ -82,12 +46,12 @@ func TestRemoteV1ClientKeepsTheOneMiBRequestBound(t *testing.T) {
 }
 
 // TestRemoteV1ClientStillServesANewServer has a raw oa-framed/1 client use a
-// new server: it negotiates oa-framed/1, gets no capability word, and its
-// frames are exchanged as before.
+// new server: it negotiates oa-framed/1 and its frames are exchanged as
+// before.
 func TestRemoteV1ClientStillServesANewServer(t *testing.T) {
 	serverTLS, clientTLS := credentials(t)
 	address := startServer(t, Server{TLS: serverTLS, Admit: remoteTestPin(t, clientTLS), Timeout: 5 * time.Second,
-		MaxFrame: 8 << 20, MaxRequestFrame: listen.MaxRequestFrame,
+		MaxFrame: 8 << 20, MaxRequestFrame: listen.DefaultMaxFrame,
 		Handler: func(_ context.Context, _ Peer, frame []byte) ([]byte, error) { return frame, nil }})
 	raw, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
@@ -114,8 +78,7 @@ func TestRemoteV1ClientStillServesANewServer(t *testing.T) {
 	}
 }
 
-// startOldServer serves one handler over raw oa-framed/1 TLS, as a server
-// that predates oa-framed/2 and writes no capability word.
+// startOldServer serves one handler over raw oa-framed/1 TLS.
 func startOldServer(t *testing.T, serverTLS, clientTLS *tls.Config, reply func([]byte) []byte) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

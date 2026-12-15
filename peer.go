@@ -81,6 +81,12 @@ type Peer struct {
 	// image is the process-instance record's image file, where a record
 	// holds the peer's process.
 	image recordedImage
+	// imageUnread: the image path was read and its process record could
+	// not be made.
+	imageUnread bool
+	// cdhash is the code directory hash the peer's running code was proven
+	// against when its XPC connection was checked on macOS.
+	cdhash string
 	// namespaces are the peer process's user and mount namespaces, read at
 	// bind under the same proof as its image (Linux).
 	namespaces *ProcessNamespaces
@@ -107,6 +113,10 @@ func (p *Peer) Namespaces() (ProcessNamespaces, bool) {
 type recordedImage interface {
 	digest() (string, int64, bool)
 	fileKey() (string, bool)
+	// recordPath is the image path the record keeps.
+	recordPath() string
+	// keptSpelling is the record's kept canonical spelling of that path.
+	keptSpelling() *keptSpelling
 }
 
 // ImageFileKey is the file identity, in FileKey's form, of the image file
@@ -129,6 +139,35 @@ func (p *Peer) ImageDigest() (digest string, size int64, ok bool) {
 		return "", 0, false
 	}
 	return p.image.digest()
+}
+
+// ImageCDHash is the code directory hash, in lower-case hex, of the code
+// the peer's process runs on macOS: the hash its running code was proven
+// against when its connection was checked, kept for the life of the process instance. ok is
+// false on other platforms, over AF_UNIX, and where that check did not run.
+func (p *Peer) ImageCDHash() (cdhash string, ok bool) {
+	if p == nil || p.cdhash == "" {
+		return "", false
+	}
+	return p.cdhash, true
+}
+
+// ImageUnavailable reports a peer whose process has an image record whose
+// file could not be read now, or whose image path was read and whose record
+// could not be made. It is false for a peer whose platform or transport
+// keeps no record and for a record whose digest was read.
+func (p *Peer) ImageUnavailable() bool {
+	if p == nil {
+		return false
+	}
+	if p.imageUnread {
+		return true
+	}
+	if p.image == nil {
+		return false
+	}
+	_, _, ok := p.image.digest()
+	return !ok
 }
 
 // User is a security principal. Which fields are populated depends on the
@@ -638,6 +677,11 @@ type Options struct {
 	// decide". Ignored on Windows and Linux, neither of which has anything
 	// to give it to.
 	CodeRequirement string
+
+	// ignoreRevocation verifies without revocation and accepts a chain
+	// whose only fault is a revocation the machine's policy forced and
+	// could not read. Only VerifyHeldFileSignerIgnoringRevocation sets it.
+	ignoreRevocation bool
 }
 
 func (o *Options) connectedAt() time.Time {
@@ -651,15 +695,18 @@ func (o *Options) connectedAt() time.Time {
 type revocationMode uint8
 
 const (
-	revokeNone  revocationMode = iota // no revocation check
-	revokeCache                       // revocation from the URL cache only
-	revokeFetch                       // revocation fetched from the network when not cached
+	revokeNone   revocationMode = iota // no revocation check
+	revokeCache                        // revocation from the URL cache only
+	revokeFetch                        // revocation fetched from the network when not cached
+	revokeIgnore                       // no revocation check; an unread revocation the policy forces does not refuse
 )
 
 func (o *Options) checkRevocation() revocationMode {
 	switch {
 	case o == nil:
 		return revokeNone
+	case o.ignoreRevocation:
+		return revokeIgnore
 	case o.FetchRevocation:
 		return revokeFetch
 	case o.CheckRevocation:

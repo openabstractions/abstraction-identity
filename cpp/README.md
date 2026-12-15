@@ -89,13 +89,12 @@ retain statuses 0..9 and the same payload counts. C++ uses the affirmative
 runtime may activate once only on that marker. A library without feature 8 can
 still exchange frames, but supplies no inferred activation permission.
 
-`OA_IPC_FEATURE_LARGE_REQUEST=64` permits `OA_IPC_CALL_LARGE_REQUEST=8`, for a
-caller that set no maximum of its own. A request over 1 MiB then goes to an
-endpoint that states a size holding it. Any other one returns
-`OA_IPC_TOO_LARGE=11`, and an endpoint that holds as many large requests as it
-allows returns `OA_IPC_BUSY=12`. Both say the call was never dispatched, with
-zero bytes counted. `FrameTransport` sets the flag for a request over 1 MiB when
-its `max_frame` is the default. Calls without the flag keep status 4.
+An endpoint may refuse a request before dispatch: `OA_IPC_TOO_LARGE=11` when
+the memory its content takes is more than the caller's whole share, and
+`OA_IPC_BUSY=12` when it does not take the request now. Both say the call was
+never dispatched, with zero bytes counted. `FrameTransport` at its default
+`max_frame` refuses a request over 1 MiB as `TOO_LARGE` before anything is
+sent.
 
 The optional ABI-1 `oa_ipc_current_principal` query returns this process's
 primary-token SID on Windows or effective uid on POSIX. It reuses the native
@@ -145,6 +144,15 @@ available while an application needs to signal it. Concurrent assignment or
 destruction of the same C++ object requires external synchronization.
 
 ```cpp
+#include <string>
+
+#include <abstraction/ipc/client.hpp>
+#include <abstraction/ipc/frame.hpp>
+
+std::string endpoint;                                  // the provider's local endpoint
+abstraction::ipc::FrameTransport transport(endpoint);
+std::string request;                                   // one encoded request frame
+
 abstraction::ipc::CancellationSource stop;
 auto operation = transport.with_cancellation(stop.token());
 // Another thread may call stop.cancel() while this exchange waits.

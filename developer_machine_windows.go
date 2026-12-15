@@ -2,11 +2,11 @@ package identity
 
 import (
 	"errors"
-	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/openabstractions/abstraction-identity/fileid"
 	"github.com/openabstractions/abstraction-identity/go/trustedpath"
 )
 
@@ -67,18 +67,10 @@ func insideFolder(path, folder string) bool {
 	return err == nil && inside
 }
 
+// handlePath is the held file's final path (fileid.FinalPath): Within and
+// machineOwnedFile read the held file under the name it really has.
 func handlePath(file windows.Handle) (string, error) {
-	buf := make([]uint16, windows.MAX_PATH)
-	for {
-		n, err := windows.GetFinalPathNameByHandle(file, &buf[0], uint32(len(buf)), 0)
-		if err != nil {
-			return "", err
-		}
-		if int(n) < len(buf) {
-			return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
-		}
-		buf = make([]uint16, n)
-	}
+	return fileid.FinalPath(file)
 }
 
 // windowsDeveloperMode reads the machine's Developer Mode switch.

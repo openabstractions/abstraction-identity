@@ -14,6 +14,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "../../abstraction/identity/api/rec.h"
 #ifdef __APPLE__
 #include <sys/mount.h>
 #include <libproc.h>
@@ -26,6 +27,8 @@
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 namespace {
+// The product's one query budget; every timing below is measured against it.
+const auto budget=std::chrono::milliseconds(abstraction::identity::api::kIpcDefaultCallBudgetMs);
 std::mutex mutex;
 std::condition_variable changed;
 int started=0, active=0, peak=0, release_through=0;
@@ -181,7 +184,7 @@ int main(int argc,char** argv) {
         require(workers_gone(),"healthy return joined the entire native worker lifetime");
         dlclose(module);
     } else if(mode=="slow_cleanup") {
-        exit_delay_ms=700;std::atomic<int> refused{0};std::vector<std::thread> calls;
+        exit_delay_ms=int((budget+200ms).count());std::atomic<int> refused{0};std::vector<std::thread> calls;
         auto began=Clock::now();
         for(int i=0;i<8;++i)calls.emplace_back([&]{if(call())++refused;});
         require(wait_started(8),"eight post-query cleanup workers started");
@@ -189,7 +192,7 @@ int main(int argc,char** argv) {
         auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-began).count();
         std::printf("OBSERVED slow cleanup: %d refused, elapsed %lldms\n",refused.load(),static_cast<long long>(elapsed));
         require(refused==8,"unfinished TLS cleanup refused within the query budget");
-        require(elapsed<650,"700ms TLS cleanup did not extend the total 500ms budget");
+        require(elapsed<(budget+150ms).count(),"TLS cleanup longer than the budget did not extend the total query budget");
         require(workers_live(),"native OS sees all controlled cleanup workers before completion");
         require(!workers_gone(),"timed-out cleanup workers remain owned");
         auto now=Clock::now();require(call()!=0,"cleanup-stalled workers retain their quota");
@@ -225,7 +228,7 @@ int main(int argc,char** argv) {
         require(wait_started(count),"controlled delayed workers started");
         for(auto& thread:calls)thread.join();
         require(refused==count,"unanswered queries refused");
-        require(Clock::now()-began<850ms,"query wait retained the 500ms budget");
+        require(Clock::now()-began<budget+350ms,"query wait retained the query budget");
         require(workers_live(),"native OS sees all controlled blocked workers");
         for(int fd:snapshot().descriptors) {
             require(fd!=caller && fcntl(fd,F_GETFD)>=0,"timeout retained worker-owned duplicate");
@@ -248,11 +251,11 @@ int main(int argc,char** argv) {
         require(wait_started(8),"healthy full quota established");
         int answer=0;auto began=Clock::now();
         std::thread ninth([&]{answer=call();});
-        std::this_thread::sleep_for(300ms);release(8);
+        std::this_thread::sleep_for(budget*3/5);release(8);
         require(wait_started(9),"waiting caller received a healthy freed slot");
         ninth.join();
         require(answer!=0,"delayed ninth query refused");
-        require(Clock::now()-began<700ms,"admission and query share one total 500ms budget");
+        require(Clock::now()-began<budget+200ms,"admission and query share one total query budget");
         release(9);for(auto& thread:first)thread.join();
         require(wait_idle(),"deadline workers drained");dlclose(module);
     } else if(mode=="lifetime" || mode=="startup") {

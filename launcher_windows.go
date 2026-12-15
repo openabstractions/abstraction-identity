@@ -7,6 +7,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 // maxSnapshotProcesses bounds one walk of the process snapshot.
@@ -41,7 +43,8 @@ func launcherOf(child Process, opts *Options) (*Peer, error) {
 		return nil, fmt.Errorf("%w: pid %d could not be opened (%v)", ErrNoLauncher, child.PID, err)
 	}
 	defer windows.CloseHandle(held)
-	if created, err := processStartTime(held); err != nil || !created.Equal(child.StartTime) {
+	childCreated, err := creation.Of(held)
+	if err != nil || !childCreated.Wall.Equal(child.StartTime) {
 		return nil, fmt.Errorf("%w: pid %d is no longer the process created at %v", ErrNoLauncher, child.PID, child.StartTime)
 	}
 	ppid, err := snapshotParent(uint32(child.PID))
@@ -59,11 +62,12 @@ func launcherOf(child Process, opts *Options) (*Peer, error) {
 	// With the handle held the id cannot be reassigned. A process created
 	// after the child holds a reused id; the child's launcher was created
 	// before it.
-	started, err := processStartTime(proc)
+	parentCreated, err := creation.Of(proc)
+	started := parentCreated.Wall
 	if err != nil {
 		return nil, fmt.Errorf("%w: parent pid %d has no readable creation time (%v)", ErrNoLauncher, ppid, err)
 	}
-	if started.After(child.StartTime) {
+	if parentCreated.After(childCreated) {
 		return nil, fmt.Errorf("%w: parent pid %d was created after pid %d; its id was reused", ErrNoLauncher, ppid, child.PID)
 	}
 	alive, err := windowsProcessAlive(proc)

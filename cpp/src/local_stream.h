@@ -16,6 +16,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <abstraction/ipc/creation_order.hpp>
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -205,7 +206,10 @@ public:
         for (unsigned char c : path) if (c > 127) { status_ = Status::IoError; return; }
         handle_ = detail::open_pipe(path, deadline_, cancellation_.get());
         if (handle_ == INVALID_HANDLE_VALUE) fail();
-        else ::GetSystemTimeAsFileTime(&connected_at_);
+        else {
+            ::GetSystemTimeAsFileTime(&connected_at_);
+            connected_interrupt_ = abstraction::ipc::detail::creation_order::interrupt_now();
+        }
 #else
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -237,6 +241,7 @@ public:
 #ifdef _WIN32
     HANDLE native_handle() const { return handle_; }
     FILETIME connected_at() const { return connected_at_; }
+    std::uint64_t connected_interrupt() const { return connected_interrupt_; }
 #else
     int native_handle() const { return handle_; }
 #endif
@@ -357,6 +362,7 @@ private:
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     FILETIME connected_at_{};
+    std::uint64_t connected_interrupt_ = 0;
 #else
     int handle_ = -1;
 #endif

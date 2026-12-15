@@ -8,6 +8,7 @@
 #include "session_test_hooks.h"
 #include <new>
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -17,7 +18,7 @@ struct oa_ipc_runtime_selection {
     abstraction::ipc_internal::RuntimeIdentity identity;
     oa_ipc_server_expectation expectation{};
     explicit oa_ipc_runtime_selection(abstraction::ipc_internal::RuntimeIdentity value) : identity(std::move(value)) {
-        expectation={sizeof(expectation),1,identity.kind,0,identity.principal.data(),identity.principal.size(),identity.program.data(),identity.program.size()};
+        expectation={OA_IPC_SERVER_EXPECTATION_V1_SIZE,1,identity.kind,0,identity.principal.data(),identity.principal.size(),identity.program.data(),identity.program.size(),0,0};
     }
 };
 static oa_ipc_status status(const oa_ipc_connection* c) {
@@ -97,12 +98,17 @@ oa_ipc_status oa_ipc_activate_runtime(const oa_ipc_server_expectation* expected,
 uint32_t oa_ipc_version(void) { return 1; }
 uint32_t oa_ipc_features(void) {
     constexpr uint32_t shared = OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE |
-        OA_IPC_FEATURE_TIMED_CALL | OA_IPC_FEATURE_CALLER_BUDGET | OA_IPC_FEATURE_LARGE_REQUEST;
+        OA_IPC_FEATURE_TIMED_CALL | OA_IPC_FEATURE_CALLER_BUDGET;
 #if defined(_WIN32)||defined(__linux__)
-    return shared | OA_IPC_FEATURE_RUNTIME_ACTIVATION;
+    return shared | OA_IPC_FEATURE_RUNTIME_ACTIVATION | OA_IPC_FEATURE_CONTINUED |
+        abstraction::ipc_internal::runtime_signer::feature();
 #else
 #ifdef __APPLE__
-    if (oa_xpc_available()) return shared | OA_IPC_FEATURE_XPC;
+    // The XPC peer requirement cannot admit an unsigned runtime, so this
+    // library leaves the runtime publisher check on macOS to the binding's
+    // log line and reports no runtime signer feature there. Parts travel
+    // on the XPC session.
+    if (oa_xpc_available()) return shared | OA_IPC_FEATURE_XPC | OA_IPC_FEATURE_CONTINUED;
 #endif
     return shared;
 #endif
@@ -249,6 +255,7 @@ std::string pool_key(const std::string& endpoint, const oa_ipc_server_expectatio
         key.push_back('\0'); key += std::to_string(e->principal_kind);
         key.push_back('\0'); key.append(e->principal, e->principal_length);
         key.push_back('\0'); key.append(e->program, e->program_length);
+        key.push_back(e->version == 2 && e->require_runtime_signer ? 'S' : 'U');
     }
     return key;
 }
@@ -374,44 +381,6 @@ oa_ipc_status read_refusal(oa_ipc_connection* c, uint32_t header) {
     const auto status = read_exact(c, reason, sizeof reason, &got);
     return status == OA_IPC_OK ? request_refusal(get_u32(reason)) : status;
 }
-uint32_t stated_request(uint32_t capabilities) {
-    const uint32_t n = (capabilities & uint32_t(words::kCapabilityRequestMask)) >> uint32_t(words::kCapabilityRequestShift);
-    if (n == 0) return 0;
-    return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(uint64_t(1) << n, kDefaultRequest), kMaxChannelFrame - 1));
-}
-bool request_fits(uint32_t capabilities, size_t length, bool large) {
-    const auto stated = stated_request(capabilities);
-    return length <= kDefaultRequest || (stated ? length <= stated : !large);
-}
-bool retimed_fits(uint32_t capabilities, size_t original, size_t rebuilt) {
-    const auto stated = stated_request(capabilities);
-    return !stated || rebuilt <= (original <= kDefaultRequest ? kDefaultRequest : stated);
-}
-// Places a request over 1 MiB on the endpoint's channel, whose answer states
-// the size. False leaves the call to the forms that predate channels, which
-// carry it only for a caller with its own maximum.
-bool served_large(const std::string& path, const std::string& key, SessionClock::time_point deadline,
-    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
-    const unsigned char* frame, size_t length, uint32_t max_reply, uint32_t flags,
-    oa_ipc_retime_fn retime, void* context, oa_ipc_reply** reply, size_t* sent, oa_ipc_status* status) {
-    const bool large = (flags & OA_IPC_CALL_LARGE_REQUEST) != 0;
-#if defined(_WIN32) || defined(__linux__)
-    if (!(flags & OA_IPC_CALL_SINGLE_EXCHANGE) && path.compare(0, 4, "xpc:") != 0 &&
-        served_on_channel(path, key, deadline, cancellation, expectation, frame, length, max_reply,
-            (flags & OA_IPC_CALL_ONE_WAY) != 0, retime, context,
-            (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, large, reply, sent, status)) {
-        if (*status == OA_IPC_TOO_LARGE || *status == OA_IPC_BUSY) {
-            // The call was never dispatched.
-            *sent = 0;
-            if (!large) *status = OA_IPC_INVALID_ARGUMENT;
-        }
-        return true;
-    }
-#endif
-    if (!large) return false;
-    *status = OA_IPC_TOO_LARGE;
-    return true;
-}
 // A receiver may refuse immediately after its request header and close before
 // the client finishes writing the body. The caller exclusively owns c (including
 // a connection removed from the pool). Inspect only the six-byte terminal
@@ -491,7 +460,6 @@ oa_ipc_status write_budgeted_request(oa_ipc_connection* c, uint32_t flags, const
         const auto rebuilt = retime(context, remaining_ms(deadline), &frame, &length);
         if (rebuilt != OA_IPC_OK) return rebuilt;
         if ((!frame && length) || length >= kLengthMask) return OA_IPC_INVALID_ARGUMENT;
-        if (!retimed_fits(c->capabilities, original_length, length)) { frame = original; length = original_length; }
     }
     return write_request(c, flags, frame, length, sent);
 }
@@ -508,15 +476,17 @@ oa_ipc_status xpc_status(oa_xpc_status value) {
     case OA_XPC_UNTRUSTED: return OA_IPC_UNTRUSTED;
     case OA_XPC_UNAVAILABLE: return OA_IPC_PROOF_UNAVAILABLE;
     case OA_XPC_CALLER_PROOF_UNMET: return OA_IPC_PROOF_UNAVAILABLE;
+    case OA_XPC_TOO_LARGE: return OA_IPC_TOO_LARGE;
     default: return OA_IPC_IO_ERROR;
     }
 }
 
-oa_ipc_status xpc_call(const std::string& endpoint, SessionClock::time_point deadline,
-    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
-    const void* frame, size_t length, uint32_t max_reply, bool one_way,
-    oa_ipc_reply** reply, size_t* sent) {
-    // The shared core authenticates the runtime before sending any frame.
+using XpcClient = std::unique_ptr<oa_xpc_client, decltype(&oa_xpc_client_free)>;
+// Opens an authenticated XPC client for one call; the shared core
+// authenticates the runtime before sending any frame.
+oa_ipc_status xpc_open(const std::string& endpoint, SessionClock::time_point deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation, uint32_t max_reply,
+    XpcClient* client, uint64_t* native_deadline) {
     if (!expectation) return OA_IPC_UNTRUSTED;
     if (endpoint.size() == 4) return OA_IPC_INVALID_ARGUMENT;
     uint32_t uid = 0;
@@ -529,37 +499,96 @@ oa_ipc_status xpc_call(const std::string& endpoint, SessionClock::time_point dea
     if (cancellation && cancellation->state->requested()) return OA_IPC_CANCELLED;
     const auto ms = remaining_ms(deadline);
     if (!ms) return OA_IPC_TIMEOUT;
-    const uint64_t native_deadline = ms == OA_IPC_NO_BUDGET ? 0 : oa_xpc_now_ns() + uint64_t(ms) * 1000000;
+    *native_deadline = ms == OA_IPC_NO_BUDGET ? 0 : oa_xpc_now_ns() + uint64_t(ms) * 1000000;
     const std::string program(expectation->program, expectation->program_length);
     oa_xpc_client* raw = nullptr;
-    auto result = oa_xpc_client_open(endpoint.c_str() + 4, program.c_str(), uid,
-        max_reply, native_deadline, cancellation ? cancellation->xpc : nullptr, &raw);
-    std::unique_ptr<oa_xpc_client, decltype(&oa_xpc_client_free)> client(raw, oa_xpc_client_free);
-    if (result != OA_XPC_OK) return xpc_status(result);
-    void* bytes = nullptr;
-    size_t size = 0;
-    uint8_t proof_attribute = 0, proof_required = 0;
-    result = oa_xpc_client_call(client.get(), frame, length, one_way ? 1 : 0,
-        native_deadline, cancellation ? cancellation->xpc : nullptr, sent, &bytes, &size,
-        &proof_attribute, &proof_required);
+    // A runtime expectation also requires OA's Developer ID team.
+    const bool publisher = expectation->version == 2 && expectation->require_runtime_signer;
+    if (publisher && !abstraction::ipc_internal::runtime_signer::apple_team[0]) {
+        std::fprintf(stderr, "abstraction_ipc: this library was built without OA_APPLE_TEAM; "
+                             "it accepts no macOS runtime as OA's\n");
+        return OA_IPC_UNTRUSTED;
+    }
+    auto result = publisher
+        ? oa_xpc_client_open_requiring(endpoint.c_str() + 4, program.c_str(),
+              abstraction::ipc_internal::runtime_signer::apple_requirement().c_str(), uid,
+              max_reply, *native_deadline, cancellation ? cancellation->xpc : nullptr, &raw, nullptr, 0)
+        : oa_xpc_client_open(endpoint.c_str() + 4, program.c_str(), uid,
+              max_reply, *native_deadline, cancellation ? cancellation->xpc : nullptr, &raw, nullptr, 0);
+    client->reset(raw);
+    return xpc_status(result);
+}
+// An XPC answer as the call's outcome; bytes are freed here.
+oa_ipc_status xpc_outcome(oa_xpc_status result, void* bytes, size_t size, uint32_t max_reply, bool one_way,
+    oa_ipc_reply** reply) {
     std::unique_ptr<void, decltype(&oa_xpc_bytes_free)> owned(bytes, oa_xpc_bytes_free);
     if (result != OA_XPC_OK) return xpc_status(result);
     if (size > max_reply || (size && !bytes)) return OA_IPC_IO_ERROR;
     if (!one_way) {
         auto out = std::make_unique<oa_ipc_reply>();
-        if (size) {
-            const auto* begin = static_cast<const unsigned char*>(bytes);
-            out->bytes.assign(begin, begin + size);
-        }
+        if (size) out->bytes.assign(static_cast<const unsigned char*>(bytes), static_cast<const unsigned char*>(bytes) + size);
         *reply = out.release();
     }
     return OA_IPC_OK;
+}
+oa_ipc_status xpc_call(const std::string& endpoint, SessionClock::time_point deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const void* frame, size_t length, uint32_t max_reply, bool one_way,
+    oa_ipc_reply** reply, size_t* sent) {
+    XpcClient client(nullptr, oa_xpc_client_free);
+    uint64_t native_deadline = 0;
+    const auto opened = xpc_open(endpoint, deadline, cancellation, expectation, max_reply, &client, &native_deadline);
+    if (opened != OA_IPC_OK) return opened;
+    void* bytes = nullptr;
+    size_t size = 0;
+    uint8_t proof_attribute = 0, proof_required = 0;
+    const auto result = oa_xpc_client_call(client.get(), frame, length, one_way ? 1 : 0,
+        native_deadline, cancellation ? cancellation->xpc : nullptr, sent, &bytes, &size,
+        &proof_attribute, &proof_required);
+    return xpc_outcome(result, bytes, size, max_reply, one_way, reply);
 }
 #endif
 }}  // namespace abstraction::ipc_core
 using namespace abstraction::ipc_core;
 
 namespace {
+// A request past one frame in hand, sent in parts through the stepwise call.
+// BUSY means nothing of it ran: it goes again, at most kSessionAttempts times,
+// within the call's budget, as Go's client repeats it.
+oa_ipc_status parts_once(const char* endpoint, size_t length, abstraction::local_stream::Deadline deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const unsigned char* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_reply** reply, size_t* sent);
+oa_ipc_status whole_in_parts(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const unsigned char* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_reply** reply, size_t* sent) {
+    const auto deadline = call_deadline(timeout_ms);
+    oa_ipc_status status = OA_IPC_BUSY;
+    for (int attempt = 0; status == OA_IPC_BUSY && attempt < kSessionAttempts; ++attempt)
+        status = parts_once(endpoint, length, deadline, cancellation, expectation, frame, frame_length, max_reply,
+            flags, reply, sent);
+    return status;
+}
+oa_ipc_status parts_once(const char* endpoint, size_t length, abstraction::local_stream::Deadline deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const unsigned char* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_reply** reply, size_t* sent) {
+    oa_ipc_call* raw = nullptr;
+    const auto ms = remaining_ms(deadline);
+    if (!ms) return OA_IPC_TIMEOUT;
+    auto status = oa_ipc_call_begin(endpoint, length, ms, cancellation, expectation, frame_length,
+        max_reply, flags, &raw);
+    std::unique_ptr<oa_ipc_call, decltype(&oa_ipc_call_release)> call(raw, oa_ipc_call_release);
+    size_t at = 0;
+    for (uint8_t answered = 0; status == OA_IPC_OK && !answered && frame_length - at > kPartBytes; at += kPartBytes)
+        status = oa_ipc_call_part(raw, frame + at, kPartBytes, &answered);
+    if (status != OA_IPC_OK) {
+        *sent = at > kPartBytes ? at - kPartBytes : 0;  // the parts sent whole
+        return status;
+    }
+    return oa_ipc_call_end(raw, frame + at, std::min(frame_length - at, kPartBytes), reply, sent);
+}
 // A receiver that refuses a request for its size dispatched none of it, so a
 // call that wrote the request still reports zero bytes.
 oa_ipc_status undispatched(oa_ipc_status status, size_t* sent) {
@@ -572,11 +601,17 @@ oa_ipc_status session_call(const char* endpoint, size_t length, uint32_t timeout
     oa_ipc_reply** reply, size_t* sent) {
     if (reply) *reply = nullptr;
     if (sent) *sent = 0;
-    if (!endpoint || !length || !reply || !sent || (!frame_bytes && frame_length) || frame_length > kLengthMask ||
+    // A continued request past one frame travels as parts (IPC-S13), with no
+    // length ceiling; one of at most one frame is an ordinary request.
+    const bool continued = (flags & OA_IPC_CALL_CONTINUED) && frame_length > kPartBytes;
+    if (!endpoint || !length || !reply || !sent || (!frame_bytes && frame_length) ||
+        (frame_length > kLengthMask && !continued) ||
         (flags & ~uint32_t(OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE | OA_IPC_CALL_REPORT_OPEN_FAILURE |
-            OA_IPC_CALL_LARGE_REQUEST)) ||
+            OA_IPC_CALL_CONTINUED)) ||
         (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
         return OA_IPC_INVALID_ARGUMENT;
+    if (continued) return whole_in_parts(endpoint, length, timeout_ms, cancellation, expectation,
+        static_cast<const unsigned char*>(frame_bytes), frame_length, max_reply, flags, reply, sent);
     const auto deadline = call_deadline(timeout_ms);
     try {
         const std::string path(endpoint, length);
@@ -585,10 +620,6 @@ oa_ipc_status session_call(const char* endpoint, size_t length, uint32_t timeout
         const bool one_way = (flags & OA_IPC_CALL_ONE_WAY) != 0;
         bool initial_open = (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0;
         const auto key = pool_key(path, expectation);
-        oa_ipc_status large_status = OA_IPC_OK;
-        if (frame_length > kDefaultRequest && served_large(path, key, deadline, cancellation, expectation, frame,
-                frame_length, max_reply, flags, nullptr, nullptr, reply, sent, &large_status))
-            return large_status;
         if (path.compare(0, 4, "xpc:") == 0) {
 #ifdef __APPLE__
             return xpc_call(path, deadline, cancellation, expectation, frame,
@@ -604,7 +635,7 @@ oa_ipc_status session_call(const char* endpoint, size_t length, uint32_t timeout
             oa_ipc_status served = OA_IPC_OK;
             if (!is_single(key, SessionClock::now()) &&
                 served_on_channel(path, key, deadline, cancellation, expectation, frame, frame_length, max_reply,
-                    one_way, nullptr, nullptr, initial_open, false, reply, sent, &served))
+                    one_way, nullptr, nullptr, initial_open, reply, sent, &served))
                 return served;
         }
 #endif
@@ -688,14 +719,17 @@ oa_ipc_status session_call_timed(const char* endpoint, size_t length, uint32_t t
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
     oa_ipc_retime_fn retime, void* retime_context, oa_ipc_reply** reply, size_t* sent) {
+    // A continued request past one frame is never retimed: the callback would
+    // build a second copy of it.
     if (!retime || (flags & (OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE)) || frame_length >= kLengthMask ||
+        ((flags & OA_IPC_CALL_CONTINUED) && frame_length > kPartBytes) ||
         (endpoint && length >= 4 && std::memcmp(endpoint, "xpc:", 4) == 0))
         return session_call(endpoint, length, timeout_ms, cancellation, expectation,
             frame, frame_length, max_reply, flags, reply, sent);
     if (reply) *reply = nullptr;
     if (sent) *sent = 0;
     if (!endpoint || !length || !reply || !sent || (!frame && frame_length) ||
-        (flags & ~uint32_t(OA_IPC_CALL_REPORT_OPEN_FAILURE | OA_IPC_CALL_LARGE_REQUEST)) ||
+        (flags & ~uint32_t(OA_IPC_CALL_REPORT_OPEN_FAILURE | OA_IPC_CALL_CONTINUED)) ||
         (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
         return OA_IPC_INVALID_ARGUMENT;
     const auto deadline = call_deadline(timeout_ms);
@@ -704,16 +738,12 @@ oa_ipc_status session_call_timed(const char* endpoint, size_t length, uint32_t t
         if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
         const auto key = pool_key(path, expectation);
         const auto original = static_cast<const unsigned char*>(frame);
-        oa_ipc_status large_status = OA_IPC_OK;
-        if (frame_length > kDefaultRequest && served_large(path, key, deadline, cancellation, expectation, original,
-                frame_length, max_reply, flags, retime, retime_context, reply, sent, &large_status))
-            return large_status;
 #if defined(_WIN32) || defined(__linux__)
         {
             oa_ipc_status served = OA_IPC_OK;
             if (!is_single(key, SessionClock::now()) &&
                 served_on_channel(path, key, deadline, cancellation, expectation, original, frame_length, max_reply,
-                    false, retime, retime_context, (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, false, reply, sent, &served))
+                    false, retime, retime_context, (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, reply, sent, &served))
                 return served;
         }
 #endif
@@ -827,6 +857,138 @@ oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uin
     return undispatched(session_call_timed(endpoint, length, timeout_ms, cancellation, expectation,
         frame, frame_length, max_reply, flags, retime, retime_context, reply, sent), sent);
 }
+
+}  // extern "C"
+// A request in parts, handed over part by part: on a channel, or on macOS an
+// XPC session whose messages carry the call's request token.
+struct oa_ipc_call {
+    uint32_t max_reply;
+    bool one_way;
+    // One function at a time, and nothing after the end: misuse is an error.
+    std::atomic<bool> busy{false};
+    bool ended = false;
+#if defined(_WIN32) || defined(__linux__)
+    ChannelParts* channel = nullptr;
+    ~oa_ipc_call() { parts_release(channel); }
+#elif defined(__APPLE__)
+    XpcClient xpc{nullptr, oa_xpc_client_free};
+    uint64_t deadline = 0;
+    oa_xpc_cancel* cancel = nullptr;
+    char token[17];
+    oa_ipc_status answer = OA_IPC_OK;  // an answer to a part, kept for end
+    oa_ipc_reply* reply = nullptr;
+    size_t sent = 0;
+    bool answered = false;
+    ~oa_ipc_call() { oa_ipc_reply_release(reply); }
+#endif
+};
+// A step's hold on its call: taken unless another step holds it.
+struct CallTurn {
+    oa_ipc_call* call;
+    bool taken;
+    explicit CallTurn(oa_ipc_call* c) : call(c), taken(!c->busy.exchange(true)) {}
+    ~CallTurn() { if (taken) call->busy = false; }
+};
+extern "C" {
+oa_ipc_status oa_ipc_call_begin(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation, size_t frame_length,
+    uint32_t max_reply, uint32_t flags, oa_ipc_call** out) {
+    if (!out || (*out = nullptr, !endpoint) || !length || frame_length <= kPartBytes ||
+        (flags & ~uint32_t(OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE | OA_IPC_CALL_REPORT_OPEN_FAILURE |
+            OA_IPC_CALL_CONTINUED)) ||
+        (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
+        return OA_IPC_INVALID_ARGUMENT;
+    try {
+        const std::string path(endpoint, length);
+        if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
+        auto call = std::make_unique<oa_ipc_call>();
+        call->max_reply = max_reply, call->one_way = (flags & OA_IPC_CALL_ONE_WAY) != 0;
+        oa_ipc_status status = OA_IPC_TOO_LARGE;
+        if (path.compare(0, 4, "xpc:") == 0) {
+#ifdef __APPLE__
+            status = xpc_open(path, call_deadline(timeout_ms), cancellation, expectation, max_reply, &call->xpc, &call->deadline);
+            // A server whose bootstrap answer takes no parts gets nothing.
+            if (status == OA_IPC_OK && !(oa_xpc_client_capabilities(call->xpc.get()) & kCapabilityContinued)) status = OA_IPC_TOO_LARGE;
+            call->cancel = cancellation ? cancellation->xpc : nullptr;
+            oa_xpc_request_token(call->token);
+#else
+            status = OA_IPC_PROOF_UNAVAILABLE;
+#endif
+        } else {
+#if defined(_WIN32) || defined(__linux__)
+            // With sessions or without, parts travel on the endpoint's channel.
+            status = parts_begin(path, pool_key(path, expectation), call_deadline(timeout_ms), cancellation, expectation,
+                frame_length, max_reply, call->one_way, (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, &call->channel);
+#endif
+        }
+        if (status == OA_IPC_OK) *out = call.release();
+        return status;
+    } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
+      catch (...) { return OA_IPC_INTERNAL_ERROR; }
+}
+oa_ipc_status oa_ipc_call_part(oa_ipc_call* call, const void* part, size_t length, uint8_t* answered) {
+    if (!call || !part || length != kPartBytes || !answered) return OA_IPC_INVALID_ARGUMENT;
+    *answered = 0;
+    CallTurn turn(call);
+    if (!turn.taken || call->ended) return OA_IPC_INVALID_ARGUMENT;
+    try {
+#if defined(_WIN32) || defined(__linux__)
+        bool done = false;
+        const auto status = parts_send(call->channel, static_cast<const unsigned char*>(part), length, false, &done);
+        *answered = done;
+        return status;
+#elif defined(__APPLE__)
+        if (call->answered) {
+            *answered = 1;
+            return OA_IPC_OK;
+        }
+        void* bytes = nullptr;
+        size_t size = 0;
+        uint8_t proof_attribute = 0, proof_required = 0;
+        const auto result = oa_xpc_client_send_part(call->xpc.get(), call->token, part, length, call->one_way ? 1 : 0,
+            call->deadline, call->cancel, answered, &bytes, &size, &proof_attribute, &proof_required);
+        if (result == OA_XPC_OK && !*answered) call->sent += length;
+        if (result != OA_XPC_OK || !*answered) return xpc_outcome(result, bytes, size, call->max_reply, true, nullptr);
+        call->answered = true;
+        call->answer = xpc_outcome(result, bytes, size, call->max_reply, call->one_way, &call->reply);
+        return OA_IPC_OK;
+#else
+        return OA_IPC_PROOF_UNAVAILABLE;
+#endif
+    } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
+      catch (...) { return OA_IPC_INTERNAL_ERROR; }
+}
+oa_ipc_status oa_ipc_call_end(oa_ipc_call* call, const void* last, size_t length, oa_ipc_reply** reply, size_t* sent) {
+    if (reply) *reply = nullptr;
+    if (sent) *sent = 0;
+    if (!call || !reply || !sent || (!last && length) || length > kPartBytes) return OA_IPC_INVALID_ARGUMENT;
+    CallTurn turn(call);
+    if (!turn.taken || call->ended) return OA_IPC_INVALID_ARGUMENT;
+    call->ended = true;
+    try {
+#if defined(_WIN32) || defined(__linux__)
+        return undispatched(parts_end(call->channel, static_cast<const unsigned char*>(last), length, reply, sent), sent);
+#elif defined(__APPLE__)
+        *sent = call->sent;
+        if (call->answered) {
+            *reply = call->reply;
+            call->reply = nullptr;
+            return undispatched(call->answer, sent);
+        }
+        void* bytes = nullptr;
+        size_t size = 0, size_sent = 0;
+        uint8_t proof_attribute = 0, proof_required = 0;
+        const auto result = oa_xpc_client_end_parts(call->xpc.get(), call->token, last, length, call->one_way ? 1 : 0,
+            call->deadline, call->cancel, &size_sent, &bytes, &size, &proof_attribute, &proof_required);
+        *sent += size_sent;
+        return undispatched(xpc_outcome(result, bytes, size, call->max_reply, call->one_way, reply), sent);
+#else
+        return OA_IPC_PROOF_UNAVAILABLE;
+#endif
+    } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
+      catch (...) { return OA_IPC_INTERNAL_ERROR; }
+}
+void oa_ipc_call_release(oa_ipc_call* call) { delete call; }
 
 const unsigned char* oa_ipc_reply_data(const oa_ipc_reply* r, size_t* length) {
     if (length) *length = r ? r->bytes.size() : 0;

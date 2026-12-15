@@ -55,9 +55,7 @@ inline constexpr std::int64_t kCapabilityTimeout = 1LL;
 
 inline constexpr std::int64_t kCapabilityParkedWait = 2LL;
 
-inline constexpr std::int64_t kCapabilityRequestShift = 8LL;
-
-inline constexpr std::int64_t kCapabilityRequestMask = 7936LL;
+inline constexpr std::int64_t kCapabilityContinued = 4LL;
 
 inline constexpr std::int64_t kChannelOpen = 3221225470LL;
 
@@ -72,6 +70,8 @@ inline constexpr std::int64_t kControlCallCancel = 4294967293LL;
 inline constexpr std::int64_t kControlCallEnded = 4294967292LL;
 
 inline constexpr std::int64_t kControlCallRefused = 4294967291LL;
+
+inline constexpr std::int64_t kControlRequestPart = 4294967290LL;
 
 inline constexpr std::int64_t kChannelCallsInFlight = 64LL;
 

@@ -32,8 +32,6 @@ export declare const ipcOk: number;
 
 export declare const ipcProofUnavailable: number;
 
-export declare const ipcRequestMaxFrame: number;
-
 export declare const ipcTimeout: number;
 
 export declare const ipcTooLarge: number;

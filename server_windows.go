@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 type windowsServerBinding struct {
@@ -44,11 +46,12 @@ func bindServerHandle(h Handle, opts *Options) (binder, *Peer, error) {
 	}
 	b := &windowsServerBinding{windowsBinding: windowsBinding{pipe: pipe, proc: proc, pid: pid}}
 	fail := func(err error) (binder, *Peer, error) { b.release(); return nil, nil, err }
-	b.started, err = processStartTime(proc)
+	created, err := creation.Of(proc)
+	b.started = created.Wall
 	if err != nil {
 		return fail(err)
 	}
-	if b.started.After(opts.connectedAt()) {
+	if created.AfterConnection(opts.connectedAt()) {
 		return fail(ErrPeerMoved)
 	}
 	u, err := serverPrincipal(proc)
@@ -63,11 +66,21 @@ func bindServerHandle(h Handle, opts *Options) (binder, *Peer, error) {
 	if err := b.recheck(); err != nil {
 		return fail(err)
 	}
+	// The server's process record keeps the path and image file of its first
+	// capture, which a client's runtime check compares with the program file.
+	var image recordedImage
+	if first, held, record, ok := firstImage(proc, pid, b.started.UnixNano(), path); ok {
+		path, image = first, record
+		if held != 0 {
+			closeRecordHandle(held)
+		}
+	}
 	p := &Peer{Platform: "windows", Transport: "npipe", ObservedAt: time.Now(),
 		User:    attr("user", u, ProofBound, "server process primary token read through retained process handle; rechecked before I/O"),
 		Process: attr("process", Process{PID: int(pid), StartTime: b.started}, ProofKernel, "pipe server PID with retained process creation time"),
 		Path:    attr("path", path, ProofBound, "image path read through retained server process handle"),
-		Package: unknown[string]("package", "not requested"), Code: unknown[Code]("code", "not requested")}
+		Package: unknown[string]("package", "not requested"), Code: unknown[Code]("code", "not requested"),
+		image: image}
 	return b, p, nil
 }
 

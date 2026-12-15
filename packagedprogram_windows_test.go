@@ -42,7 +42,7 @@ func TestPackagedProgramReadsAppExecutionAliases(t *testing.T) {
 		if !ok {
 			continue
 		}
-		direct, ok := PackagedProgram(target)
+		direct, ok, _ := PackagedProgram(target)
 		if !ok {
 			// A redirector whose package this account has no install folder
 			// for names no program.
@@ -51,7 +51,7 @@ func TestPackagedProgramReadsAppExecutionAliases(t *testing.T) {
 		if direct != PackagedProgramPrefix+family {
 			t.Errorf("%s: %s, want %s", target, direct, PackagedProgramPrefix+family)
 		}
-		if got, ok := PackagedProgram(alias); !ok || got != direct {
+		if got, ok, _ := PackagedProgram(alias); !ok || got != direct {
 			t.Errorf("alias %s: %q %t, want %s", alias, got, ok, direct)
 		}
 		checked++
@@ -63,7 +63,7 @@ func TestPackagedProgramReadsAppExecutionAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := PackagedProgram(self); ok {
+	if got, ok, _ := PackagedProgram(self); ok {
 		t.Fatalf("an unpackaged program names %s", got)
 	}
 	if _, ok := appExecLinkTarget(self); ok {

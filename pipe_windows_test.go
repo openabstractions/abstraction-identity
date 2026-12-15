@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openabstractions/abstraction-identity/internal/personfolders"
+	"github.com/openabstractions/abstraction-identity/testisolation/personfolders"
 	"golang.org/x/sys/windows"
 )
 

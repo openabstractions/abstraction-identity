@@ -35,3 +35,14 @@ func (c FrameClient) WithWait(wait time.Duration) FrameClient {
 	}
 	return c
 }
+
+// WithCallWait is WithWait for one generated call that declares a wait
+// (its wait_ms): the generated client widens its transport through it, as a
+// resolver widens the limit by the longest wait of a service.
+func (c FrameClient) WithCallWait(wait time.Duration) any { return c.WithWait(wait) }
+
+// WithCallWait widens the adapted client's own limit by one call's declared
+// wait; the retained context's deadline stays the whole budget.
+func (c contextFrameClient) WithCallWait(wait time.Duration) any {
+	return contextFrameClient{client: c.client.WithWait(wait), ctx: c.ctx}
+}

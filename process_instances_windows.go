@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -47,7 +46,7 @@ func processInstancesOfImage(ctx context.Context, path, key string) ([]Process, 
 	var unread []error
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
-		if entry.ProcessID == self || !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), name) {
+		if entry.ProcessID == self || !fileid.SamePathName(windows.UTF16ToString(entry.ExeFile[:]), name) {
 			continue
 		}
 		var s uint32
@@ -109,37 +108,44 @@ func imageProcess(ctx context.Context, pid uint32, sid *windows.SID, keys map[st
 	return Process{PID: int(pid), StartTime: started}, true, nil
 }
 
-func watchProcessInstanceEnd(ctx context.Context, p Process) (<-chan struct{}, error) {
+func watchProcessInstanceEnd(ctx context.Context, p Process) (<-chan struct{}, <-chan error, error) {
 	if p.PID <= 0 || uint64(p.PID) > uint64(^uint32(0)) || p.StartTime.IsZero() {
-		return nil, fmt.Errorf("identity: process instance pid %d has no creation time", p.PID)
+		return nil, nil, fmt.Errorf("identity: process instance pid %d has no creation time", p.PID)
 	}
 	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(p.PID))
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return nil, nil, fmt.Errorf("%w: pid %d runs no process", ErrPeerGone, p.PID)
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	started, err := processStartTime(h)
 	if err == nil && !started.Equal(time.Unix(0, p.StartTime.UnixNano())) {
-		err = fmt.Errorf("identity: pid %d names another process than the one started %s", p.PID, p.StartTime)
+		err = fmt.Errorf("%w: pid %d names another process than the one started %s", ErrPeerGone, p.PID, p.StartTime)
 	}
 	if err != nil {
 		windows.CloseHandle(h)
-		return nil, err
+		return nil, nil, err
 	}
 	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		windows.CloseHandle(h)
-		return nil, err
+		return nil, nil, err
 	}
 	release := context.AfterFunc(ctx, func() { _ = windows.SetEvent(stop) })
 	ended := make(chan struct{})
+	failed := make(chan error, 1)
 	go func() {
 		defer windows.CloseHandle(h)
 		defer windows.CloseHandle(stop)
 		defer release()
-		event, _ := windows.WaitForMultipleObjects([]windows.Handle{h, stop}, false, windows.INFINITE)
-		if event == windows.WAIT_OBJECT_0 {
+		event, err := windows.WaitForMultipleObjects([]windows.Handle{h, stop}, false, windows.INFINITE)
+		switch {
+		case err != nil:
+			failed <- fmt.Errorf("identity: the watch of pid %d failed: %w", p.PID, err)
+		case event == windows.WAIT_OBJECT_0:
 			close(ended)
 		}
 	}()
-	return ended, nil
+	return ended, failed, nil
 }

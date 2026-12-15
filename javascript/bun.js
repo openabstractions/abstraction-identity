@@ -1,6 +1,6 @@
 import {createRequire} from 'node:module';
 import {isAbsolute} from 'node:path';
-import {checkFrame, FrameError, refusalCode, requestBound, Status} from './index.js';
+import {busyRepeated, checkFrame, FrameError, refusalCode, sendParts, Status} from './index.js';
 import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 import {platformFile, platformIdentity, platformLibrary, platformPackage} from './platform.js';
 
@@ -65,7 +65,8 @@ function validExpectation(server) {
 }
 
 function freezeExpectation(server) {
-  return Object.freeze({principalKind: server.principalKind, principal: server.principal, program: server.program});
+  return Object.freeze({principalKind: server.principalKind, principal: server.principal, program: server.program,
+    runtimeSigned: server.runtimeSigned === true});
 }
 
 /**
@@ -78,7 +79,9 @@ const validTimeout = (t) => t === null || (Number.isFinite(t) && t >= 0 && t <= 
 /** The call's end: the caller's deadline, its timeout from now, or none (IPC-D1). */
 const callEnd = (deadline, timeout) => deadline ?? (timeout === null ? Infinity : performance.now() + timeout);
 
-async function bounded(deadline, cancellation, request) {
+// With frame, one worker carries a request in parts: begin, each part's copy,
+// the end, and the release.
+async function bounded(deadline, cancellation, request, frame = null) {
   if (cancellation?.aborted) throw new FrameError(Status.Cancelled, 'waiting cancelled');
   if (deadline - performance.now() <= 0) throw new FrameError(Status.Timeout, 'waiting budget exhausted');
   if (active >= maxActive) throw new FrameError(Status.InternalError, 'native call capacity exhausted');
@@ -113,18 +116,31 @@ async function bounded(deadline, cancellation, request) {
   let worker;
   try {
     worker = new Worker(new URL('./bun-worker.js', import.meta.url), {type: 'module'});
-    const result = await new Promise((resolve, reject) => {
-      worker.onmessage = (event) => resolve(event.data);
-      worker.onerror = reject;
-      worker.postMessage({...request, library: api.path, cancellation: nativeCancellation,
-        ...(request.timedHead ? {timedDeadline: performance.timeOrigin + deadline} : {}),
-        timeout: Number.isFinite(deadline) ? Math.min(noBudget - 1, Math.max(0, Math.floor(deadline - performance.now()))) : noBudget});
-    });
-    if (result.status !== Status.Ok) {
+    const waiting = [];
+    worker.onmessage = (event) => waiting.shift().resolve(event.data);
+    worker.onerror = (error) => { for (const each of waiting.splice(0)) each.reject(error); };
+    const ask = (message, transfer = []) => new Promise((resolve, reject) => {
+      waiting.push({resolve, reject});
+      worker.postMessage(message, transfer);
+    }).then((result) => {
+      if (result.status === Status.Ok) return result;
       const status = stopped === 'timeout' && result.status === Status.Cancelled ? Status.Timeout : result.status;
       throw new FrameError(status, result.message || 'native operation failed', result.sent ?? 0, refusalCode(status));
-    }
-    return result;
+    });
+    const first = () => ({...request, library: api.path, cancellation: nativeCancellation,
+      ...(request.timedHead ? {timedDeadline: performance.timeOrigin + deadline} : {}),
+      timeout: Number.isFinite(deadline) ? Math.min(noBudget - 1, Math.max(0, Math.floor(deadline - performance.now()))) : noBudget});
+    if (!frame) return await ask(first());
+    return await busyRepeated(async () => {
+      try {
+        await ask({...first(), op: 'begin', frameLength: frame.byteLength});
+        return await sendParts(frame, async (bytes, end) => {
+          const copy = bytes.slice();
+          const result = await ask({op: end ? 'end' : 'part', bytes: copy}, [copy.buffer]);
+          return end ? result : result.answered;
+        });
+      } finally { await ask({op: 'release'}).catch(() => {}); }
+    });
   } finally {
     clearTimeout(timer);
     cancellation?.removeEventListener('abort', abort);
@@ -172,7 +188,8 @@ export class BunNativeConnector {
       throw new TypeError('invalid selection waiting');
     }
     const result = await bounded(callEnd(deadline, timeout), cancellation, {op: 'select'});
-    const server = {principalKind: result.principalKind, principal: result.principal, program: result.program};
+    const server = {principalKind: result.principalKind, principal: result.principal, program: result.program,
+      runtimeSigned: true};
     if (!validExpectation(server)) throw new FrameError(Status.InternalError, 'invalid native runtime identity');
     return freezeExpectation(server);
   }
@@ -231,18 +248,19 @@ export class BunFrameTransport {
   }
 
   async #call(frame, reply, timedHead, timedTail) {
-    checkFrame(frame, this.maxFrame);
-    const bound = requestBound(this.maxFrame, frame.byteLength);
+    const continued = checkFrame(frame, this.maxFrame);
+    const bound = this.maxFrame;
     const deadline = callEnd(this.deadline, this.timeout);
-    const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, bound, reply, sessions:this.sessions};
-    if (reply && Number.isFinite(deadline) && this.sessions && !this.endpoint.startsWith('xpc:') &&
+    const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame: continued ? null : frame,
+      maxFrame: this.maxFrame, bound, reply, sessions: this.sessions};
+    if (!continued && reply && Number.isFinite(deadline) && this.sessions && !this.endpoint.startsWith('xpc:') &&
         timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
         timedHead.byteLength + 10 + timedTail.byteLength <= bound) {
       // Copy only the supplied spans, independently of their caller-owned buffers.
       request.timedHead = new Uint8Array(timedHead);
       request.timedTail = new Uint8Array(timedTail);
     }
-    const result = await bounded(deadline, this.cancellation, request);
+    const result = await bounded(deadline, this.cancellation, request, continued ? frame : null);
     return reply ? new Uint8Array(result.reply) : undefined;
   }
 

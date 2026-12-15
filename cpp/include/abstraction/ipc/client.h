@@ -31,7 +31,7 @@ OA_IPC_API uint32_t oa_ipc_version(void);
 enum { OA_IPC_FEATURE_XPC = 1, OA_IPC_FEATURE_RUNTIME_ACTIVATION = 2,
        OA_IPC_FEATURE_SINGLE_EXCHANGE = 4, OA_IPC_FEATURE_OPEN_FAILURE = 8,
        OA_IPC_FEATURE_TIMED_CALL = 16, OA_IPC_FEATURE_CALLER_BUDGET = 32,
-       OA_IPC_FEATURE_LARGE_REQUEST = 64 };
+       OA_IPC_FEATURE_RUNTIME_SIGNER = 64, OA_IPC_FEATURE_CONTINUED = 128 };
 OA_IPC_API uint32_t oa_ipc_features(void);
 /* Accepted by every timeout_ms entry point. Zero still expires immediately.
    A library without FEATURE_CALLER_BUDGET reads NO_BUDGET as about 49.7 days. */
@@ -75,7 +75,15 @@ OA_IPC_API oa_ipc_status oa_ipc_open_cancelable(const char* endpoint, size_t len
    paths must be local drive-absolute paths. The running image is bound to the
    program by file identity (volume and file ID, or st_dev and st_ino), after
    the principal check. Paths describe OS process identity, not signed code.
-   Version 1 requires struct_size=sizeof(oa_ipc_server_expectation), version=1.
+   Version 1 requires struct_size=OA_IPC_SERVER_EXPECTATION_V1_SIZE or more and
+   version=1, and reads only the version 1 fields. Version 2 requires
+   struct_size=sizeof(oa_ipc_server_expectation) and version=2, and adds
+   require_runtime_signer: nonzero asks for this account's OpenAbstractions
+   runtime, whose image is checked by its publisher once per server process
+   instance, as runtime activation checks it. A library that reads the field
+   reports OA_IPC_FEATURE_RUNTIME_SIGNER; send version 2 only to such a library.
+   On Linux this library reads no signature file yet: it writes one log line per
+   server process and refuses nothing. oa_ipc_selected_server answers version 1.
    Input spans are copied during open and need only remain valid for that call.
    A Windows retained process handle binds PID, creation time, image and primary
    token SID. Linux requires SO_PEERPIDFD and rechecks the retained image.
@@ -106,7 +114,10 @@ typedef struct oa_ipc_server_expectation {
     size_t principal_length;
     const char* program;
     size_t program_length;
+    uint32_t require_runtime_signer; /* version 2 */
+    uint32_t reserved2;              /* version 2; zero */
 } oa_ipc_server_expectation;
+#define OA_IPC_SERVER_EXPECTATION_V1_SIZE (offsetof(oa_ipc_server_expectation, require_runtime_signer))
 /* Select independent installed-runtime identity, without connecting or activating.
    The returned immutable snapshot owns its strings. Its expectation remains valid
    until release and may be passed to open_verified, which copies it.
@@ -197,21 +208,36 @@ OA_IPC_API void oa_ipc_close(oa_ipc_connection*);
    write attempt. All later negotiation/fallback/reused/write/read failures keep
    their existing status. XPC never supplies this classification. Calls without
    this flag retain statuses 0..9. The confirmed payload count is unchanged. */
+/* FEATURE_CONTINUED: CALL_CONTINUED sends a request past ipc_default_max_frame
+   bytes as parts of that size (IPC-S13), copying none, on a channel or XPC
+   server that answered capability_continued, with sessions or without; to
+   another endpoint nothing is sent: TOO_LARGE, *sent 0 (BUSY if a channel is
+   declined for now). A stop between parts cancels the call. Such a request is
+   never retimed. oa_ipc_call_begin opens the same call for a caller that hands
+   over its request part by part: each oa_ipc_call_part takes exactly
+   ipc_default_max_frame bytes, and oa_ipc_call_end the last 1 to that many,
+   waits and answers as oa_ipc_session_call. The budget, the cancellation (valid
+   until release) and flags given to begin bound the whole call. A part that
+   finds the call answered already sets *answered and sends nothing; end then
+   sends nothing and returns that answer. One function at a time per call, and
+   none after end: either is INVALID_ARGUMENT. release frees the call and
+   cancels one not yet ended. BUSY from end means nothing ran: a caller that
+   kept every byte may send the request again; CALL_CONTINUED does so itself. */
 enum { OA_IPC_CALL_ONE_WAY = 1, OA_IPC_CALL_SINGLE_EXCHANGE = 2,
-       OA_IPC_CALL_REPORT_OPEN_FAILURE = 4, OA_IPC_CALL_LARGE_REQUEST = 8 };
-/* With FEATURE_LARGE_REQUEST, LARGE_REQUEST says the caller set no maximum of
-   its own, so the endpoint's stated size bounds the request. A request over
-   1 MiB to an endpoint that states none, or over the stated size, returns
-   TOO_LARGE before the request header is written. An endpoint's own refusal
-   returns TOO_LARGE, or BUSY when it already holds as many large requests as it
-   allows; a BUSY call may be sent again. Each means the call was never
-   dispatched, and *sent is zero. The size is read from a channel's answer, so a
-   single exchange or an xpc: endpoint states none.
-   An endpoint may refuse a request of up to 1 MiB for the memory its content
-   takes; that answer is TOO_LARGE or BUSY with or without this flag.
-   Without this flag the refusals of a larger request return INVALID_ARGUMENT, and one
-   over 1 MiB still goes to an endpoint that states no size. */
+       OA_IPC_CALL_REPORT_OPEN_FAILURE = 4, OA_IPC_CALL_CONTINUED = 8 };
+/* An endpoint may refuse a request before dispatch: TOO_LARGE when the memory
+   its content takes is more than the caller's whole share, BUSY when it does
+   not take the request now; a BUSY call may be sent again. Each means the call
+   was never dispatched, and *sent is zero. */
 typedef struct oa_ipc_reply oa_ipc_reply;
+typedef struct oa_ipc_call oa_ipc_call;
+OA_IPC_API oa_ipc_status oa_ipc_call_begin(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation*, const oa_ipc_server_expectation*, size_t frame_length, uint32_t max_reply,
+    uint32_t flags, oa_ipc_call** out);
+OA_IPC_API oa_ipc_status oa_ipc_call_part(oa_ipc_call*, const void* part, size_t length, uint8_t* answered);
+OA_IPC_API oa_ipc_status oa_ipc_call_end(oa_ipc_call*, const void* last, size_t length,
+    oa_ipc_reply** reply, size_t* sent);
+OA_IPC_API void oa_ipc_call_release(oa_ipc_call*);
 OA_IPC_API oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length,
     uint32_t timeout_ms, oa_ipc_cancellation*, const oa_ipc_server_expectation*,
     const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,

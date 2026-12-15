@@ -13,8 +13,8 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/fileid"
-	"github.com/openabstractions/abstraction-identity/internal/personfolders"
 	"github.com/openabstractions/abstraction-identity/placetest"
+	"github.com/openabstractions/abstraction-identity/testisolation/personfolders"
 )
 
 var shortTempReason string
@@ -326,6 +326,17 @@ func build(t *testing.T, c placetest.Case) (fixture, skip) {
 		return fixture{a: f, b: filepath.Dir(f), change: func() error { return os.Rename(f, filepath.Join(root, "file.txt")) }}, ""
 	case "trailing":
 		return fixture{a: filepath.Join(root, "name."), b: filepath.Join(root, "name")}, ""
+	case "verbatim":
+		f := write(t, filepath.Join(root, "a folder", "file.txt"))
+		return fixture{a: `\\?\` + f, b: f}, ""
+	case "forward-slash":
+		f := write(t, filepath.Join(root, "a folder", "file.txt"))
+		return fixture{a: filepath.ToSlash(f), b: f}, ""
+	case "localhost-share":
+		// The share spelling is refused before any open (LocalPath), so the
+		// row contacts no host.
+		f := write(t, filepath.Join(root, "file.txt"))
+		return fixture{a: `\\localhost\` + strings.Replace(f, ":", "$", 1), b: f}, ""
 	case "trailing-space":
 		return fixture{a: filepath.Join(root, "name "), b: filepath.Join(root, "name")}, ""
 	case "wof":
@@ -471,6 +482,18 @@ func run(t *testing.T, c placetest.Case, f fixture) string {
 		}
 		kb, err := identity.FileKey(f.a)
 		return answer(err, "", "same", "different", ka == kb)
+	case "SamePath":
+		same, err := fileid.SamePath(f.a, f.b)
+		return answer(err, "", "same", "different", same)
+	case "SameName":
+		same := fileid.SameName(f.a, f.b)
+		if same != (fileid.NameKey(f.a) == fileid.NameKey(f.b)) {
+			t.Errorf("%s: SameName and NameKey disagree for %q and %q", c.ID, f.a, f.b)
+		}
+		if same {
+			return "same"
+		}
+		return "different"
 	case "SamePathName":
 		if identity.SamePathName(f.a, f.b) {
 			return "same"
@@ -847,5 +870,108 @@ func TestOldFunctionsAnswerAsFileidOverCases(t *testing.T) {
 				t.Errorf("program functions: identity answers %s, fileid answers %s", oldP, ownP)
 			}
 		})
+	}
+}
+
+// placeAnswer answers a row through fileid.Place: the entry a caller takes
+// and the operation that asks the row's question. A row whose fixture
+// changes between two reads is answered by its first read only.
+func placeAnswer(c placetest.Case, f fixture) (string, bool) {
+	a, b := fileid.PlaceOfKey(f.a), fileid.PlaceOfKey(f.b)
+	switch c.Op {
+	case "SameFile":
+		ka, err := a.ID()
+		if err != nil {
+			return answer(err, "", "", "", false), true
+		}
+		kb, err := b.ID()
+		return answer(err, "", "same", "different", ka == kb), true
+	case "Within":
+		if _, err := os.Lstat(f.b); err != nil {
+			// Within refuses a folder that does not exist; In answers for it.
+			return "", false
+		}
+		in, err := a.In(b)
+		if err != nil {
+			return answer(err, "", "", "", false), true
+		}
+		// In also answers for a folder still to be created; the row's
+		// folder exists, and there In is Within.
+		return answer(nil, "", "within", "outside", in), true
+	case "PlaceKey":
+		if f.b != "" || f.change != nil {
+			return "", false
+		}
+		_, err := a.FinalKey()
+		return answer(err, "reserved", "local", "", true), true
+	case "SamePath":
+		if a.Local() != nil || b.Local() != nil {
+			// Off the volume SamePath answers by name (Key); Same by Text.
+			return "", false
+		}
+		same, err := a.Same(b)
+		return answer(err, "", "same", "different", same), true
+	case "SameName":
+		if !filepath.IsAbs(f.a) || !filepath.IsAbs(f.b) {
+			// A relative name keys as itself and matches nothing.
+			return "", false
+		}
+		if a.Key() == b.Key() {
+			return "same", true
+		}
+		return "different", true
+	case "LocalPath":
+		return answer(a.Local(), "", "local", "", true), true
+	}
+	return "", false
+}
+
+// TestPlaceAnswersOverCases answers every row whose question Place asks
+// through Place's operations, on the row's own fixture, and requires the
+// row's recorded current answer: Place keeps every answer of the functions
+// it replaces.
+func TestPlaceAnswersOverCases(t *testing.T) {
+	table, _, err := placetest.Load()
+	if errors.Is(err, placetest.ErrNoTable) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for _, c := range table.Rows {
+		c := c
+		t.Run(c.ID, func(t *testing.T) {
+			if !c.ForThisPlatform() || c.Skip != "" || c.External != nil || elsewhere(c) != "" || c.Current == "observed" {
+				t.Skip("not run here")
+			}
+			if c.Op == "LocalPath" && c.B != "" {
+				t.Skip("its fixture is a link whose target the guard keeps closed")
+			}
+			switch c.Op {
+			case "SameFile", "Within", "PlaceKey", "SamePath", "SameName", "LocalPath":
+			default:
+				t.Skip("Place does not ask this row's question")
+			}
+			f, why := build(t, c)
+			if why != "" {
+				t.Skip(string(why))
+			}
+			var got string
+			var ok bool
+			if err := guarded(t, f.b, func() error { got, ok = placeAnswer(c, f); return nil }); err != nil {
+				t.Skipf("the row's fixture is not opened here: %v", err)
+			}
+			if !ok {
+				t.Skip("the row reads twice or asks off the volume")
+			}
+			ran++
+			if got != c.Current {
+				t.Errorf("%s through Place: %s(%q, %q) = %s, recorded current answer %s", c.ID, c.Op, f.a, f.b, got, c.Current)
+			}
+		})
+	}
+	if ran == 0 {
+		t.Fatal("no row ran through Place")
 	}
 }

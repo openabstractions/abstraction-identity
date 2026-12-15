@@ -29,7 +29,7 @@ static oa_ipc_status open_as(oa_ipc_server_expectation expected, const char* pro
 
 int main(void) {
     oa_ipc_server_expectation expected = {0};
-    expected.struct_size = sizeof(expected);
+    expected.struct_size = OA_IPC_SERVER_EXPECTATION_V1_SIZE;
     expected.version = 1;
 #ifdef _WIN32
     expected.principal_kind = OA_IPC_PRINCIPAL_WINDOWS_SID;
@@ -47,7 +47,9 @@ int main(void) {
     CHECK(oa_ipc_open_verified("absent",6,1000,cancel,&expected,&connection) == OA_IPC_CANCELLED);
     CHECK(connection == NULL);
     oa_ipc_cancellation_release(cancel);
-    expected.version = 2;
+    expected.version = 3;
+    CHECK(oa_ipc_open_verified("absent",6,1000,NULL,&expected,&connection) == OA_IPC_INVALID_ARGUMENT);
+    expected.version = 2; /* version 2 needs its full size */
     CHECK(oa_ipc_open_verified("absent",6,1000,NULL,&expected,&connection) == OA_IPC_INVALID_ARGUMENT);
     expected.version = 1;
 
@@ -75,6 +77,26 @@ int main(void) {
     CHECK(memcmp(reply,"payload",7) == 0);
     oa_ipc_close(connection);
     CHECK(fixture_finish() == 7);
+
+    /* client_refuses_unsigned_runtime: this test program is unsigned and sits
+       in a folder its own account can change. Asked for the runtime's
+       publisher, Windows refuses it before any byte is sent; Linux reads no
+       signature file yet, logs and connects. */
+    {
+        CHECK(oa_ipc_features() & OA_IPC_FEATURE_RUNTIME_SIGNER);
+        oa_ipc_server_expectation runtime = expected;
+        runtime.struct_size = sizeof(runtime);
+        runtime.version = 2;
+        runtime.require_runtime_signer = 1;
+#ifdef _WIN32
+        CHECK(open_as(runtime, expected.program) == OA_IPC_UNTRUSTED);
+        CHECK(open_as(runtime, expected.program) == OA_IPC_UNTRUSTED); /* the one verdict holds */
+#else
+        CHECK(open_as(runtime, expected.program) == OA_IPC_OK);
+#endif
+        /* A version 1 expectation of the previous binding's size keeps its meaning. */
+        CHECK(open_as(expected, expected.program) == OA_IPC_OK);
+    }
 
     /* PT-5a: the image is matched by file identity. Another name for the
        running image (a hard link, then that link renamed) keeps the check;

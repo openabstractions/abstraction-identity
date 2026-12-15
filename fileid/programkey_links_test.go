@@ -55,7 +55,7 @@ func TestSameSubjectProgramRefusesASwappedLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ProgramKey(program) == "" || !SameNormalizedSubjectProgram(program, real) {
+	if ProgramKey(program) == "" || !SubjectPlace(program).SameSubject(SubjectPlace(real), nil, nil) {
 		t.Fatalf("the temporary folder's spelling %q lost its key", program)
 	}
 }

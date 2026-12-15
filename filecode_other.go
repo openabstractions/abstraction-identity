@@ -10,13 +10,6 @@ func verifyOpenFile(*os.File, string, *Options) (Code, Proof, error) {
 	return Code{}, ProofNone, ErrUnimplemented
 }
 
-func verifyHeldFileCaptured(_ *os.File, _ *Options, keys *SignerKeys) (Code, Proof, error) {
-	if keys != nil {
-		*keys = SignerKeys{}
-	}
-	return Code{}, ProofNone, ErrUnimplemented
-}
-
 func verifyPathFile(string, *Options) (Code, Proof, error) {
 	return Code{}, ProofNone, ErrUnimplemented
 }

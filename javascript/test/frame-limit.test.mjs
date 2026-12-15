@@ -26,3 +26,11 @@ test('a frame over the binding maximum is refused before sending with a typed co
     }, `${Transport.name} invalid input`);
   }
 });
+
+// Past the default maximum a request travels in parts (IPC-S13); a receiver
+// without the bit answers too_large (conformance/clients/continued).
+test('a request over one frame at the default maximum goes in parts, over a set maximum it is refused', () => {
+  assert.equal(ipc.checkFrame(new Uint8Array(1 << 20), 1 << 20), false);
+  assert.equal(ipc.checkFrame(new Uint8Array((1 << 20) + 1), 1 << 20), true);
+  assert.throws(() => ipc.checkFrame(new Uint8Array(9), 8), (error) => error.status === Status.InvalidArgument);
+});

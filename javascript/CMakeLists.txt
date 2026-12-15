@@ -45,6 +45,6 @@ string(JSON files_length LENGTH "${package_json}" files)
 string(JSON installed_package_json SET "${package_json}" files "${files_length}" "\"native/oa_ipc_node.node\"")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/package.json" "${installed_package_json}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/package.json" index.js index.d.ts bun.js bun.d.ts bun-worker.js
-  platform.js platform.d.ts README.md DESTINATION .)
+  platform.js platform.d.ts runtime-signer.js runtime-signer.d.ts README.md DESTINATION .)
 # The transport constants index.js and bun.js import (scripts/generate.targets).
 install(DIRECTORY js DESTINATION .)

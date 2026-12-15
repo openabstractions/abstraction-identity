@@ -96,7 +96,12 @@ func (k *FramedCall) watchOverrun() {
 	}
 }
 
-func (k *FramedCall) markEnded() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) }
+// markEnded keeps the first moment the call ended, with its monotonic
+// reading, so a corrected wall clock does not change the overrun.
+func (k *FramedCall) markEnded() {
+	now := time.Now()
+	k.ended.CompareAndSwap(nil, &now)
+}
 
 // watchParkedOverrun moves the watch to a parked call's own context and
 // reply time: the context the call was read under ends when the call parks,
@@ -124,10 +129,10 @@ func (k *FramedCall) reportOverrun() {
 		k.overrunTimer.Stop()
 	}
 	ended := k.ended.Load()
-	if ended == 0 {
+	if ended == nil {
 		return
 	}
-	if overrun := time.Since(time.Unix(0, ended)); overrun > IOIdle() {
+	if overrun := time.Since(*ended); overrun > IOIdle() {
 		service, method := frameServiceMethod(k.Frame)
 		log.Printf("listen: handler of %s.%s returned %v after its call ended", service, method, overrun.Round(time.Millisecond))
 	}

@@ -15,7 +15,6 @@ export {
   ipcNoMemory,
   ipcOk,
   ipcProofUnavailable,
-  ipcRequestMaxFrame,
   ipcTimeout,
   ipcTooLarge,
   ipcUntrusted,

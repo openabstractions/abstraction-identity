@@ -1,6 +1,7 @@
 """Shared native client transport. The operator supplies an installed ABI library."""
 from dataclasses import dataclass
 import ctypes as C
+import logging
 import math
 import os
 import sys
@@ -15,7 +16,7 @@ from .constants import (
     IPC_IO_ERROR as IO_ERROR, IPC_INVALID_ARGUMENT as INVALID_ARGUMENT,
     IPC_NO_MEMORY as NO_MEMORY, IPC_INTERNAL_ERROR as INTERNAL_ERROR,
     IPC_CANCELLED as CANCELLED, IPC_UNTRUSTED as UNTRUSTED,
-    IPC_PROOF_UNAVAILABLE as PROOF_UNAVAILABLE,
+    IPC_PROOF_UNAVAILABLE as PROOF_UNAVAILABLE, IPC_TOO_LARGE as TOO_LARGE,
     IPC_DEFAULT_MAX_FRAME, IPC_CLIENT_MAX_FRAME,
     IPC_DEFAULT_CALL_BUDGET_MS as IPC_DEFAULT_CALL_BUDGET_MS)
 
@@ -41,6 +42,7 @@ class ServerExpectation:
     principal_kind: int
     principal: str
     program: str
+    runtime_signed: bool = False
 
     def __post_init__(self):
         if self.principal_kind not in (1, 2) or any(
@@ -72,6 +74,30 @@ class _Expectation(C.Structure):
                 ("principal_kind", C.c_uint32), ("reserved", C.c_uint32),
                 ("principal", C.c_char_p), ("principal_length", C.c_size_t),
                 ("program", C.c_char_p), ("program_length", C.c_size_t)]
+
+
+class _Expectation2(_Expectation):
+    _fields_ = [("require_runtime_signer", C.c_uint32), ("reserved2", C.c_uint32)]
+
+
+_FEATURE_RUNTIME_SIGNER = 64
+_unchecked_publisher_noted = threading.Event()
+
+
+def _native_expectation(server, available):
+    """The native expectation for server. A runtime_signed expectation asks
+    the library for the publisher check when it reports that it reads it;
+    an older library gets version 1, and the process logs that once."""
+    principal, program = server.principal.encode("utf-8"), server.program.encode("utf-8")
+    if server.runtime_signed and available & _FEATURE_RUNTIME_SIGNER:
+        return _Expectation2(C.sizeof(_Expectation2), 2, server.principal_kind, 0,
+                             principal, len(principal), program, len(program), 1, 0)
+    if server.runtime_signed and not _unchecked_publisher_noted.is_set():
+        _unchecked_publisher_noted.set()
+        logging.getLogger("abstraction.ipc").warning(
+            "this library cannot check the runtime's publisher; connecting as before")
+    return _Expectation(C.sizeof(_Expectation), 1, server.principal_kind, 0,
+                        principal, len(principal), program, len(program))
 
 
 _FEATURE_TIMED_CALL = 16
@@ -343,6 +369,20 @@ class FrameTransport:
             deadline=deadline,
             cancellation=cancellation, max_frame=self.max_frame, server=self.server, sessions=self.sessions)
 
+    def with_call_wait(self, wait_ms):
+        """Return this endpoint with each call's timeout widened by wait_ms.
+
+        wait_ms is the time the receiver may hold one call's reply, as a
+        generated call's wait_ms argument declares it. An absolute deadline, no
+        timeout or a wait of zero leaves the transport as it is.
+        """
+        if self.deadline is not None or not self.timeout or self.timeout < 0 or type(wait_ms) is not int or wait_ms <= 0:
+            return self
+        import copy
+        widened = copy.copy(self)
+        widened.timeout = min(self.timeout + wait_ms / 1000, 4294967)
+        return widened
+
     def call_scope(self):
         """Return an independent transport sharing one composite-call deadline.
 
@@ -354,11 +394,10 @@ class FrameTransport:
         return FrameTransport.with_waiting(self, deadline=deadline, cancellation=self.cancellation)
 
     def _expectation(self):
-        principal, program = self.server.principal.encode("utf-8"), self.server.program.encode("utf-8")
-        return _Expectation(C.sizeof(_Expectation), 1, self.server.principal_kind, 0,
-                            principal, len(principal), program, len(program))
+        features = getattr(self.library, "_features", None)
+        return _native_expectation(self.server, features() if features is not None else 0)
 
-    def _session(self, frame, reply, single, report_open, timed, deadline):
+    def _session(self, frame, reply, single, flags, timed, deadline):
         retime = self._retime(*timed) if timed is not None else None
         from .runtime import _borrow_signal
         answer, sent = C.c_void_p(), C.c_size_t()
@@ -368,7 +407,7 @@ class FrameTransport:
             args = (
                 self.endpoint, len(self.endpoint), millis, signal, C.byref(expected) if expected is not None else None,
                 frame, len(frame), self.max_frame,
-                (0 if reply else 1) | (2 if single else 0) | (4 if report_open else 0))
+                (0 if reply else 1) | (2 if single else 0) | flags)
             if retime is None:
                 status = self.library._session_call(*args, C.byref(answer), C.byref(sent))
             else:
@@ -414,15 +453,21 @@ class FrameTransport:
         return retime
 
     def _call(self, frame, reply, timed=None):
-        if not isinstance(frame, bytes) or len(frame) > self.max_frame:
+        if not isinstance(frame, bytes) or (len(frame) > self.max_frame and self.max_frame != IPC_DEFAULT_MAX_FRAME):
             raise FrameError(INVALID_ARGUMENT, "frame must be bounded bytes")
-        deadline = _call_deadline(self.timeout, self.deadline)
-        message_endpoint = self.endpoint.startswith(b"xpc:")
         features = getattr(self.library, "_features", None)
         available = features() if features is not None else 0
+        # A request past the default frame travels in parts on the endpoint's
+        # channel whatever the sessions setting (IPC-S13): call flag 8 to a
+        # library with feature 128. Otherwise nothing is sent.
+        parts = 8 if len(frame) > self.max_frame else 0
+        if parts and not available & 128:
+            raise FrameError(TOO_LARGE, "request larger than one frame; nothing was sent")
+        deadline = _call_deadline(self.timeout, self.deadline)
+        message_endpoint = self.endpoint.startswith(b"xpc:")
         if message_endpoint and not available & 1:
             raise FrameError(PROOF_UNAVAILABLE, "native message transport unavailable")
-        single = not self.sessions and not message_endpoint
+        single = not self.sessions and not message_endpoint and not parts
         if (getattr(self.library, "_session_call", None) is None or
                 (single and not available & 4)):
             raise FrameError(PROOF_UNAVAILABLE, "native framed transport unavailable")
@@ -431,7 +476,7 @@ class FrameTransport:
                                   getattr(self.library, "_session_call_timed", None) is None or
                                   len(timed[0]) + 10 + len(timed[1]) > self.max_frame):
             timed = None
-        return self._session(frame, reply, single, not message_endpoint and bool(available & 8), timed, deadline)
+        return self._session(frame, reply, single, parts | (4 if not message_endpoint and available & 8 else 0), timed, deadline)
 
     def exchange_frame(self, frame):
         return self._call(frame, True)

@@ -58,15 +58,23 @@ func TestPackageFamilyIgnoresVersionAndArchitecture(t *testing.T) {
 	}
 }
 
-// A signed package names the subject by family when the image lies inside the
-// package's installed folder. An image elsewhere, run with the package's
-// identity, keeps its path, as does a caller without a package. The path must
-// meet the path proof.
+// A program in the installed folder of the package its process carries is
+// named by its family. An image elsewhere, run with the package's identity,
+// keeps its path. The path must meet the path proof.
 func TestSubjectProgramPrefersASignedPackageFamily(t *testing.T) {
 	installed := subjectProgramDir(t)
 	image := filepath.Join(installed, "app", "app.exe")
-	saved := packageInstallPath
-	defer func() { packageInstallPath = saved }()
+	// The package address needs the image read: it shows no foreign code.
+	if err := os.MkdirAll(filepath.Dir(image), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(image, []byte("an app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved, savedRooted, savedSigned := packageInstallPath, packageRooted, packageSigned
+	defer func() { packageInstallPath, packageRooted, packageSigned = saved, savedRooted, savedSigned }()
+	packageRooted = func(string) (bool, error) { return true, nil }
+	packageSigned = func(string) (bool, error) { return true, nil }
 	packageInstallPath = func(full string) (string, error) {
 		if full != "Claude_2.110.0.0_x64__pzs8sxrjxfjjc" {
 			t.Fatalf("install path asked for %q", full)
@@ -93,7 +101,7 @@ func TestSubjectProgramPrefersASignedPackageFamily(t *testing.T) {
 	peer.Path = attr("path", image, ProofBound, "fixture")
 	peer.Package = unknown[string]("package", "an ordinary executable")
 	if got, err := SubjectProgram(peer, ProofBound); err != nil || got != image {
-		t.Fatalf("unpackaged subject %q %v", got, err)
+		t.Fatalf("a process without the package identity, in a folder not named as its package, named %q %v", got, err)
 	}
 	if _, err := SubjectProgram(peer, ProofSigned); err == nil {
 		t.Fatal("a path below the required proof named a subject")

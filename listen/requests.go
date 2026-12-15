@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/bits"
 	"net"
 	"strconv"
 	"sync"
@@ -14,34 +13,24 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/fileid"
-	api "github.com/openabstractions/abstraction-identity/go/abstraction/identity/api"
 	framing "github.com/openabstractions/abstraction-identity/go/abstraction/ipc/framing"
 )
 
-// An endpoint may accept requests above DefaultMaxFrame. It states the size in
-// its capability answer, counts every such request against its caller before it
-// allocates, and refuses one it cannot take with a control that says the call
-// was never dispatched.
-
-// MaxRequestFrame is the largest request an endpoint may state.
-const MaxRequestFrame = uint32(api.IPCRequestMaxFrame)
+// A receiver refuses a request it does not dispatch with a control that says
+// so, and counts the memory a request's decoding takes against its caller.
 
 const (
 	// callerRequestBytes bounds the large requests one caller holds, and
 	// allRequestBytes those of every caller together.
 	callerRequestBytes = 128 << 20
 	allRequestBytes    = 256 << 20
-	// requestStep is the first buffer of a large request. The buffer then
-	// grows as bytes arrive.
-	requestStep = 1 << 20
 	// smallRequestWeight is the largest weight a request of up to
 	// DefaultMaxFrame has without being counted.
 	smallRequestWeight = 16 << 20
 
-	callRefused           = uint32(framing.ControlCallRefused)
-	capabilityRequestMask = uint32(framing.CapabilityRequestMask)
-	reasonTooLarge        = uint32(1)
-	reasonBusy            = uint32(2)
+	callRefused    = uint32(framing.ControlCallRefused)
+	reasonTooLarge = uint32(1)
+	reasonBusy     = uint32(2)
 )
 
 // ErrRequestBusy is the receiver's refusal with reason number 2: it
@@ -65,30 +54,6 @@ func (r *requestRefusal) Is(target error) bool { return target == ErrRequestNotS
 
 // errRequestTooLarge refuses a request before any of it is written.
 var errRequestTooLarge = fmt.Errorf("%w: %w", ErrRequestNotSent, ErrFrameTooLarge)
-
-// requestCapability is the capability bits that state max, rounded down to a
-// power of two. A size that is not above DefaultMaxFrame states nothing.
-func requestCapability(max uint32) uint32 {
-	if max <= DefaultMaxFrame {
-		return 0
-	}
-	n := uint32(bits.Len32(min(max, MaxRequestFrame)) - 1)
-	if uint32(1)<<n <= DefaultMaxFrame {
-		return 0
-	}
-	return n << uint32(framing.CapabilityRequestShift)
-}
-
-// statedRequest is the largest request a capability answer states, or zero. A
-// stated size below DefaultMaxFrame reads as DefaultMaxFrame, which every
-// endpoint accepts, and one above the channel's ceiling as that ceiling.
-func statedRequest(capabilities uint32) uint32 {
-	n := capabilities & capabilityRequestMask >> uint32(framing.CapabilityRequestShift)
-	if n == 0 {
-		return 0
-	}
-	return uint32(min(max(uint64(1)<<n, uint64(DefaultMaxFrame)), uint64(maxChannelFrame-1)))
-}
 
 // RequestCaller names who holds large requests: a verified account and program
 // across all its processes, or a paired key.
@@ -297,31 +262,9 @@ func (t *RequestTable) grant(caller RequestCaller, n int64) (release func(), err
 	}, nil
 }
 
-// requestSizer is a connection whose client read a stated request size.
-type requestSizer interface {
-	requestSize() (stated uint32, table *RequestTable)
-}
-
-// readGrowing reads n bytes into a buffer that never exceeds twice what has
-// arrived, starting at one step.
-func readGrowing(r io.Reader, n uint32) ([]byte, error) {
-	frame := make([]byte, 0, min(n, requestStep))
-	for uint64(len(frame)) < uint64(n) {
-		if len(frame) == cap(frame) {
-			grown := make([]byte, len(frame), min(2*uint64(cap(frame)), uint64(n)))
-			copy(grown, frame)
-			frame = grown
-		}
-		got, err := io.ReadFull(r, frame[len(frame):cap(frame)])
-		frame = frame[:len(frame)+got]
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, err
-		}
-	}
-	return frame, nil
+// requestTabler is a connection whose endpoint counts its requests.
+type requestTabler interface {
+	requestTable() *RequestTable
 }
 
 func refusalReason(err error) uint32 {
@@ -407,35 +350,14 @@ func completeRefusal(err error) bool {
 // defaultFrame reports a client whose caller set no maximum of its own.
 func (c FrameClient) defaultFrame() bool { return c.MaxFrame == 0 || c.MaxFrame == c.defaultMax }
 
-// requestLimit is the largest request this client sends to an endpoint that
-// answered capabilities. The caller's own maximum always applies.
-func (c FrameClient) requestLimit(capabilities uint32) uint32 {
-	own, stated := frameLimit(c.MaxFrame), statedRequest(capabilities)
-	switch {
-	case stated == 0:
-		if c.defaultFrame() {
-			return min(own, DefaultMaxFrame)
-		}
-		return own
-	case c.defaultFrame():
-		return stated
+// requestLimit is the largest request this client sends. A caller that set no
+// maximum of its own sends up to DefaultMaxFrame.
+func (c FrameClient) requestLimit() uint32 {
+	own := frameLimit(c.MaxFrame)
+	if c.defaultFrame() {
+		return min(own, DefaultMaxFrame)
 	}
-	return min(own, stated)
-}
-
-// asks reports whether a request over the client's own maximum goes to the
-// endpoint's answer for its limit: only a caller that set no maximum asks.
-func (c FrameClient) asks(length int) bool {
-	return c.Dialer == nil && !c.noChannel && c.defaultFrame() && uint64(length) < uint64(maxChannelFrame)
-}
-
-// timedLimit bounds the form of frame that carries timeout_ms. The member
-// never moves a request over DefaultMaxFrame, where it would be counted.
-func timedLimit(frame []byte, limit, capabilities uint32) uint32 {
-	if statedRequest(capabilities) != 0 && uint64(len(frame)) <= uint64(DefaultMaxFrame) {
-		return min(limit, DefaultMaxFrame)
-	}
-	return limit
+	return own
 }
 
 // discard reads past a body no call takes. A large one gets its own full idle
@@ -466,13 +388,15 @@ func (k *channelCall) refuseRequest(reason error) error {
 	return k.c.write(callRefused, k.id, word[:], deadline)
 }
 
-func (k *channelCall) requestSize() (uint32, *RequestTable) {
-	return statedRequest(k.c.s.capabilities), k.c.s.l.opts.Requests
-}
+func (k *channelCall) requestTable() *RequestTable { return k.c.s.l.opts.Requests }
 
 // streamDeadline moves the connection's read deadline while this call is
 // reading its own large body. The caller holds k.mu.
 func (k *channelCall) streamDeadline(t time.Time) error {
+	if k.continued {
+		// Each read of a part sets its own deadline (readParts).
+		return nil
+	}
 	if k.length <= DefaultMaxFrame {
 		return nil
 	}
@@ -484,9 +408,7 @@ func (k *channelCall) streamDeadline(t time.Time) error {
 	}
 }
 
-func (c *sessionCall) requestSize() (uint32, *RequestTable) {
-	return statedRequest(c.s.capabilities), c.s.l.opts.Requests
-}
+func (c *sessionCall) requestTable() *RequestTable { return c.s.l.opts.Requests }
 
 // refusing breaks the session and returns its connection, whose reply framing
 // a control bypasses.
@@ -497,7 +419,7 @@ func (c *sessionCall) refusing() io.Writer {
 	return c.s.pc
 }
 
-func (c *replayConn) requestSize() (uint32, *RequestTable) { return c.stated, c.table }
+func (c *replayConn) requestTable() *RequestTable { return c.table }
 
 // readingGate lets one caller read at most CallerShare requests at once. A
 // further request of that caller waits, unread, until one of its requests is

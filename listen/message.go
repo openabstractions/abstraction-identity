@@ -3,6 +3,7 @@ package listen
 import (
 	"context"
 	"errors"
+	"io"
 
 	identity "github.com/openabstractions/abstraction-identity"
 )
@@ -16,7 +17,11 @@ var errMessageLifetime = errors.New("listen: message transport supplied no reque
 // when its context ends or Close interrupts the transport; FramedCall supplies
 // the exactly-once guard and applies the shared reply limit.
 type receivedMessage struct {
-	frame        []byte
+	frame []byte
+	// parts reads a request in parts, whose frame is empty;
+	// refuseParts refuses it unread as too large.
+	parts        io.Reader
+	refuseParts  func() error
 	binding      *identity.Binding
 	done         <-chan struct{}
 	reply        func(context.Context, []byte) error

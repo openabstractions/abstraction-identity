@@ -6,6 +6,8 @@ package identity
 // already wrap. Everything else comes from there.
 
 import (
+	"errors"
+	"io/fs"
 	"syscall"
 	"unsafe"
 
@@ -211,8 +213,8 @@ func packagePathByFullName(fullName string) (string, error) {
 	//unchecked: SyscallN's error is the raw GetLastError, not meaningful without a failed primary return, which is checked below
 	r1, _, _ := syscall.SyscallN(procGetPackagePathByFullName.Addr(), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&n)), 0)
 	if syscall.Errno(r1) != syscall.ERROR_INSUFFICIENT_BUFFER || n == 0 {
-		if r1 == 0 {
-			return "", syscall.ERROR_NOT_FOUND
+		if r1 == 0 || syscall.Errno(r1) == syscall.ERROR_NOT_FOUND || syscall.Errno(r1) == appmodelErrorNoPackage {
+			return "", errors.Join(fs.ErrNotExist, syscall.ERROR_NOT_FOUND)
 		}
 		return "", syscall.Errno(r1)
 	}

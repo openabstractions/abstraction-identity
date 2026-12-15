@@ -167,3 +167,34 @@ func IdentityTestCodeCheckFailuresLeft(path string) int {
 	}
 	return 0
 }
+
+var identityTestImageReadFailures = map[string]int{}
+
+// IdentityTestFailImageRead exists only with oa_identitytest. The next times
+// readings of a process record's image file at path fail as a file that
+// cannot be opened now does. It holds until cleanup.
+func IdentityTestFailImageRead(t testing.TB, path string, times int) {
+	t.Helper()
+	key := CanonicalProgramPath(path)
+	identityTestFailMu.Lock()
+	identityTestImageReadFailures[key] = times
+	identityTestFailMu.Unlock()
+	t.Cleanup(func() {
+		identityTestFailMu.Lock()
+		delete(identityTestImageReadFailures, key)
+		identityTestFailMu.Unlock()
+	})
+}
+
+// identityTestImageReadFailure reports whether IdentityTestFailImageRead
+// fails this reading of imagePath.
+func identityTestImageReadFailure(imagePath string) bool {
+	key := CanonicalProgramPath(imagePath)
+	identityTestFailMu.Lock()
+	defer identityTestFailMu.Unlock()
+	if identityTestImageReadFailures[key] <= 0 {
+		return false
+	}
+	identityTestImageReadFailures[key]--
+	return true
+}

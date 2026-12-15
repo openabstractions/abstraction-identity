@@ -280,47 +280,43 @@ func hardlinkParentWithin(volumeHint windows.Handle, id uint64, name, expectedKe
 	if err != nil {
 		return err
 	}
-	parentName := make([]uint16, 512)
-	for {
-		n, err := windows.GetFinalPathNameByHandle(h, &parentName[0], uint32(len(parentName)), 0)
+	parentName, err := fileid.FinalPath(h)
+	if err != nil {
+		return err
+	}
+	if rest, ok := strings.CutPrefix(parentName, `UNC\`); ok {
+		parentName = `\\` + rest
+	}
+	parent, err := fileid.Open(context.Background(), fileid.Self, parentName, fileid.Options{Links: fileid.RefuseLinks})
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if !parent.FileID().IsDir() || parent.FileID().Key() != key {
+		return errors.New("hard-link parent changed at its locator")
+	}
+	for _, root := range roots {
+		relation, err := parent.Relate(root)
 		if err != nil {
 			return err
 		}
-		if int(n) >= len(parentName) {
-			parentName = make([]uint16, int(n)+1)
-			continue
-		}
-		parent, err := fileid.Open(context.Background(), fileid.Self, windows.UTF16ToString(parentName[:n]), fileid.Options{Links: fileid.RefuseLinks})
-		if err != nil {
-			return err
-		}
-		defer parent.Close()
-		if !parent.FileID().IsDir() || parent.FileID().Key() != key {
-			return errors.New("hard-link parent changed at its locator")
-		}
-		for _, root := range roots {
-			relation, err := parent.Relate(root)
+		if relation.Kind != fileid.RelationOutside {
+			entry, _, err := modelEntryAt(h, name, "held hard-link name", windows.FILE_NON_DIRECTORY_FILE)
 			if err != nil {
 				return err
 			}
-			if relation.Kind != fileid.RelationOutside {
-				entry, _, err := modelEntryAt(h, name, "held hard-link name", windows.FILE_NON_DIRECTORY_FILE)
-				if err != nil {
-					return err
-				}
-				actualKey, keyErr := fileid.FileKeyOf(entry.file)
-				closeErr := entry.close()
-				if keyErr != nil {
-					return keyErr
-				}
-				if actualKey != expectedKey {
-					return errors.New("reported hard-link name no longer names the admitted file")
-				}
-				return closeErr
+			actualKey, keyErr := fileid.FileKeyOf(entry.file)
+			closeErr := entry.close()
+			if keyErr != nil {
+				return keyErr
 			}
+			if actualKey != expectedKey {
+				return errors.New("reported hard-link name no longer names the admitted file")
+			}
+			return closeErr
 		}
-		return errors.New("held file has a name outside OA's own folders")
 	}
+	return errors.New("held file has a name outside OA's own folders")
 }
 
 // afterScan, set by tests only, runs once every entry is held and judged,

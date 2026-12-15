@@ -10,4 +10,6 @@ func identityTestTrust(windows.Handle) (Code, bool) { return Code{}, false }
 
 // identityTestKeys answers nothing outside oa_identitytest builds.
 func identityTestKeys(windows.Handle) SignerKeys { return SignerKeys{} }
-func identityTestCodeCheckFailure(string) error { return nil }
+func identityTestCodeCheckFailure(string) error  { return nil }
+
+func identityTestImageReadFailure(string) bool { return false }

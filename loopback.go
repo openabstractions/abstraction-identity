@@ -11,6 +11,11 @@ import (
 // Limits.Transport.
 const TransportLoopback = "tcp-loopback"
 
+// LoopbackNeed is the proof a loopback peer is admitted at: user, process
+// and path bound to the process that opened the connection. The socket
+// carries no kernel credentials, so no loopback peer reaches kernel proof.
+var LoopbackNeed = Need{User: ProofBound, Process: ProofBound, Path: ProofBound}
+
 // BindLoopback binds the process on the other end of an accepted loopback TCP
 // connection, on 127.0.0.0/8 or ::1, through the operating system's
 // socket-owner table.
@@ -32,8 +37,9 @@ const TransportLoopback = "tcp-loopback"
 //     process holding the socket.
 //   - Linux: /proc/net/tcp, or /proc/net/tcp6 on ::1, names the socket inode
 //     and its owning uid, and the binding finds the one same-uid process
-//     whose descriptor table holds that inode, pins it with pidfd_open and
-//     captures its image path. A socket held by two processes, or later held
+//     whose descriptor table holds that inode, pins it with pidfd_open,
+//     captures its image path and keeps its image in the process-instance
+//     record, as for a Unix socket peer. A socket held by two processes, or later held
 //     by a different one, is [ErrPeerMoved], established or half-closed.
 //   - macOS: [ErrNoBinding]. The recorded identity refusal stands; see
 //     [LoopbackCeiling].

@@ -10,7 +10,7 @@ import (
 // a process lookup reports the /private spelling. A path a caller spelled
 // through one of those three links, such as os.Executable under $TMPDIR,
 // takes that same spelling here. Every other link is left to file identity
-// (SameNormalizedSubjectProgram), as on Windows: a lookup that followed links
+// (SameSubject), as on Windows: a lookup that followed links
 // after the proof would let a same-user program swap a folder in its own path
 // for a link into another app's folder and take on that app's subject.
 func init() {

@@ -124,7 +124,7 @@ func detachedCodeRead(image *os.File, name, sigPath string, now time.Time, held 
 	}
 	sig, sigStamp, err := readSignatureFile(sigPath)
 	if os.IsNotExist(err) {
-		return Code{Status: "no signature"}, ProofUnsigned, nil, nil
+		return Code{Status: StatusNoSignature}, ProofUnsigned, nil, nil
 	}
 	if err != nil {
 		slog.Info("identity: detached signature unreadable", "signature", sigPath, "error", err)

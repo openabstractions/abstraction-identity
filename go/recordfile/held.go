@@ -54,6 +54,12 @@ func Replace(ctx context.Context, from, to string) error {
 	return RetryHeld(ctx, to, func() error { return replace(from, to) })
 }
 
+// ReplaceTries is Replace for a caller that holds a lock others wait on:
+// it gives up after t's attempts while another process holds either file.
+func ReplaceTries(ctx context.Context, t Tries, from, to string) error {
+	return RetryTries(ctx, t, func() error { return replace(from, to) })
+}
+
 // Tries bounds RetryTries for a caller whose published contract counts
 // attempts, as CAS's does.
 type Tries struct {

@@ -39,7 +39,12 @@ type instance struct {
 	sum    string
 	size   int64
 	key    string
+
+	spelling keptSpelling
 }
+
+func (e *instance) recordPath() string          { return e.path }
+func (e *instance) keptSpelling() *keptSpelling { return &e.spelling }
 
 var instances = struct {
 	sync.Mutex
@@ -53,6 +58,9 @@ var instances = struct {
 // recording path on the instance's first capture. pidfd names the process
 // and stays the caller's. ok is false when no record holds the instance.
 func firstImage(pidfd, pid int, started int64, path string) (string, *instance, bool) {
+	if identityTestImageRecordFailure(path) {
+		return "", nil, false
+	}
 	key := instanceKey{pid: pid, started: started}
 	instances.Lock()
 	defer instances.Unlock()
@@ -125,25 +133,28 @@ func waitInstances(epoll int) {
 	}
 }
 
-// fileKey is the device and inode of the image the recorded process runs,
-// read from /proc/<pid>/exe with its digest. A file mounted over the image
-// path in another mount namespace has its own device and inode.
+// fileKey is the device and inode of the image the recorded process runs
+// now, read from /proc/<pid>/exe with its digest. A file mounted over the
+// image path in another mount namespace has its own device and inode.
 func (e *instance) fileKey() (string, bool) {
-	if _, _, ok := e.digest(); !ok {
-		return "", false
-	}
-	return e.key, e.key != ""
+	_, _, key, ok := e.image()
+	return key, ok && key != ""
 }
 
-// digest is the SHA-256 and size of the image the recorded process runs,
-// read once from /proc/<pid>/exe while the process is alive.
-
+// digest is the SHA-256 and size of the image the recorded process runs now.
 func (e *instance) digest() (string, int64, bool) {
+	sum, size, _, ok := e.image()
+	return sum, size, ok
+}
+
+// image reads the device and inode of the file the recorded process runs,
+// through /proc/<pid>/exe while the process is alive, and its SHA-256 and
+// size. A digest is kept with the device and inode it was read from and
+// serves while the process runs that file; another file is hashed again. A
+// process that runs another file once the hash ends has its image unread.
+func (e *instance) image() (string, int64, string, bool) {
 	e.hashed.Lock()
 	defer e.hashed.Unlock()
-	if e.sum != "" {
-		return e.sum, e.size, true
-	}
 	// A duplicate taken while the record holds the entry keeps naming the
 	// process after the waiter closes the record's pidfd.
 	instances.Lock()
@@ -154,32 +165,54 @@ func (e *instance) digest() (string, int64, bool) {
 	}
 	instances.Unlock()
 	if pidfd < 0 {
-		return "", 0, false
+		return "", 0, "", false
 	}
 	//unchecked: best-effort release of a duplicate pidfd
 	defer unix.Close(pidfd)
-	f, err := os.Open("/proc/" + itoa(e.pid) + "/exe")
+	exe := "/proc/" + itoa(e.pid) + "/exe"
+	f, err := os.Open(exe)
 	if err != nil {
-		return "", 0, false
+		return "", 0, "", false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
-		return "", 0, false
+		return "", 0, "", false
 	}
 	imageKey, err := fileid.FileKeyOf(f)
 	if err != nil {
-		return "", 0, false
+		return "", 0, "", false
+	}
+	// The pid still names the recorded process only while it has not exited.
+	alive := func() bool {
+		live, err := pidfdAlive(pidfd, e.pid)
+		return err == nil && live
+	}
+	if e.sum != "" && e.key == imageKey {
+		if !alive() {
+			return "", 0, "", false
+		}
+		return e.sum, e.size, e.key, true
 	}
 	sum := sha256.New()
 	n, err := io.Copy(sum, io.NewSectionReader(f, 0, info.Size()))
 	if err != nil || n != info.Size() {
-		return "", 0, false
+		return "", 0, "", false
 	}
-	// The pid still names the recorded process only while it has not exited.
-	if alive, err := pidfdAlive(pidfd, e.pid); err != nil || !alive {
-		return "", 0, false
+	if now, ok := fileKeyAt(exe); !ok || now != imageKey || !alive() {
+		return "", 0, "", false
 	}
 	e.sum, e.size, e.key = hex.EncodeToString(sum.Sum(nil)), n, imageKey
-	return e.sum, e.size, true
+	return e.sum, e.size, e.key, true
+}
+
+// fileKeyAt is the device and inode of the file at path, opened afresh.
+func fileKeyAt(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	key, err := fileid.FileKeyOf(f)
+	return key, err == nil
 }

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 // Windows is the platform where this actually works, and it is worth saying
@@ -59,11 +61,13 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 	}
 
 	b := &windowsBinding{pipe: pipe, proc: proc, pid: pid}
-	if b.started, err = processStartTime(proc); err != nil {
+	created, err := creation.Of(proc)
+	b.started = created.Wall
+	if err != nil {
 		b.release()
 		return nil, nil, fmt.Errorf("%w: the peer's creation time could not be read: %v", ErrNoBinding, err)
 	}
-	if connectedAt := opts.connectedAt(); b.started.After(connectedAt) {
+	if connectedAt := opts.connectedAt(); created.AfterConnection(connectedAt) {
 		b.release()
 		return nil, nil, fmt.Errorf("%w: pid %d belongs to a process created at %s, after this connection existed at %s",
 			ErrPeerMoved, pid, b.started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano))

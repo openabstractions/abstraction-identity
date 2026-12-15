@@ -99,6 +99,66 @@ func CheckHandle(h windows.Handle, folder bool, owners Owners) error {
 	return nil
 }
 
+// CheckExecutableFolderHandle judges a folder opened by handle as the folder
+// that holds a program that runs elevated: a trusted owner, and no other
+// principal with a right that adds, deletes or renames what it holds or
+// re-permissions it. Every folder above it, read from the handle's final
+// path, must not be a reparse point and is judged by CheckFile's folder rule,
+// nearest first. The handle needs READ_CONTROL.
+func CheckExecutableFolderHandle(h windows.Handle, owners Owners) error {
+	trusted, err := owners.sids()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	if err := checkDescriptor(sd, executableFolderChange, trusted); err != nil {
+		return fmt.Errorf("%w: %v", ErrUntrusted, err)
+	}
+	// Flags 0 asks for the normalized name with its drive letter.
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return fmt.Errorf("%w: the folder's path could not be read", ErrUntrusted)
+	}
+	path := windows.UTF16ToString(buf[:n])
+	if rest, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
+		return fmt.Errorf("%w: %s is on a network share", ErrUntrusted, rest)
+	}
+	path = filepath.Clean(strings.TrimPrefix(path, `\\?\`))
+	var above []string
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		above = append(above, dir)
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	if len(above) == 0 || above[0] == path {
+		return nil
+	}
+	for i := len(above) - 1; i >= 0; i-- {
+		folder, err := kind(above[i])
+		if err == nil && !folder {
+			err = errors.New("it is not a folder")
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %s: folder %s: %v", ErrUntrusted, path, above[i], err)
+		}
+	}
+	for i, dir := range above {
+		checkAccess := access
+		if i == len(above)-1 {
+			checkAccess = accessVolumeRoot
+		}
+		if err := checkAccess(dir, folderChange, trusted); err != nil {
+			return fmt.Errorf("%w: %s: folder %s: %v", ErrUntrusted, path, dir, err)
+		}
+	}
+	return nil
+}
+
 // ForeignCapabilities lists, for each folder above root, the AppContainer
 // and capability principals (S-1-15-*) its DACL lets change it or what it
 // holds, as "folder: SID (access 0x...)". A provider logs them once per

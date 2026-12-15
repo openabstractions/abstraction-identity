@@ -109,8 +109,6 @@ inline constexpr std::int32_t kIpcDefaultCallBudgetMs = 5000;
 
 inline constexpr std::int32_t kIpcIoIdleMs = 5000;
 
-inline constexpr std::int32_t kIpcRequestMaxFrame = 67108864;
-
 inline constexpr std::int32_t kIpcTooLarge = 11;
 
 inline constexpr std::int32_t kIpcBusy = 12;

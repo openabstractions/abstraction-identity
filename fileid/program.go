@@ -55,7 +55,9 @@ var aliasSpelling = func(path string) string { return path }
 //     CanonicalProgramPath (SameSubjectProgram uses SameFile when both exist);
 //   - a collision check before placement, when two names are about to become
 //     files and cannot be created exclusively instead;
-//   - a fixed or pinned file name, such as lemond.exe or a pin's program.
+//   - a fixed or pinned file name, such as lemond.exe or a pin's program;
+//   - a folder another program lists by name, compared with the folder
+//     OpenAbstractions placed, before that program is asked to drop its entry.
 func SamePathName(a, b string) bool { return samePathName(a, b) }
 
 // PathNameWithin reports whether the name path lies below the name folder,
@@ -175,7 +177,7 @@ func SameSubjectProgram(a, b string) bool {
 	if !comparableSubjectProgram(a) || !comparableSubjectProgram(b) {
 		return false
 	}
-	return SameNormalizedSubjectProgram(NormalizeSubjectProgram(a), NormalizeSubjectProgram(b))
+	return SubjectPlace(NormalizeSubjectProgram(a)).SameSubject(SubjectPlace(NormalizeSubjectProgram(b)), nil, nil)
 }
 
 // SameSubjectProgramKeyed is SameSubjectProgram with each side's ProgramKey
@@ -185,54 +187,7 @@ func SameSubjectProgramKeyed(a, b string, key func(string) string) bool {
 		return false
 	}
 	a, b = NormalizeSubjectProgram(a), NormalizeSubjectProgram(b)
-	return SameNormalizedSubjectProgramKeyed(a, b, func() string { return key(a) }, func() string { return key(b) })
-}
-
-// SameNormalizedSubjectProgram compares two subject programs that are already
-// in the spelling NormalizeSubjectProgram gives. Byte-equal names are one
-// program, and a package family is a name and compares only by SamePathName.
-// When both programs exist on a local drive, file identity decides
-// (ProgramKey): an 8.3 alias and its long name are one program, and two
-// files whose names differ only in case, as a case-sensitive folder holds
-// them, are two. When either does not exist, holds a link, or LocalPath
-// refuses it, such as a program run from a share, the names decide
-// (SamePathName), and nothing is opened for a refused one. Invalid input
-// never matches.
-func SameNormalizedSubjectProgram(a, b string) bool {
-	return SameNormalizedSubjectProgramKeyed(a, b, func() string { return ProgramKey(a) }, func() string { return ProgramKey(b) })
-}
-
-// SameNormalizedSubjectProgramKeyed is SameNormalizedSubjectProgram with each
-// side's ProgramKey supplied by the caller, so a caller comparing one program
-// with many reads each file identity once. keyA and keyB are called only when
-// the names are not byte-equal.
-func SameNormalizedSubjectProgramKeyed(a, b string, keyA, keyB func() string) bool {
-	// A box subject is one box's name: it equals only its own spelling
-	// (identity ID-O1).
-	if strings.HasPrefix(a, BoxSubjectPrefix) || strings.HasPrefix(b, BoxSubjectPrefix) {
-		return a == b && ValidOneBoxSubject(a)
-	}
-	if !ValidSubjectProgram(a) || !ValidSubjectProgram(b) {
-		return false
-	}
-	// Both sides take the fixed alias spelling, which reads no filesystem: a
-	// subject stored before that spelling existed compares in it too.
-	a, b = aliasSpelling(a), aliasSpelling(b)
-	if a == b {
-		return true
-	}
-	if strings.HasPrefix(a, PackagedProgramPrefix) || strings.HasPrefix(b, PackagedProgramPrefix) {
-		return SamePathName(a, b)
-	}
-	ka := keyA()
-	if ka == "" {
-		return SamePathName(a, b)
-	}
-	kb := keyB()
-	if kb == "" {
-		return SamePathName(a, b)
-	}
-	return ka == kb
+	return SubjectPlace(a).SameSubject(SubjectPlace(b), func() string { return key(a) }, func() string { return key(b) })
 }
 
 // FollowedProgramKey is the file identity of program with every link on its
@@ -244,7 +199,7 @@ func FollowedProgramKey(program string) string {
 	if strings.HasPrefix(program, PackagedProgramPrefix) || strings.HasPrefix(program, BoxSubjectPrefix) {
 		return ""
 	}
-	key, err := FileKey(CanonicalProgramPath(program))
+	key, err := at(CanonicalProgramPath(program)).ID()
 	if err != nil {
 		return ""
 	}
@@ -262,12 +217,12 @@ func ProgramKey(program string) string {
 	if strings.HasPrefix(program, PackagedProgramPrefix) || strings.HasPrefix(program, BoxSubjectPrefix) {
 		return ""
 	}
-	if err := olderPath(program); err != nil {
+	if at(program).Local() != nil {
 		return ""
 	}
 	// The fixed system aliases, such as /var on macOS, take their own
 	// spelling first (CanonicalProgramPath); any other link refuses the key.
-	key, err := programFileKey(CanonicalProgramPath(program))
+	key, err := Place{given: CanonicalProgramPath(program), links: RefuseLinks}.readID()
 	if err != nil {
 		return ""
 	}

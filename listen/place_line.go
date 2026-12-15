@@ -14,6 +14,12 @@ import (
 // answers the request unavailable, detail stopping, so the caller may repeat
 // it.
 func (k *FramedCall) waitForPlace(parent context.Context, c Conn, caller RequestCaller, frame []byte) error {
+	return k.waitForPlaceOf(parent, c, caller, frame, int64(len(frame)))
+}
+
+// waitForPlaceOf is waitForPlace for a request of size bytes, whose stopping
+// answer names frame's method.
+func (k *FramedCall) waitForPlaceOf(parent context.Context, c Conn, caller RequestCaller, frame []byte, size int64) error {
 	waiting := func() (context.Context, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(k.ctx)
 		if k.hasTimeout {
@@ -29,7 +35,7 @@ func (k *FramedCall) waitForPlace(parent context.Context, c Conn, caller Request
 	if v, ok := pendingAdmissions.Load(c); ok {
 		k.place = v.(*Place)
 	}
-	err := claimPlace(waiting, c, caller, int64(len(frame)))
+	err := claimPlace(waiting, c, caller, size)
 	if armed && err == nil {
 		k.mu.Lock()
 		k.stop = context.AfterFunc(k.ctx, func() { k.abort(nil) })

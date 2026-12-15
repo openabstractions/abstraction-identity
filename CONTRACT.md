@@ -419,7 +419,8 @@ saying so, not by omission. `testdata/scenarios/code-untrusted.txt`
 asserts `ID-C4` and is green; its step 4 stays undecided not because the
 shape is undecided — `ID-C6` settles that — but because the value itself
 is not one token across platforms: `unsigned` on Windows, `unmet` on
-macOS, `unsigned` on Linux with `SO_PEERPIDFD` and `none` without it.
+macOS, `none` on Linux, where `Code` never verifies at all. Since 0.9.1:
+Linux answers `unsigned` with `SO_PEERPIDFD` and `none` without it.
 
 ## Self
 
@@ -701,11 +702,23 @@ caller already holds open, reading the signature and version resource
 through that handle, with the handle's final path as the native policy
 hint; the final path MUST meet the local-drive rule above, or the answer is
 `ErrNotLocalFile`. The caller's open decides who may write, rename or delete
-the file meanwhile, and the outcome describes the held file after a rename.
+the file meanwhile, and the verdict describes the held file after a rename.
 Under `oa_identitytest` the injected trust anchor answers for a held file
 it lists, as it does for a peer's image. Every other platform MUST return
 `ErrUnimplemented`. Asserted by
 `TestVerifyHeldFileReadsTheHeldFileAsVerifyFile`.
+
+On macOS, `VerifyHeldFile` MUST validate the held file with the Security
+framework, every architecture under strict validation and no network
+access, and the file the descriptor names MUST keep its device, inode, size
+and status-change time across the check, or the answer is an error. The
+outcome follows a macOS peer's code: no signature is `ProofUnsigned`, a
+failed `Options.CodeRequirement` is `ProofUnmet`, any other refused
+signature is `ProofInvalid`. An accepted signature is `ProofBound` and
+`Trusted`, and its `Code` names `TeamID`, `Product` (the signing identifier)
+and `TeamAnchored` only when the file also meets `PublisherRequirement` for
+them. Ad hoc and development signatures name no publisher. `SignerKeys`
+stay empty. Asserted by `TestDarwinVerifyHeldFileNamesAnAppleAnchoredTeam`.
 
 On Linux, `VerifyHeldFile` and `VerifyHeldFileSigner` MUST check the held
 file's bytes against the detached signature `<path>.p7s`, with the ladder a
@@ -738,7 +751,18 @@ line after accept returns — left zero it defaults to the moment of
 resolution, which still excludes reuse after that moment but not reuse
 between accept and resolution. The comparison uses the wall clock; a clock
 stepped backwards can cause a false refusal, and no tolerance is added,
-because a tolerance is exactly the width of the hole.
+because a tolerance is exactly the width of the hole. Since 0.9.1: the order
+of a process's creation and its connection is read on a clock that does not
+jump. On Windows that is the
+interrupt clock: the kernel's interrupt time of the creation, which counts
+only when the kernel's record repeats the creation FILETIME, against the
+interrupt time `ConnectedAt` carries as its monotonic reading. On Linux it
+is the boot clock: the start ticks against `CLOCK_BOOTTIME` less the
+monotonic time since `ConnectedAt`. A `ConnectedAt` without a monotonic
+reading, a process without an interrupt reading, or a Linux start that a
+sleep of the system leaves undecided is compared on the wall clock, where a clock stepped backwards can cause a false refusal. No
+tolerance is added, because a tolerance is exactly the width of the hole.
+`CreatedAfter` orders two processes' creations by the same rule.
 
 **[ID-B2] A recycled pid is refused.** When the check in `ID-B3` fires,
 `Process.Recycled` MUST be set and path, package and code MUST all be
@@ -879,8 +903,13 @@ visible in it — a peer in a container, for instance. The package MUST
 refuse such a connection outright rather than reporting a subject with no
 process attached.
 
-**[ID-U1] `Code` comes from a detached signature beside the image.** For a
-peer pinned through `SO_PEERPIDFD`, identity reads the image the kernel runs
+**[ID-U1] `Code` is `none`, permanently.** Linux has no per-connection
+verification of code signatures for ordinary ELF binaries; IMA and
+dm-verity exist and are not queryable this way on a normal desktop. `Code`
+MUST be `none` on Linux, `CanEver(Need{Code: …})` MUST fail for every
+level, and a permission model that needs a publisher name MUST NOT ship on
+Linux claiming to have one. Since 0.9.1: `Code` comes from a detached
+signature beside the image. For a peer pinned through `SO_PEERPIDFD`, identity reads the image the kernel runs
 through `/proc/<pid>/exe` and its detached CMS signature `<program>.p7s`
 (RFC 8551), and checks the image's SHA-256 against it (`cms.go`): a
 ContentInfo holding SignedData over detached `id-data`, one SignerInfo
@@ -1170,6 +1199,17 @@ xpc-process-instance).
   compare a peer with their recorded instance through `SameProcessInstance`.
 - No message or connection audit token is read, and `ID-M2` stands.
 
+**[ID-M9] A process's image on macOS is its cdhash.** On macOS a peer's
+image is the code directory hash of the code its process runs. The kernel
+checks every page of that code against the code directory, and the hash names
+that directory.
+
+- The peer carries a cdhash only when its XPC message's code proves a program
+  under `ID-M6`. The cdhash recorded is the one the running code was proven
+  against. An `AF_UNIX` peer never carries one (`ID-M3`).
+- The XPC receiver writes it into the peer's capture when `program_code`
+  holds. `Peer.ImageCDHash` answers it.
+
 ### Captured sealed resources (Go native primitive)
 
 **[ID-M5] Captured resource and exact signed sender code.**
@@ -1305,6 +1345,18 @@ be refused with `ErrPeerMoved`; a socket owned by another uid MUST be
 refused with `ErrNoBinding`; a holder reaped during the reads MUST be
 refused with `ErrPeerGone` (`TestLoopbackBindChecksThePidfdAfterTheReads`). Binding a peer after the only process that connected has
 passed the socket names the process that now holds it.
+
+For an image the kernel does not mark deleted, the bound program path MUST
+name the same device and inode as `stat` on the holder's `/proc/<pid>/exe`,
+and the holder's process-instance record MUST have been first captured at
+that path, or bind MUST answer `ErrNoBinding`, as `ID-T9` binds a Unix
+socket peer. The peer then carries that record: `ImageDigest` is the file
+the process runs, read through `/proc/<pid>/exe` while its pidfd pins it. A
+record that could not be made leaves the peer with `ImageUnavailable`
+(`TestLinuxLoopbackCallerCarriesTheImageItRuns`,
+`TestLinuxLoopbackCallerWithoutARecordIsImageUnread`). A recheck MUST
+compare the device and inode with the bound image and answer
+`ErrPeerMoved` on a difference.
 
 A recheck MUST ask the holder question whenever a descriptor still holds
 the socket, established or half-closed; only a row with no descriptor
@@ -1579,9 +1631,15 @@ path with a reserved device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9 and
 their superscript forms, CONIN$, CONOUT$) as any component, with any
 extension. On macOS it admits a path whose volume, or the volume of its
 deepest existing folder, reports `MNT_LOCAL` to `statfs`, and refuses with
-the same error a network volume (SMB, NFS, AFP, WebDAV) and a path no part
-of which can be read. `LocalPathContext(ctx, path)` asks within the caller's
-context, and identity adds no time of its own; `LocalPath(path)` is
+the same error a network volume (SMB, NFS, AFP, WebDAV), a path no part of
+which can be read, and a volume that does not answer within 500 ms. A dead
+mount can block `statfs`, so probes are counted per mount, the mount-table
+entry whose mount point is the longest prefix of the path's spelling: at most
+eight are outstanding on one mount, a further path on a mount with a probe
+past its deadline is refused at once, and one on a mount whose eight probes
+are all still within their deadline waits for a slot within its own 500 ms.
+A dead mount therefore refuses only paths spelled on it. Since 0.9.1:
+`LocalPathContext(ctx, path)` asks within the caller's context, and identity adds no time of its own; `LocalPath(path)` is
 `LocalPathContext` within the default call time `ipc_default_call_budget_ms`.
 A volume that has not answered when that time ends is not known yet: the
 call answers a `LocalityUnknownError` naming the path and the mount
@@ -1612,13 +1670,15 @@ mount its spelling names. The mount table is read without asking any volume
 (`getfsstat` with `MNT_NOWAIT`, `/proc/self/mountinfo`), by one reader at a
 time and never past a caller's deadline: a stale table is used while a fresh
 one is read, and a caller that finds no table yet waits for the first read
-only within its own time. `statfs` looks the path up and opens nothing. On
-Linux the same caller's time, cap and memory apply, and the volume's `statfs` `f_type`
+only within its 500 ms. Since 0.9.1: it waits only within its own time.
+`statfs` looks the path up and opens nothing. On
+Linux the same deadline and cap apply, and the volume's `statfs` `f_type`
 decides: NFS, SMB, CIFS, SMB2, Ceph, AFS, 9P, Coda, NCP, Lustre, GPFS,
 BeeGFS, GFS2, OCFS2, PanFS, StorNext, IBRIX, ACFS, VirtualBox, VMware and
 Parallels shared folders, and an automount point left unmounted (autofs) are
 refused with the same error, and so is WSL's 9P view of the Windows drives
-under `/mnt`. `f_type` is one value for every FUSE mount, so a FUSE path is
+under `/mnt`. Since 0.9.1: on Linux the caller's time, the cap and the memory
+of local mounts apply as on macOS. `f_type` is one value for every FUSE mount, so a FUSE path is
 local only when the mount with its device number in `/proc/self/mountinfo`
 has a type known to hold local data (`fuseblk`, `fuse.lxcfs`,
 `fuse.squashfuse`, `fuse.squashfuse_ll`, `fuse.fuse-overlayfs`); sshfs,
@@ -1945,7 +2005,7 @@ attributes or attributes, delete it, or change its access or owner; a
 folder whose DACL lets another principal delete children, delete or rename
 the folder, or change its access or owner; and a missing DACL. On the root
 of a local fixed volume, proved from the held handle's volume GUID path and
-the drive's own mount-manager mount, another account's `DELETE` on the root
+the drive's own mount-manager mount, another principal's `DELETE` on the root
 itself is ignored and logged, because a volume root cannot be deleted or
 renamed. An inherit-only entry does not apply to the object it sits on, and a deny
 entry narrows access. Adding a file or subfolder is allowed to anyone: what
@@ -2057,8 +2117,10 @@ carries no access ACL admits; elsewhere it answers `errors.ErrUnsupported`.
 every platform. On Linux and macOS, `FromFile` admits the descriptor's volume
 through the descriptor within the caller's deadline before it reads anything
 else, and refuses a volume that is not local with `ErrNotLocalPath`. The
-bound is the caller's context alone; a volume that has not answered when it
-ends answers a `LocalityUnknownError`, which wraps the context's error. It refuses a symbolic link
+bound is the earlier of the caller's deadline, whose end returns the
+context's error, and the 500 ms volume deadline. Since 0.9.1: the bound is
+the caller's context alone; a volume that has not answered when it ends
+answers a `LocalityUnknownError`, which wraps the context's error. It refuses a symbolic link
 object with `ErrLink`. `fileid.LocalHandle(ctx, h)` reports whether the
 volume holding `h`'s open file is local by the rule `LocalPath` applies to a
 path. On Windows it reads `FileFsDeviceInformation` through the handle and
@@ -2132,13 +2194,13 @@ asks, rights and the Panel consume them and keep no list of their own.
   `com.apple.security.cs.allow-dyld-environment-variables`,
   `com.apple.security.cs.disable-library-validation` (TD88) or
   `com.apple.security.get-task-allow` true
-  (`macos-entitlement:<name>`); and an image that imports or exports an
-  interpreter's command-line entry point on the image marker table
-  (`interpreter-image`). An application's own image that runs
-  foreign code keeps its program rules and receives no account-wide default
-  (RIGHTS-R22), and never
+  (`macos-entitlement:<name>`). Since 0.9.1: so does an image that imports
+  or exports an interpreter's command-line entry point on the image marker
+  table (`interpreter-image`). An application's own image that runs foreign
+  code keeps its program rules and its application's defaults, and never
   receives a publisher permit, a licence or the power to answer for other
-  applications. `PublisherPermitRefusal` is the sentence such a refusal
+  applications. Since 0.9.1: such an image receives no account-wide default
+  (RIGHTS-R22). `PublisherPermitRefusal` is the sentence such a refusal
   shows: the evidence and the developer's remedy (turn the `RunAsNode` fuse
   off, build without `BUN_BE_BUN` support, ship an application-named host
   program, sign without the entitlement).
@@ -2162,6 +2224,38 @@ ELF image's dynamic symbol and string tables are read raw, at most 64 MiB
 each, and a compressed section is never inflated. A version resource read
 from a file without a trusted signature counts toward the Bun exception
 only when it is the only name evidence.
+
+The rules carry a revision, `ClassifierRevision`. Revision 1 is the rule set
+every runtime applied before revisions were recorded; revision 2 adds the
+Python launcher (`py`, `pyw`) to the shared interpreters. A revision only
+adds reasons. `ForeignCodeSince` names the earliest revision whose rules
+mark a program as running foreign code, 0 for none, so a caller that kept a
+revision's classification can tell a reason introduced after it from one it already
+applied. Test: `TestForeignCodeSinceNamesTheRevisionOfTheOldestReason`.
+
+A marker read of a file that is there and does not read, as when an
+updater or a scanner holds it, is no classification. `ReadClassification`
+opens a held file again until the caller's context ends (one try for a
+context that never ends) and answers `ErrClassificationNotRead` when no
+reading succeeded; a caller that decides by the classification waits for
+it. An image of any size is read as a stream in small pieces, once
+per unchanged file. That one pass also gives the image's SHA-256, which a
+later `HoldContent` of the same content (the same file ID and closed
+journal record) answers from, and the signature names `ClassifyProgram`
+reads are read beside it. Two signature checks of the same content under
+the same policy that run at once share one verification, which ends with
+them. A scan that has not finished when the caller's context
+ends holds that caller and goes on, and the next check finds its classification.
+`KeptClassification` answers only from a kept reading, for a caller that
+holds a lock. A reading is kept per unchanged file, so a later
+classification of it reads nothing. A missing file and a path off a local
+drive stay no evidence. Tests: `TestClassificationUnreadableThenReadable`,
+`TestClassificationReadingIsKept`,
+`TestClassificationScanGoesOnPastTheDeadline`,
+`TestImageForeignCodeReadsAnImageOfAnySize`, and on Windows
+`TestClassificationHeldBrieflyIsReadWithinTheCallersTime`,
+`TestClassificationHeldUntilTheDeadline` and
+`TestAFirstReadingReadsTheImageOnce`.
 
 `ScriptHostProgram(program, code)` is the one script-host check (architect
 ruling 40 and its second addendum, 2026-11-24): a program on either section
@@ -2197,8 +2291,9 @@ The caller owns the handle and its regular-file policy, and samples that
 same handle before and after reading a fact. A failed stamp supplies no
 evidence that the file is unchanged.
 
-The image's marker evidence, its Bun module graph and its signed or
-version-resource shared-interpreter name are each read once per file stamp. The stamp is read
+The image's marker evidence, its Bun module graph and its signed
+shared-interpreter name are each read once per file stamp. Since 0.9.1: so is
+its version-resource shared-interpreter name. The stamp is read
 from the handle the fact is read through: the file identity (device and
 inode on Unix, volume serial number and file ID on Windows), the size, the
 modification time and the change time the system sets on every write and
@@ -2224,11 +2319,16 @@ a file's attributes can set its `ChangeTime`. A venv `home` listing is read
 once per program file identity, `home` folder and that folder's
 modification time, which a new, removed or replaced entry changes. A file
 that cannot be read gives no image evidence. A file of more than
-2 GiB is not scanned. The classifier's needles are kept reversed in source,
+2 GiB is not scanned. Since 0.9.1: `ReadClassification` tells a file that
+cannot be read apart from one without evidence, and an image of any size is
+scanned. The classifier's needles are kept reversed in source,
 so no program linking this package carries them. This is a boundary between
-cooperating programs of one account (RIGHTS-R15): an interpreter compiled to
-carry none of the image marker table's markers is not caught, and an Electron app
+cooperating programs of one account (RIGHTS-R15): an unsigned renamed
+interpreter on macOS or Linux carries no name this reads, and an Electron app
 on macOS keeps its fuse wire in its Electron Framework, which is not read.
+Since 0.9.1: the image marker table names a renamed interpreter by its
+contents, and an interpreter compiled to carry none of the table's markers is
+not caught.
 Tests: `TestClassifyProgramSharedInterpreters`,
 `TestClassifyProgramVenvHome`, `TestClassifyProgramImageMarkers`,
 `TestABunGraphUnderAnotherInterpretersNameStaysShared`,
@@ -2257,7 +2357,7 @@ skipped).
 ## Publishers
 
 Ruling SIGNER-PINNED-GRANTS-AUDIT (decisions/RULINGS-2026-11-22-0.9.0-polish-tickets.md)
-and the owner's ruling 2026-11-23 item 1.
+and owner decision 2026-11-23 item 1.
 
 **[ID-G1] A publisher subject names a signed program's publisher and
 product.** `PublisherSubject(program, code, proof)` MUST answer
@@ -2271,15 +2371,15 @@ product.** `PublisherSubject(program, code, proof)` MUST answer
    CN, C, serialNumber and jurisdictionOfIncorporationCountryName, read from
    the DER subject, with CN required and a subject carrying any of them more
    than once naming none: two companies of one name in different countries
-   or registries are two publishers; on Linux, the same attributes of the
-   release certificate's subject (ID-U1); on macOS, the team id of a
-   signature that satisfies ID-G2;
+   or registries are two publishers; on macOS, the team id of a signature
+   that satisfies ID-G2; since 0.9.1, on Linux, the same attributes of the
+   release certificate's subject (ID-U1);
 4. the product is, on Windows, the signed version resource's ProductName
    and OriginalFilename, read from the held file Windows verified, so a
-   publisher's programs of one product are separate subjects; on Linux, the
-   program's file name, as both ProductName and OriginalFilename, since an
-   ELF image carries no signed product name; on macOS, the signing
-   identifier;
+   publisher's programs of one product are separate subjects; on macOS, the
+   signing identifier; since 0.9.1, on Linux, the program's file name, as
+   both ProductName and OriginalFilename, because an ELF image carries no
+   signed product name;
 5. every part is valid UTF-8 of 1..256 bytes with no control, format, line
    or paragraph separator character, no replacement character and no space
    at either end; `%`, `/` and `;` are escaped as `%25`, `%2F` and `%3B`;

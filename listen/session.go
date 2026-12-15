@@ -80,16 +80,15 @@ type SessionOptions struct {
 	// read timeout_ms, such as a relay that forwards them unchanged. Every
 	// other listener's frames go to a generated dispatcher, which reads it.
 	PlainFrames bool
-	// MaxRequest is the largest request this endpoint accepts, stated to
-	// every client that opens with a hello or a channel. It is rounded down
-	// to a power of two and bounded by MaxRequestFrame. Zero, or a size not
-	// above DefaultMaxFrame, states nothing: requests keep the receiver's
-	// own maximum.
-	MaxRequest uint32
-	// Requests counts requests above DefaultMaxFrame. Endpoints of one
-	// process pass the same table. Nil gives this listener its own.
-	Requests        *RequestTable
-	localParkedWait bool
+	// Requests counts the memory its requests' decoding takes against their
+	// callers (FramedCall.Weigh). Endpoints of one process pass the same
+	// table. Nil counts nothing.
+	Requests *RequestTable
+	// ContinuedRequests answers CapabilityContinued to a channel opening:
+	// this listener's handlers receive with ReceiveFramedContinued, and a
+	// request longer than one frame reaches them in parts.
+	ContinuedRequests bool
+	localParkedWait   bool
 }
 
 // Sessions wraps a framed listener so a client may keep a connection for
@@ -101,15 +100,15 @@ type SessionOptions struct {
 // other protocol) is returned once, unchanged, with that byte replayed.
 func Sessions(l Listener, opts SessionOptions) Listener {
 	// Advertise parking only for the native kept-session registration.
-	opts.Capabilities &^= capabilityParkedWait | capabilityRequestMask
+	opts.Capabilities &^= capabilityParkedWait
+	// Parts travel on channels and XPC sessions; their openings answer the
+	// bit.
+	opts.Capabilities &^= CapabilityContinued
+	if a, ok := l.(capabilityAnswerer); ok && opts.ContinuedRequests {
+		a.answerCapabilities(CapabilityContinued, true)
+	}
 	if !opts.PlainFrames {
 		opts.Capabilities |= CapabilityTimeout
-	}
-	if stated := requestCapability(opts.MaxRequest); stated != 0 {
-		opts.Capabilities |= stated
-		if opts.Requests == nil {
-			opts.Requests = NewRequestTable()
-		}
 	}
 	if opts.Idle <= 0 {
 		opts.Idle = DefaultSessionIdle
@@ -398,7 +397,7 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 	if !named {
 		caller = RequestCaller{kind: "unknown", account: l.unknown}
 	}
-	unread, ok := heldBytes.chargeNew(caller)
+	unread, ok := heldBytes.chargeNew(caller, true)
 	if !ok {
 		heldBytes.logFull(caller)
 		// A full caller's connection is read to be answered busy where its
@@ -470,10 +469,6 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 		}
 		if p.release() {
 			conn := &replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: prefix, onClose: p.takeRefusal()}
-			if prefix == nil {
-				// This client read the capabilities in the answer.
-				conn.stated = statedRequest(l.opts.Capabilities)
-			}
 			l.deliver(conn)
 		}
 		return nil, 0
@@ -543,9 +538,7 @@ type replayConn struct {
 	// onClose releases a full caller's refusal count, once.
 	onClose   func()
 	closeOnce sync.Once
-	// stated is the request size the client was told, zero when this
-	// connection answered nothing. table counts its requests.
-	stated uint32
+	// table counts its requests.
 	table  *RequestTable
 	mu     sync.Mutex
 	prefix []byte
@@ -709,6 +702,9 @@ func (s *session) run(header uint32) {
 		s.mu.Unlock()
 		// Parked waits belong to a dedicated kept session (OpenSession).
 		s.capabilities = s.l.opts.Capabilities & capabilityMask
+		if s.l.opts.ContinuedRequests {
+			s.capabilities |= CapabilityContinued
+		}
 		answer = sessionAccept | helloAnswered | s.capabilities
 	}
 	// The session's age counts from its acknowledgement at the latest: the
@@ -739,7 +735,7 @@ func (s *session) run(header uint32) {
 		// the channel retires.
 		if s.binding != nil {
 			caller := s.connectionCaller()
-			if release, ok := heldBytes.chargeNew(caller); ok {
+			if release, ok := heldBytes.chargeNew(caller, false); ok {
 				defer release()
 			} else {
 				heldBytes.logFull(caller)

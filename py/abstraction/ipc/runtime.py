@@ -100,7 +100,8 @@ def select_runtime(library, *, timeout=0, deadline=None, cancellation=None):
                     or len(value.principal) != value.principal_length or len(value.program) != value.program_length):
                 raise FrameError(INTERNAL_ERROR, "invalid native runtime identity")
             result = ServerExpectation(value.principal_kind,
-                                       value.principal.decode("utf-8"), value.program.decode("utf-8"))
+                                       value.principal.decode("utf-8"), value.program.decode("utf-8"),
+                                       runtime_signed=True)
             _remaining_millis(end, expired)
             return result
         finally:

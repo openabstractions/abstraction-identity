@@ -5,9 +5,11 @@
 #include <abstraction/ipc/client.h>
 #include "local_stream.h"
 #include <limits>
+#include <memory>
 #include <cstdint>
 #include <vector>
 #include "session_test_hooks.h"
+#include "runtime_signer.h"
 #ifdef _WIN32
 #include <sddl.h>
 #elif defined(__linux__)
@@ -21,7 +23,8 @@ class ServerGuard {
 public:
     explicit ServerGuard(const oa_ipc_server_expectation& expected)
         : principal_(expected.principal, expected.principal_length),
-          program_(expected.program, expected.program_length) {}
+          program_(expected.program, expected.program_length),
+          require_signer_(expected.version == 2 && expected.require_runtime_signer != 0) {}
     ServerGuard(const ServerGuard&) = delete;
     ServerGuard& operator=(const ServerGuard&) = delete;
     ~ServerGuard() {
@@ -32,8 +35,11 @@ public:
 #endif
     }
     static bool valid_input(const oa_ipc_server_expectation* e) {
-        if (!e || e->struct_size != sizeof(*e) || e->version != 1 || e->reserved != 0 ||
-            !e->principal || !e->program || !e->principal_length || !e->program_length ||
+        if (!e || e->reserved != 0) return false;
+        if (e->version == 2) {
+            if (e->struct_size != sizeof(*e) || e->reserved2 != 0 || !(runtime_signer::feature() & OA_IPC_FEATURE_RUNTIME_SIGNER)) return false;
+        } else if (e->version != 1 || e->struct_size < OA_IPC_SERVER_EXPECTATION_V1_SIZE) return false;
+        if (!e->principal || !e->program || !e->principal_length || !e->program_length ||
             e->principal_length > 184 || e->program_length > 32768) return false;
         if (std::memchr(e->principal, 0, e->principal_length) || std::memchr(e->program, 0, e->program_length)) return false;
         if (e->principal_kind != OA_IPC_PRINCIPAL_WINDOWS_SID && e->principal_kind != OA_IPC_PRINCIPAL_POSIX_UID) return false;
@@ -60,10 +66,11 @@ public:
         if (!::GetNamedPipeServerProcessId(pipe_, &pid_)) return OA_IPC_PROOF_UNAVAILABLE;
         process_ = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_);
         if (!process_) return OA_IPC_UNTRUSTED;
-        FILETIME exit{}, kernel{}, user{};
-        if (!::GetProcessTimes(process_, &created_, &exit, &kernel, &user)) return OA_IPC_UNTRUSTED;
-        const auto connected = stream.connected_at();
-        if (::CompareFileTime(&created_, &connected) > 0) return OA_IPC_UNTRUSTED;
+        abstraction::ipc::detail::creation_order::Creation created{};
+        if (!abstraction::ipc::detail::creation_order::read(process_, created)) return OA_IPC_UNTRUSTED;
+        created_ = created.wall;
+        if (abstraction::ipc::detail::creation_order::after_connection(created, stream.connected_at(), stream.connected_interrupt()))
+            return OA_IPC_UNTRUSTED;
         // The principal first: a server of another account is refused before
         // the client opens any file it names.
         if (!check()) return OA_IPC_UNTRUSTED;
@@ -78,6 +85,7 @@ public:
         FileIdentity running{}, installed{};
         if (!local_image(reported) || !local_image(image_) || !identity_of(reported, running) ||
             !identity_of(image_, installed) || !(running == installed)) return OA_IPC_UNTRUSTED;
+        if (require_signer_ && !runtime_signer::admits_image(pid_, created_, image_, program_, running.volume, running.id)) return OA_IPC_UNTRUSTED;
         return check() ? OA_IPC_OK : OA_IPC_UNTRUSTED;
 #elif defined(__linux__)
         std::uint64_t uid = 0;
@@ -99,7 +107,9 @@ public:
         if (::getsockopt(stream.native_handle(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0 || size != sizeof(credentials) ||
             credentials.pid <= 0 || credentials.uid != uid) return OA_IPC_UNTRUSTED;
         pid_ = credentials.pid;
-        return check() ? OA_IPC_OK : OA_IPC_UNTRUSTED;
+        if (!check()) return OA_IPC_UNTRUSTED;
+        if (require_signer_) runtime_signer::note_unchecked(static_cast<int>(pid_), program_);
+        return OA_IPC_OK;
 #else
         (void)stream;
         return OA_IPC_PROOF_UNAVAILABLE;
@@ -151,6 +161,7 @@ public:
 private:
     friend struct RuntimeActivationFile;
     std::string principal_, program_;
+    bool require_signer_ = false;
 #ifdef _WIN32
     struct FileIdentity {
         ULONGLONG volume = 0;

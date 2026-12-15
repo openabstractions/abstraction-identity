@@ -1,12 +1,15 @@
 import {createRequire} from 'node:module';
 import {isAbsolute} from 'node:path';
 import {addonFile, platformFile, platformIdentity, platformLibrary, platformPackage} from './platform.js';
+import {requireRuntimeSigner} from './runtime-signer.js';
 // The status codes, frame bounds and call budget of identity.thrift
 // (abstraction-ipc CONTRACT.md IPC-E1, IPC-F1, IPC-D1), generated beside this file.
 import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 // OpenIoError is the optional ABI-1 native open-phase extension (feature 8).
 const require = createRequire(import.meta.url);
-const featureTimedCall = 16, featureLargeRequest = 64;
+const featureTimedCall = 16;
+// OA_IPC_FEATURE_CONTINUED: the library sends a request past one frame in parts (IPC-S13).
+const featureContinued = 128;
 // OA_IPC_NO_BUDGET: the native library adds no limit of its own (IPC-D1).
 const noBudget = 0xffffffff;
 const validTimeout = (t) => t===null || (Number.isFinite(t)&&t>=0&&t<=0xffffffff);
@@ -44,25 +47,48 @@ function native() {
   return installed;
 }
 export const FrameErrorCode = Object.freeze({FrameTooLarge:'frame_too_large', RequestBusy:'request_busy'});
-// The next three functions are shared with bun.js and are no public interface.
+// The next two functions are shared with bun.js and are no public interface.
 /** The typed code of a size refusal, which says the call was never dispatched; '' for another status. */
 export function refusalCode(status) {
   return status===Status.TooLarge?FrameErrorCode.FrameTooLarge:status===Status.Busy?FrameErrorCode.RequestBusy:'';
 }
 /**
- * The largest frame a binding takes before it reads the endpoint's answer. At
- * the default maxFrame the caller set no maximum, and a request over it may be
- * as large as the endpoint states.
+ * Throws the refusal of a frame the binding itself does not take. A frame past
+ * the default maximum returns true: it travels in parts (IPC-S13) when the
+ * library and the endpoint take them, with sessions or without.
  */
-export function requestBound(maxFrame, length) {
-  return maxFrame===ipc.ipcDefaultMaxFrame&&length>maxFrame?ipc.ipcRequestMaxFrame:maxFrame;
-}
-/** Throws the refusal of a frame the binding itself does not take. */
 export function checkFrame(frame, maxFrame) {
   if (!(frame instanceof Uint8Array)) throw new FrameError(Status.InvalidArgument,'frame must be bounded Uint8Array');
-  if (frame.byteLength<=requestBound(maxFrame,frame.byteLength)) return;
+  if (frame.byteLength<=maxFrame) return false;
+  if (maxFrame===ipc.ipcDefaultMaxFrame) return true;
   const status=maxFrame===ipc.ipcDefaultMaxFrame?Status.TooLarge:Status.InvalidArgument;
   throw new FrameError(status,'frame must be bounded Uint8Array',0,FrameErrorCode.FrameTooLarge);
+}
+/**
+ * Sends a request in parts: step(bytes, end) sends one part, resolving whether
+ * the call is answered already, or the last bytes, resolving the outcome. Each
+ * part is taken from the caller's frame just before it goes; a frame that
+ * changes length or is detached meanwhile ends the call with InvalidArgument.
+ */
+export async function sendParts(frame, step) {
+  const total=frame.byteLength, part=ipc.ipcDefaultMaxFrame;
+  const take=(from,to)=>{
+    if(frame.byteLength!==total)
+      throw new FrameError(Status.InvalidArgument,'the request changed length or was detached while it was sent');
+    return frame.subarray(from,to);
+  };
+  let at=0;
+  for(;total-at>part;at+=part) if(await step(take(at,at+part),false)) return step(new Uint8Array(0),true);
+  return step(take(at,total),true);
+}
+/**
+ * Runs a request in parts again while the receiver answers busy, which means
+ * nothing of it ran, at most three times, as Go's client does.
+ */
+export async function busyRepeated(run) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await run(); } catch (error) { if (error?.status!==Status.Busy||attempt>=3) throw error; }
+  }
 }
 export class FrameError extends Error {
   constructor(status, message, transferred=0, code='') {
@@ -129,7 +155,7 @@ export function selectRuntime({timeout=null, deadline=null, cancellation=null}={
     return Promise.reject(new TypeError('invalid selection waiting'));
   return waiting(callEnd(deadline,timeout),cancellation,async (api,signal,ms)=>{
     const s=await api.selectRuntime(ms,signal);
-    return Object.freeze({principalKind:s.principalKind,principal:s.principal,program:s.program});
+    return Object.freeze({principalKind:s.principalKind,principal:s.principal,program:s.program,runtimeSigned:true});
   });
 }
 /** One native implementation; alternate connectors implement the same frame contract. */
@@ -158,7 +184,7 @@ export class FrameTransport {
     if(server!==null && (![1,2].includes(server.principalKind)||
         [server.principal,server.program].some(v=>typeof v!=='string'||!v||v.includes('\0'))))
       throw new TypeError('invalid server expectation');
-    this.server=server===null?null:Object.freeze({principalKind:server.principalKind,principal:server.principal,program:server.program});
+    this.server=server===null?null:Object.freeze({principalKind:server.principalKind,principal:server.principal,program:server.program,runtimeSigned:server.runtimeSigned===true});
     if (typeof sessions!=='boolean') throw new TypeError('invalid frame binding');
     this.sessions=sessions;
     this.endpoint=endpoint; this.timeout=timeout; this.deadline=deadline;
@@ -174,24 +200,29 @@ export class FrameTransport {
     return new FrameTransport(this.endpoint,{...this,deadline,cancellation});
   }
   #call(frame, reply, timedHead, timedTail) {
-    try { checkFrame(frame,this.maxFrame); } catch (error) { return Promise.reject(error); }
-    const bound=requestBound(this.maxFrame,frame.byteLength), large=bound!==this.maxFrame;
+    let continued;
+    try { continued=checkFrame(frame,this.maxFrame); } catch (error) { return Promise.reject(error); }
+    const bound=this.maxFrame;
     const end=callEnd(this.deadline,this.timeout);
     return waiting(end,this.cancellation,
       (api,signal,ms)=>{
+        const server=this.server===null?null:{...this.server,
+          runtimeSigned:requireRuntimeSigner(this.server,typeof api.features==='function'?api.features():0)};
+        if(continued){
+          if(typeof api.callStep!=='function'||!(api.features()&featureContinued))
+            throw new FrameError(Status.TooLarge,'request too large',0,FrameErrorCode.FrameTooLarge);
+          return busyRepeated(()=>api.call(this.endpoint,frame.byteLength,remainingMs(end),signal,this.maxFrame,reply,server,this.sessions).then(
+            (handle)=>sendParts(frame,(bytes,last)=>api.callStep(handle,bytes,last,reply)).finally(()=>api.callRelease(handle))));
+        }
         if(!this.sessions&&!this.endpoint.startsWith('xpc:')&&
             (typeof api.features!=='function'||!(api.features()&4)))
           throw new FrameError(Status.ProofUnavailable,'native single exchange unavailable');
-        if(large&&(typeof api.features!=='function'||!(api.features()&featureLargeRequest)))
-          throw new FrameError(Status.TooLarge,'request too large for this native addon');
-        // An addon without the feature takes no argument for it.
-        const size=large?[true]:[];
         if(reply&&Number.isFinite(end)&&this.sessions&&!this.endpoint.startsWith('xpc:')&&
             timedHead instanceof Uint8Array&&timedTail instanceof Uint8Array&&
             timedHead.byteLength+10+timedTail.byteLength<=bound&&
             typeof api.callTimed==='function'&&typeof api.features==='function'&&(api.features()&featureTimedCall))
-          return api.callTimed(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,timedHead,timedTail,...size);
-        return api.call(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,...size);
+          return api.callTimed(this.endpoint,frame,ms,signal,this.maxFrame,reply,server,this.sessions,timedHead,timedTail);
+        return api.call(this.endpoint,frame,ms,signal,this.maxFrame,reply,server,this.sessions);
       });
   }
   exchangeFrame(frame) { return this.#call(frame,true); }

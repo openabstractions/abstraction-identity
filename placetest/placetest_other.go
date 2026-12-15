@@ -12,6 +12,9 @@ var errWindowsOnly = errors.New("placetest: Windows only")
 // ShortName has no answer outside Windows.
 func ShortName(string) (string, error) { return "", errWindowsOnly }
 
+// Verbatim is path as given outside Windows.
+func Verbatim(path string) string { return path }
+
 // LongPath has no answer outside Windows.
 func LongPath(string) (string, error) { return "", errWindowsOnly }
 

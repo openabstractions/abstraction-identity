@@ -26,9 +26,6 @@ constexpr uint32_t kDefaultCallBudgetMs = static_cast<uint32_t>(constants::kIpcD
 constexpr uint32_t kNoCallLimit = 0;
 // ipc_io_idle_ms (identity.thrift): the receivers' stalled-I/O limit (IPC-D6).
 constexpr uint32_t kIoIdleMs = 5000;
-// The largest request an endpoint may state that it accepts.
-constexpr uint32_t kMaxRequestFrame = static_cast<uint32_t>(constants::kIpcRequestMaxFrame);
-constexpr uint32_t kProofRefusalHeader = 0xFFFFFFFE;
 
 class FrameError : public std::runtime_error {
 public:
@@ -187,7 +184,7 @@ inline ServerExpectation select_runtime(Deadline deadline, const CancellationTok
     if (!value || value->version != 1 || !value->principal || !value->program)
         throw FrameError("select installed runtime: the selection returned no usable server identity", Status::ProofUnavailable);
     return {value->principal_kind, std::string(value->principal, value->principal_length),
-            std::string(value->program, value->program_length)};
+            std::string(value->program, value->program_length), true};
 }
 
 // New connection per operation. Millisecond timeout spans connect/send/read.
@@ -196,7 +193,8 @@ class FrameTransport {
 public:
     // max_frame bounds requests and replies. At zero or kDefaultMaxFrame the
     // caller has set no maximum: replies keep kDefaultMaxFrame, and a request
-    // may be as large as the endpoint states.
+    // past one frame travels in parts on the endpoint's channel, with sessions
+    // or without, when the endpoint takes them (IPC-S13).
     // A configured zero leaves the call unbudgeted.
     explicit FrameTransport(std::string endpoint, uint32_t timeout_ms = 0,
                             uint32_t max_frame = kDefaultMaxFrame)
@@ -219,6 +217,16 @@ public:
     FrameTransport with_call_deadline(Deadline deadline) const {
         auto copy = *this;
         copy.deadline_ = deadline;
+        return copy;
+    }
+
+    // Each call's timeout grows by wait_ms, the time the receiver may hold one
+    // call's reply, as a generated call's wait_ms declares it. An absolute
+    // deadline or no timeout stays as it is.
+    FrameTransport with_call_wait(uint32_t wait_ms) const {
+        auto copy = *this;
+        if (!deadline_ && timeout_ && wait_ms)
+            copy.timeout_ = wait_ms > UINT32_MAX - timeout_ ? UINT32_MAX : timeout_ + wait_ms;
         return copy;
     }
 
@@ -268,16 +276,21 @@ private:
     // Nothing is sent: the refusal is the transport's pre-send assertion.
     void check_size(size_t size) const {
         if (limit_ == kDefaultMaxFrame) {
-            if (size > request_limit(size))
+            if (size > limit_ && !continued(size))
                 throw detail::PreSendFrameError("request too large", Status::TooLarge);
             return;
         }
         if (size > limit_ || size > kWireMaxFrame)
             throw detail::PreSendFrameError("frame too large", Status::InvalidArgument);
     }
-    // The bound this client applies before it reads the endpoint's answer.
-    uint32_t request_limit(size_t size) const {
-        return limit_ == kDefaultMaxFrame && size > kDefaultMaxFrame ? kMaxRequestFrame : limit_;
+    // The largest request this client sends in one frame.
+    uint32_t request_limit(size_t) const { return limit_; }
+    // A request past the default maximum goes in parts when the library
+    // carries them; the endpoint's answer decides the rest.
+    bool continued(size_t size) const {
+        if (size <= limit_ || limit_ != kDefaultMaxFrame) return false;
+        const auto functions = detail::SessionFunctions::loaded();
+        return functions.features && (functions.features() & OA_IPC_FEATURE_CONTINUED);
     }
     std::string endpoint_;
     uint32_t timeout_, limit_;
@@ -295,12 +308,9 @@ private:
         const bool xpc = endpoint_.compare(0, 4, "xpc:") == 0;
         if (xpc && !(features & OA_IPC_FEATURE_XPC))
             throw FrameError("native XPC transport unavailable", Status::ProofUnavailable);
-        const bool single = !sessions_ && !xpc;
+        const bool parts = frame.size() > limit_ && continued(frame.size()), single = !sessions_ && !xpc && !parts;
         if (single && !(features & OA_IPC_FEATURE_SINGLE_EXCHANGE))
             throw FrameError("native single-exchange transport unavailable", Status::ProofUnavailable);
-        const bool large = limit_ == kDefaultMaxFrame && frame.size() > kDefaultMaxFrame;
-        if (large && !(features & OA_IPC_FEATURE_LARGE_REQUEST))
-            throw detail::PreSendFrameError("request too large for this native library", Status::TooLarge);
         const bool report_open = !xpc && (features & OA_IPC_FEATURE_OPEN_FAILURE) != 0;
         const auto ms = detail::abi_budget(deadline);
         if (ms == 0) throw FrameError("call deadline expired", Status::Timeout);
@@ -309,13 +319,12 @@ private:
         const bool retime_budget = ms != OA_IPC_NO_BUDGET || (features & OA_IPC_FEATURE_CALLER_BUDGET);
         oa_ipc_server_expectation expected{};
         if (server_)
-            expected = {sizeof(oa_ipc_server_expectation), 1, server_->principal_kind, 0, server_->principal.data(),
-                        server_->principal.size(), server_->program.data(), server_->program.size()};
+            expected = detail::native_expectation(*server_, features);
         oa_ipc_reply* raw = nullptr;
         size_t sent = 0;
         const auto flags = (one_way ? OA_IPC_CALL_ONE_WAY : 0) | (single ? OA_IPC_CALL_SINGLE_EXCHANGE : 0) |
             (report_open ? OA_IPC_CALL_REPORT_OPEN_FAILURE : 0) |
-            (large ? OA_IPC_CALL_LARGE_REQUEST : 0);
+            (parts ? OA_IPC_CALL_CONTINUED : 0);
         const auto* server = server_ ? &expected : nullptr;
         const auto status = static_cast<Status>(retime_budget && retime && !one_way && !single && !xpc && functions.timed &&
                 (features & OA_IPC_FEATURE_TIMED_CALL)

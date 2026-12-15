@@ -27,6 +27,7 @@
 #include <afunix.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <abstraction/ipc/creation_order.hpp>
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #endif
@@ -42,6 +43,8 @@
 #include <unistd.h>
 #endif
 #include <abstraction/ipc/frame.hpp>
+// The framing words, generated from abstraction-ipc/framing.thrift.
+#include <abstraction/ipc/framing/rec.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -67,12 +70,6 @@ public:
 // Bounds of one Receiver. Zero values select the defaults.
 struct ReceiverOptions {
     std::uint32_t max_frame = kDefaultMaxFrame;                        // IPC-F1, each direction
-    // max_request is the largest request this endpoint accepts, stated to every
-    // client in its capability answer (framing.thrift capability_request_shift).
-    // Zero states nothing and requests keep max_frame. A size above
-    // kDefaultMaxFrame is rounded down to a power of two and bounded by
-    // kMaxRequestFrame.
-    std::uint32_t max_request = 0;
     std::chrono::milliseconds call_budget{kIoIdleMs};                // I/O ends after this long without a byte
     std::chrono::milliseconds idle{30000};                           // IPC-S4
     std::chrono::milliseconds max_age{300000};                       // IPC-S4, at most five minutes
@@ -87,7 +84,7 @@ struct ReceiverOptions {
 };
 
 // The capability a dispatcher that reads the envelope's timeout_ms advertises.
-constexpr std::uint32_t kCapabilityTimeout = 1;
+constexpr std::uint32_t kCapabilityTimeout = static_cast<std::uint32_t>(framing::kCapabilityTimeout);
 
 // exchange answers a request frame; one_way takes a one-way session frame.
 // watched, when set, answers in place of exchange and is given a flag the
@@ -102,28 +99,14 @@ struct ReceiverHandlers {
 };
 
 namespace receiver_detail {
-constexpr std::uint32_t kSession = 0x80000000u, kOneWay = 0x40000000u, kLength = kOneWay - 1,
-    kDecline = 0, kClosing = 0xFFFFFFFFu;
+constexpr std::uint32_t kSession = static_cast<std::uint32_t>(framing::kSessionFlag),
+    kOneWay = static_cast<std::uint32_t>(framing::kOneWayFlag), kLength = static_cast<std::uint32_t>(framing::kLengthMask),
+    kDecline = static_cast<std::uint32_t>(framing::kSessionDecline), kClosing = static_cast<std::uint32_t>(framing::kControlClosing);
 // The session hello (IPC-S6) and the bit that marks an answer to it; the bits
 // below that bit carry the capabilities.
-constexpr std::uint32_t kHello = kSession | kLength, kHelloAnswered = 1u << 29, kCapabilityBits = kHelloAnswered - 1;
-// The request-size capability bits and the refusal control (framing.thrift
-// capability_request_shift, control_call_refused).
-constexpr std::uint32_t kRequestShift = 8, kRequestMask = 0x1F00, kCallRefused = 0xFFFFFFFB;
-constexpr std::uint32_t kRefusedTooLarge = 1, kRefusedBusy = 2;
-// One caller holds at most 128 MiB of requests over kDefaultMaxFrame, and every
-// caller together at most 256 MiB. The receiver serves the launcher alone,
-// which is one caller.
-constexpr std::uint64_t kCallerRequestBytes = 128ull << 20, kAllRequestBytes = 256ull << 20;
-// request_capability is the capability bits that state max, rounded down to a
-// power of two. A size not above kDefaultMaxFrame states nothing.
-inline std::uint32_t request_capability(std::uint32_t max) {
-    if (max <= kDefaultMaxFrame) return 0;
-    max = std::min(max, kMaxRequestFrame);
-    std::uint32_t n = 0;
-    while ((std::uint64_t(1) << (n + 1)) <= max) ++n;
-    return n << kRequestShift;
-}
+constexpr std::uint32_t kHello = static_cast<std::uint32_t>(framing::kSessionHello),
+    kHelloAnswered = static_cast<std::uint32_t>(framing::kHelloAnswered),
+    kCapabilityBits = static_cast<std::uint32_t>(framing::kHelloCapabilities);
 constexpr int kSliceMs = 100;
 enum class Io { Ok, Closed, Timeout, Failed };
 #ifdef _WIN32
@@ -235,12 +218,11 @@ public:
         };
         if (::GetProcessId(process_) != static_cast<DWORD>(pid_))
             refuse("receiver: the launcher handle names another process than this process's parent");
-        FILETIME parent{}, own{}, unused1{}, unused2{}, unused3{};
-        if (!::GetProcessTimes(process_, &parent, &unused1, &unused2, &unused3) ||
-            !::GetProcessTimes(::GetCurrentProcess(), &own, &unused1, &unused2, &unused3)) {
+        detail::creation_order::Creation parent{}, own{};
+        if (!detail::creation_order::read(process_, parent) || !detail::creation_order::read(::GetCurrentProcess(), own)) {
             refuse("receiver: the launcher's start time cannot be read");
         }
-        if (::CompareFileTime(&parent, &own) > 0) {
+        if (detail::creation_order::after(parent, own)) {
             refuse("receiver: the launcher handle names a process younger than this one");
         }
 #else
@@ -465,8 +447,6 @@ private:
         using namespace std::chrono;
         if (o.max_frame == 0) o.max_frame = kDefaultMaxFrame;
         o.max_frame = std::min(o.max_frame, kWireMaxFrame);
-        o.capabilities &= ~receiver_detail::kRequestMask;
-        o.capabilities |= receiver_detail::request_capability(o.max_request);
         if (o.call_budget.count() <= 0) o.call_budget = milliseconds(kIoIdleMs);
         if (o.idle.count() <= 0) o.idle = seconds(30);
         if (o.max_age.count() <= 0 || o.max_age > minutes(5)) o.max_age = minutes(5);
@@ -573,85 +553,12 @@ private:
         if (write(s, control, sizeof control)) finish(s, declared, std::chrono::seconds(1));
         else receiver_detail::close(s);
     }
-    // read_body reads a request body. A body over kDefaultMaxFrame grows its
-    // buffer as its bytes arrive: the declared size is never allocated up front.
+    // read_body reads a request body of at most max_frame bytes.
     bool read_body(Socket s, std::uint32_t length, std::string& body) const {
-        const auto deadline = options_.call_budget;
-        if (length <= kDefaultMaxFrame) {
-            body.assign(length, '\0');
-            std::size_t got = 0;
-            return length == 0 || read(s, &body[0], length, deadline, got) == Io::Ok;
-        }
-        body.assign(std::min<std::size_t>(length, kDefaultMaxFrame), '\0');
-        std::size_t have = 0;
-        while (have < length) {
-            std::size_t got = 0;
-            if (read(s, &body[have], std::min<std::size_t>(body.size() - have, length - have), deadline, got) != Io::Ok)
-                return false;
-            have += got;
-            if (have < length && have == body.size())
-                body.resize(std::min<std::size_t>(2 * body.size(), length));
-        }
-        return true;
+        body.assign(length, '\0');
+        std::size_t got = 0;
+        return length == 0 || read(s, &body[0], length, options_.call_budget, got) == Io::Ok;
     }
-    // states_request reports whether this receiver's capability answer states
-    // a request size.
-    bool states_request() const { return (options_.capabilities & receiver_detail::kRequestMask) != 0; }
-    // request_limit is the largest request this receiver accepts.
-    std::uint32_t request_limit() const {
-        if (!states_request()) return options_.max_frame;
-        const std::uint32_t n = (options_.capabilities & receiver_detail::kRequestMask) >> receiver_detail::kRequestShift;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::uint64_t(1) << n, kMaxRequestFrame));
-    }
-    // take_request counts length for the launcher before its bytes are read.
-    // Zero accepts it; otherwise reason is the refusal control's word. Requests
-    // of up to kDefaultMaxFrame are never counted. held is set when the count
-    // must be released with release_request.
-    std::uint32_t take_request(std::uint32_t length, bool& held) {
-        held = false;
-        if (length <= kDefaultMaxFrame || !states_request()) return 0;
-        if (length > request_limit()) return receiver_detail::kRefusedTooLarge;
-        std::lock_guard<std::mutex> lock(requests_mu_);
-        if (requests_held_ + length > receiver_detail::kCallerRequestBytes ||
-            requests_held_ + length > receiver_detail::kAllRequestBytes)
-            return receiver_detail::kRefusedBusy;
-        requests_held_ += length;
-        held = true;
-        return 0;
-    }
-    void release_request(std::uint32_t length) {
-        std::lock_guard<std::mutex> lock(requests_mu_);
-        requests_held_ -= length;
-    }
-    // refuse_request answers a request the receiver will not take: the call
-    // was never dispatched (control_call_refused and one reason word), the
-    // declared body is discarded so the caller reads the refusal, and the
-    // connection ends.
-    void refuse_request(Socket c, std::uint32_t length, std::uint32_t reason) const {
-        using namespace receiver_detail;
-        char control[8];
-        receiver_detail::put32(control, kCallRefused);
-        receiver_detail::put32(control + 4, reason);
-        if (!write(c, control, sizeof control)) { receiver_detail::close(c); return; }
-        const auto deadline = options_.call_budget;
-        std::size_t left = length, got = 0;
-        char scratch[4096];
-        while (left > 0) {
-            const std::size_t chunk = std::min<std::size_t>(left, sizeof scratch);
-            if (read(c, scratch, chunk, deadline, got) != Io::Ok) { receiver_detail::close(c); return; }
-            left -= got;
-        }
-        finish(c, 0, std::chrono::seconds(1));
-    }
-    // held_request releases a counted request when its call ends.
-    struct HeldRequest {
-        Receiver& r;
-        std::uint32_t length;
-        bool held;
-        ~HeldRequest() {
-            if (held) r.release_request(length);
-        }
-    };
     // Answers body through the handlers, with the closed flag set by a watcher
     // that waits for the caller's connection to become readable: its close,
     // or bytes sent before the response, which end the exchange (IPC-S2).
@@ -739,14 +646,8 @@ private:
     // A single exchange (IPC-F3): one request, at most one response, then the
     // client's close.
     void single(Socket c, std::uint32_t length, bool one_way, const ReceiverHandlers& handlers) {
-        if (!states_request() && length > options_.max_frame) { receiver_detail::close(c); return; }  // IPC-F2: before allocation
+        if (length > options_.max_frame) { receiver_detail::close(c); return; }  // IPC-F2: before allocation
         if (!launcher_.present()) { refuse(c, length, launcher_.pid()); return; }  // IPC-P1
-        bool held = false;
-        if (const std::uint32_t reason = take_request(length, held); reason != 0) {
-            refuse_request(c, length, reason);
-            return;
-        }
-        HeldRequest counted{*this, length, held};
         std::string body, reply;
         if (!read_body(c, length, body)) { receiver_detail::close(c); return; }
         if (one_way) {
@@ -791,15 +692,9 @@ private:
         for (;;) {
             const std::uint32_t length = header & kLength;
             const bool one_way = (header & kOneWay) != 0;
-            if (!states_request() && length > options_.max_frame) return true;
+            if (length > options_.max_frame) return true;
             // IPC-P1: the peer is rechecked before every body.
             if (!launcher_.present()) { refuse(c, length, launcher_.pid()); return false; }
-            bool held = false;
-            if (const std::uint32_t reason = take_request(length, held); reason != 0) {
-                refuse_request(c, length, reason);
-                return true;
-            }
-            HeldRequest counted{*this, length, held};
             std::string body;
             if (!read_body(c, length, body) || s.expired()) return true;
             bool keep;
@@ -854,7 +749,5 @@ private:
     std::condition_variable done_;
     unsigned connections_ = 0, refusals_ = 0;
     std::set<Session*> sessions_;
-    std::mutex requests_mu_;
-    std::uint64_t requests_held_ = 0;
 };
 }}  // namespace abstraction::ipc

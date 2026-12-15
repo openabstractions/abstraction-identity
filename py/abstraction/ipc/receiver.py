@@ -30,21 +30,19 @@ import threading
 import time
 
 from .constants import IPC_DEFAULT_MAX_FRAME, IPC_WIRE_MAX_FRAME
+# The header words (IPC-F1, IPC-S1, IPC-S6, IPC-P3), generated from framing.thrift.
+from .framing import (
+    CAPABILITY_TIMEOUT, CONTROL_CLOSING as _CLOSING, CONTROL_PROOF_REFUSAL,
+    HELLO_ANSWERED as _HELLO_ANSWERED, HELLO_CAPABILITIES as _CAPABILITY_BITS,
+    LENGTH_MASK as _LENGTH, ONE_WAY_FLAG as _ONE_WAY, SESSION_FLAG as _SESSION,
+    SESSION_HELLO as _HELLO)
 from ..identity.api import IPC_IO_IDLE_MS
 
 __all__ = ["Receiver", "ReceiverError", "serve_provider", "CAPABILITY_TIMEOUT"]
 
-_SESSION, _ONE_WAY, _CLOSING = 0x80000000, 0x40000000, 0xFFFFFFFF
-_LENGTH = _ONE_WAY - 1
-# The session hello (IPC-S6) and the bit that marks an answer to it; the bits
-# below that bit carry the capabilities.
-_HELLO, _HELLO_ANSWERED = _SESSION | _LENGTH, 1 << 29
-_CAPABILITY_BITS = _HELLO_ANSWERED - 1
-# The capability of dispatchers that read the envelope's timeout_ms.
-CAPABILITY_TIMEOUT = 1
 _SLICE = 0.1
 _STRANGERS, _STRANGER_WAIT = 4, 1.0  # concurrent refusals; seconds for a stranger's header
-_REFUSAL = b"\xff\xff\xff\xfe\x00\x00"  # IPC-P3: unavailable, unavailable
+_REFUSAL = struct.pack("!I", CONTROL_PROOF_REFUSAL) + b"\x00\x00"  # IPC-P3: unavailable, unavailable
 _OK, _CLOSED, _TIMEOUT, _FAILED = range(4)
 _WINDOWS = sys.platform == "win32"
 
@@ -56,6 +54,7 @@ class ReceiverError(OSError):
 
 if _WINDOWS:
     from ctypes import wintypes as W
+    from ._creation_order import created_after, creation
 
     _ws2 = C.WinDLL("ws2_32")
     _kernel = C.WinDLL("kernel32", use_last_error=True)
@@ -85,8 +84,6 @@ if _WINDOWS:
     _kernel.SetHandleInformation.restype = W.BOOL
     _kernel.SetHandleInformation.argtypes = [C.c_void_p, W.DWORD, W.DWORD]
     _kernel.GetCurrentProcess.restype, _kernel.GetCurrentProcess.argtypes = C.c_void_p, []
-    _kernel.GetProcessTimes.restype = W.BOOL
-    _kernel.GetProcessTimes.argtypes = [C.c_void_p] + [C.POINTER(C.c_uint64)] * 4
     _kernel.WaitForSingleObject.restype, _kernel.WaitForSingleObject.argtypes = W.DWORD, [C.c_void_p, W.DWORD]
     del _name
 
@@ -164,14 +161,11 @@ class _Launcher:
         if _kernel.GetProcessId(self._process) != self.pid:
             self.close()
             raise ReceiverError("receiver: the launcher handle names another process than this process's parent")
-        parent, mine, unused = C.c_uint64(), C.c_uint64(), C.c_uint64()
-        if not (_kernel.GetProcessTimes(self._process, C.byref(parent), C.byref(unused), C.byref(unused),
-                                        C.byref(unused)) and
-                _kernel.GetProcessTimes(_kernel.GetCurrentProcess(), C.byref(mine), C.byref(unused), C.byref(unused),
-                                        C.byref(unused))):
+        parent, mine = creation(self._process), creation(_kernel.GetCurrentProcess())
+        if parent is None or mine is None:
             self.close()
             raise ReceiverError("receiver: the launcher's start time cannot be read")
-        if parent.value > mine.value:
+        if created_after(parent, mine):
             self.close()
             raise ReceiverError("receiver: the launcher handle names a process younger than this one")
 

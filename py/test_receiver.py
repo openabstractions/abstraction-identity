@@ -10,6 +10,9 @@ from unittest.mock import ANY, Mock, call
 from abstraction.ipc import receiver as receiver_module
 from abstraction.ipc.receiver import Receiver, ReceiverError, serve_provider
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
+from personfolders import setUpModule, tearDownModule  # noqa: E402,F401 (per-user folders in a stand-in)
+
 
 class EndpointTests(unittest.TestCase):
     def test_only_canonical_oa_endpoint_is_accepted(self):
@@ -184,7 +187,6 @@ class LauncherHandleTests(unittest.TestCase):
         """_Launcher with the snapshot's parent id pid and, when given, the
         creation times (launcher, this process) GetProcessTimes reads."""
         original_entry = self.receiver._kernel.Process32FirstW
-        original_times = self.receiver._kernel.GetProcessTimes
 
         def first(snap, entry):
             entry._obj.th32ProcessID, entry._obj.th32ParentProcessID = os.getpid(), pid
@@ -200,11 +202,15 @@ class LauncherHandleTests(unittest.TestCase):
             def __getattr__(_, name):
                 return {"Process32FirstW": first, "GetProcessTimes": process_times}.get(name, getattr(self.kernel, name))
 
-        self.receiver._kernel = Kernel()
+        from abstraction.ipc import _creation_order
+        original_order = _creation_order._kernel
+        original_times = original_order.GetProcessTimes
+        self.receiver._kernel = _creation_order._kernel = Kernel()
         try:
             return self.receiver._Launcher()
         finally:
             self.receiver._kernel = self.kernel
+            _creation_order._kernel = original_order
 
     def test_the_handed_launcher_is_held(self):
         launcher = self.launcher_with_parent(os.getpid())
@@ -226,3 +232,27 @@ class LauncherHandleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows creation order")
+class CreationOrderTest(unittest.TestCase):
+    """The order of two creations is read on a clock that does not jump."""
+
+    def test_a_child_orders_after_its_parent_across_clock_steps(self):
+        import subprocess
+        from abstraction.ipc._creation_order import created_after, creation
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        try:
+            mine = creation(receiver_module._kernel.GetCurrentProcess())
+            theirs = creation(int(child._handle))
+        finally:
+            child.stdin.close()
+            child.wait()
+        self.assertTrue(mine[1] and theirs[1], "the kernel gave no interrupt creation time")
+        step = 15 * 10_000_000
+        for shift in (0, -step, step):
+            parent = (theirs[0] + step, mine[1])
+            moved = (theirs[0] + shift, theirs[1])
+            self.assertTrue(created_after(moved, parent))
+            self.assertFalse(created_after(parent, moved))
+        self.assertTrue(created_after((2, 0), (1, 5)))

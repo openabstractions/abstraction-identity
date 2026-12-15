@@ -87,9 +87,5 @@ func processCreation(pid int) (time.Time, error) {
 		return time.Time{}, err
 	}
 	defer windows.CloseHandle(h)
-	var creation, exited, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(h, &creation, &exited, &kernel, &user); err != nil {
-		return time.Time{}, err
-	}
-	return time.Unix(0, creation.Nanoseconds()), nil
+	return processStartTime(h)
 }

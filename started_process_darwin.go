@@ -136,3 +136,18 @@ func (p *startedDarwinBinding) matchStarted(resource sealedResourceNative, reque
 	runtime.KeepAlive(request)
 	return e.code(index)
 }
+
+// runsFile compares the running code's code directory hash with the signed
+// file the descriptor holds, then checks the occurrence is still the bound one.
+func (p *startedDarwinBinding) runsFile(file *os.File) error {
+	if file == nil {
+		return ErrNotProven
+	}
+	var detail C.int32_t
+	status := C.oa_started_process_runs_file(p.native, C.int(file.Fd()), &detail)
+	runtime.KeepAlive(file)
+	if status == C.OA_XPC_UNTRUSTED {
+		return fmt.Errorf("%w: the started process runs other code than the held file (status %d)", ErrNotProven, int32(detail))
+	}
+	return startedProcessError(status, detail)
+}

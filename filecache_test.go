@@ -127,11 +127,11 @@ func TestAnInPlaceRewriteVerifiesTheSignatureAgain(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "tool.exe"}, ProofBound, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if sharedInterpreterFile(program) || sharedInterpreterFile(program) || verifications != 1 {
+	if sharedInterpreterFile(program, ClassifierRevision) || sharedInterpreterFile(program, ClassifierRevision) || verifications != 1 {
 		t.Fatalf("an ordinary program: %d verifications", verifications)
 	}
 	rewriteKeepingSizeAndTime(t, program, "python")
-	if !sharedInterpreterFile(program) || verifications != 2 {
+	if !sharedInterpreterFile(program, ClassifierRevision) || verifications != 2 {
 		t.Fatalf("a shared interpreter written in place over a program keeps the old verdict: %d verifications", verifications)
 	}
 }
@@ -296,13 +296,13 @@ func TestASignedVerdictReadDuringARewriteIsNotKept(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "python.exe"}, ProofBound, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if sharedInterpreterFile(program) {
+	if sharedInterpreterFile(program, ClassifierRevision) {
 		t.Fatal("the first verdict reads as a shared interpreter")
 	}
 	if _, kept := signedInterpreters.get(before); kept {
 		t.Fatal("a verdict read during a rewrite was kept under the stamp taken before it")
 	}
-	if !sharedInterpreterFile(program) || !sharedInterpreterFile(program) || verifications != 2 {
+	if !sharedInterpreterFile(program, ClassifierRevision) || !sharedInterpreterFile(program, ClassifierRevision) || verifications != 2 {
 		t.Fatalf("a verdict read during a rewrite was kept: %d verifications, want 2", verifications)
 	}
 }

@@ -122,7 +122,9 @@ func open(ctx context.Context, path string, opt Options) (Handle, error) {
 	if err != nil {
 		return Handle{}, err
 	}
-	return describe(fd, w.last)
+	ctx, cancel := withLocalityDeadline(ctx)
+	defer cancel()
+	return describeContext(ctx, fd, w.last)
 }
 
 // walk opens names below the top of the folder stack and returns a

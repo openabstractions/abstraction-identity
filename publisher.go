@@ -370,14 +370,25 @@ func PublisherOfCode(code Code, proof Proof) (Publisher, bool) {
 // so does a program under the Windows directory, which shares its signer and
 // product with every other program of the operating system.
 func PublisherSubject(program string, code Code, proof Proof) (string, bool) {
+	subject, ok := SignedPublisherSubject(program, code, proof)
+	if !ok || ClassifyProgram(program, code).RunsForeignCode {
+		return "", false
+	}
+	return subject, true
+}
+
+// SignedPublisherSubject is the publisher subject program's verified
+// signature names: PublisherSubject's checks without its foreign-code
+// exclusion. A packaged or boxed program, a program under the Windows
+// directory and a signature PublisherOfCode does not accept name none. It
+// is evidence that a program is the same signed app, and it never decides
+// as a subject by itself.
+func SignedPublisherSubject(program string, code Code, proof Proof) (string, bool) {
 	if !filepath.IsAbs(program) || strings.HasPrefix(program, PackagedProgramPrefix) || strings.HasPrefix(program, BoxSubjectPrefix) {
 		return "", false
 	}
 	p, ok := PublisherOfCode(code, proof)
 	if !ok || operatingSystemProgram(program) {
-		return "", false
-	}
-	if ClassifyProgram(program, code).RunsForeignCode {
 		return "", false
 	}
 	return p.Subject()
@@ -386,22 +397,46 @@ func PublisherSubject(program string, code Code, proof Proof) (string, bool) {
 // PublisherSubjectOf is PublisherSubject for a peer: its subject program at
 // ProofBound, which must be a plain path, and its code identity.
 func PublisherSubjectOf(p *Peer) (string, bool) {
-	if p == nil {
+	program, code, proof, ok := peerSignedProgram(p)
+	if !ok {
 		return "", false
 	}
-	program, err := SubjectProgram(p, ProofBound)
-	if err != nil || !filepath.IsAbs(program) {
-		return "", false
-	}
-	code, proof := p.Code.Get()
 	return PublisherSubject(program, code, proof)
 }
 
+// SignedPublisherSubjectOf is SignedPublisherSubject for a peer, read as
+// PublisherSubjectOf reads it.
+func SignedPublisherSubjectOf(p *Peer) (string, bool) {
+	program, code, proof, ok := peerSignedProgram(p)
+	if !ok {
+		return "", false
+	}
+	return SignedPublisherSubject(program, code, proof)
+}
+
+// peerSignedProgram is a peer's subject program at ProofBound, which must
+// be a plain path, and its code identity.
+func peerSignedProgram(p *Peer) (string, Code, Proof, bool) {
+	if p == nil {
+		return "", Code{}, 0, false
+	}
+	program, err := SubjectProgram(p, ProofBound)
+	if err != nil || !filepath.IsAbs(program) {
+		return "", Code{}, 0, false
+	}
+	code, proof := p.Code.Get()
+	return program, code, proof, true
+}
+
 // ProgramStamp is the FileStamp of the local regular file at program, read
-// through a handle it opens and closes, and "" when the file cannot be read
-// as one. It compares only for equality: an unchanged stamp is the same file
-// with the same size and change time.
+// by the file's name where the platform can (pathStamp) and else through a
+// handle it opens and closes, and "" when the file cannot be read as one. It
+// compares only for equality: an unchanged stamp is the same file with the
+// same size and change time.
 func ProgramStamp(program string) string {
+	if stamp, ok := pathStamp(program); ok {
+		return stamp
+	}
 	f, _, stamp, ok := openStamped(program)
 	if !ok {
 		return ""

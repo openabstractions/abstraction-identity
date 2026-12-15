@@ -8,20 +8,16 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/openabstractions/abstraction-identity/listen"
 )
 
 const Protocol = "oa-framed/1"
-const ProtocolV2 = "oa-framed/2"
 const Transport = "oa-framed-mtls@1"
 
 var ErrTrust = errors.New("remote: authentication or trust configuration refused")
@@ -40,11 +36,55 @@ type Dialer struct {
 	// not admit is refused. The certificate's dates and issuer take no part.
 	// RootCAs is unused.
 	KeyPinned bool
+	// RetryRefused makes a dial whose TCP connection the listener refused
+	// connect again within the call's context: a refused connection carried
+	// no byte to the peer. The pause between attempts doubles. Any other
+	// failure, and a failure once the handshake began, ends the dial.
+	RetryRefused bool
+	// Alive, with RetryRefused, returns a channel that closes at the peer's
+	// own sign of life, which ends a pause early. A nil channel waits out
+	// the pause.
+	Alive func() <-chan struct{}
+}
+
+// refusedFirstPause and refusedLongestPause bound the growing pause between
+// connection attempts of a dial with RetryRefused.
+const (
+	refusedFirstPause   = 100 * time.Millisecond
+	refusedLongestPause = 5 * time.Second
+)
+
+// connect opens the TCP connection to address. With RetryRefused, a refused
+// connection is tried again after a pause that doubles, until it connects,
+// fails another way, or ctx ends; the last refusal is the error then.
+func (d Dialer) connect(ctx context.Context, address string) (net.Conn, error) {
+	pause := refusedFirstPause
+	for {
+		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err == nil || !d.RetryRefused || !connectionRefused(err) {
+			return raw, err
+		}
+		var alive <-chan struct{}
+		if d.Alive != nil {
+			alive = d.Alive()
+		}
+		wait := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return nil, err
+		case <-alive:
+			wait.Stop()
+		case <-wait.C:
+		}
+		pause = min(2*pause, refusedLongestPause)
+	}
 }
 
 // Client returns the ordinary shared framing client over an authenticated TLS
 // dialer. Registration supplies address, ServerName, trust roots and client key.
-// No endpoint discovery, system-root fallback, redirect or retry occurs here.
+// No endpoint discovery, system-root fallback or redirect occurs here; a
+// refused connection is tried again only with RetryRefused.
 func Client(address string, config *tls.Config, timeout time.Duration, maxFrame uint32, admit func(Peer) error) (listen.FrameClient, error) {
 	return (Dialer{TLS: config, Timeout: timeout, MaxFrame: maxFrame, Admit: admit}).Client(address)
 }
@@ -73,7 +113,7 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 		}
 	}
 	c.MinVersion = tls.VersionTLS13
-	c.NextProtos = []string{ProtocolV2, Protocol}
+	c.NextProtos = []string{Protocol}
 	// A fresh handshake rechecks the configured certificate trust on every call.
 	c.ClientSessionCache = nil
 	if c.MaxVersion != 0 && c.MaxVersion < c.MinVersion {
@@ -92,7 +132,7 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 		if d.AdmitContext != nil {
 			verifyAdmission(selectedTLS, func(peer Peer) error { return d.AdmitContext(ctx, peer) }, pinned)
 		}
-		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		raw, err := d.connect(ctx, address)
 		if err != nil {
 			return nil, err
 		}
@@ -108,7 +148,7 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 			return nil, fmt.Errorf("%w: %w", ErrTrust, err)
 		}
 		state := conn.ConnectionState()
-		if state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol || (len(state.VerifiedChains) == 0 && !pinned) {
+		if state.NegotiatedProtocol != Protocol || (len(state.VerifiedChains) == 0 && !pinned) {
 			raw.Close()
 			return nil, fmt.Errorf("%w: frame protocol or verified server chain missing", ErrTrust)
 		}
@@ -144,30 +184,10 @@ func verifyAdmission(config *tls.Config, admit func(Peer) error, pinned bool) {
 // by closing TCP directly, keeping cleanup inside the existing call budget.
 type ownedStream struct {
 	*tls.Conn
-	raw  net.Conn
-	once sync.Once
-	caps uint32
-	err  error
+	raw net.Conn
 }
 
 func (c *ownedStream) Close() error { return c.raw.Close() }
-
-// ReadCapabilities reads the capability word an oa-framed/2 server writes
-// after admission, before the exchange. An oa-framed/1 server states none.
-func (c *ownedStream) ReadCapabilities() (uint32, error) {
-	if c.ConnectionState().NegotiatedProtocol != ProtocolV2 {
-		return 0, nil
-	}
-	c.once.Do(func() {
-		var b [4]byte
-		if _, err := io.ReadFull(c.Conn, b[:]); err != nil {
-			c.err = err
-			return
-		}
-		c.caps = binary.BigEndian.Uint32(b[:])
-	})
-	return c.caps, c.err
-}
 
 // Peer is receiving-side verified certificate evidence. Key identifies its public
 // key across certificate renewal. Policy decides whether that key maps to an
@@ -178,7 +198,7 @@ type Peer struct {
 }
 
 func peer(state tls.ConnectionState, pinned bool) (Peer, error) {
-	if (state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol) || (len(state.VerifiedChains) == 0 && !pinned) || len(state.PeerCertificates) == 0 || (pinned && len(state.PeerCertificates) != 1) {
+	if state.NegotiatedProtocol != Protocol || (len(state.VerifiedChains) == 0 && !pinned) || len(state.PeerCertificates) == 0 || (pinned && len(state.PeerCertificates) != 1) {
 		return Peer{}, ErrTrust
 	}
 	cert := state.PeerCertificates[0]

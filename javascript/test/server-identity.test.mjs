@@ -129,3 +129,39 @@ test('native binding: fresh opaque calls, session opt-in, limits, EOF and cancel
     rmSync(folder,{recursive:true,force:true});
   }
 });
+
+// The runtime publisher check. The server image is a copy of Node in a temp
+// folder: on Windows it carries Node's signature, not OpenAbstractions', and
+// sits where this account can change it, so the library refuses it before
+// any byte is sent. Linux reads no signature file yet and connects.
+test('lookup refuses an unsigned runtime', {skip: !enabled}, async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'oa-node-signer-'));
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const image = join(folder, `server${ext}`);
+  const endpoint = process.platform === 'win32'
+    ? `\\\\.\\pipe\\oa-node-signer-${process.pid}-${process.hrtime.bigint()}`
+    : join(folder, 'endpoint');
+  let child;
+  try {
+    copyFileSync(process.execPath, image);
+    chmodSync(image, 0o755);
+    child = await startServer(image, endpoint);
+    const runtime = new Transport(endpoint, {timeout: 2000, sessions: false,
+      server: {...principal(), program: image, runtimeSigned: true}});
+    const frame = new TextEncoder().encode('private');
+    if (process.platform === 'win32') {
+      await assert.rejects(runtime.exchangeFrame(frame), (e) => e instanceof FrameError && e.status === Status.Untrusted);
+    } else {
+      assert.deepEqual(Buffer.from(await runtime.exchangeFrame(frame)), Buffer.from('private'));
+    }
+    // An explicit expectation without the runtime wish keeps connecting.
+    assert.deepEqual(Buffer.from(await call(endpoint, image)), Buffer.from('private'));
+  } finally {
+    if (child && child.exitCode === null) {
+      const gone = new Promise((done) => child.once('exit', done));
+      child.kill();
+      await gone;
+    }
+    rmSync(folder, {recursive: true, force: true});
+  }
+});

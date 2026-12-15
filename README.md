@@ -16,6 +16,14 @@ the user or process.
 ## Example
 
 ```go
+import (
+	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/listen"
+)
+
+var endpoint string                           // the service's endpoint
+var handle func(*identity.Peer, []byte) error // the service's handler
+
 l, err := listen.ListenFramed(endpoint, listen.Program)
 if err != nil { return err } // refuses an impossible endpoint policy at startup
 defer l.Close()
@@ -89,7 +97,16 @@ own. `call.Peer()` rechecks the retained binding, serializes that recheck with
 ### Ask before you serve
 
 ```go
-if err := identity.CanEver(policy); err != nil {
+import (
+    "fmt"
+
+    "github.com/openabstractions/abstraction-identity/listen"
+)
+
+var endpoint string // the service's endpoint
+policy := listen.Program
+
+if err := listen.CanEver(endpoint, policy); err != nil {
     return fmt.Errorf("this build cannot enforce its own permission model: %w", err)
 }
 ```
@@ -112,6 +129,16 @@ the binding before parsing that frame. On Unix bind on the line after accept,
 before reading any bytes:
 
 ```go
+import (
+	"net"
+	"time"
+
+	identity "github.com/openabstractions/abstraction-identity"
+)
+
+var listener *net.UnixListener // the service's own listener
+var policy identity.Need       // what a caller must prove
+
 c, err := listener.AcceptUnix()
 at := time.Now()                 // the line after accept
 
@@ -159,6 +186,10 @@ windows/npipe
 A value is read together with its proof:
 
 ```go
+import identity "github.com/openabstractions/abstraction-identity"
+
+var peer *identity.Peer // from call.Peer() in the example above
+
 path, err := peer.Path.AtLeast(identity.ProofBound) // err, and no value, if weaker
 ```
 
@@ -206,6 +237,14 @@ The `fileid` package answers which file a path names, in the caller's view,
 and hands back the open file for the effect:
 
 ```go
+import (
+	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/fileid"
+)
+
+var peer *identity.Peer // from call.Peer() in the example above
+var path string         // the path the caller named
+
 h, err := fileid.Open(ctx, peer, path, fileid.Options{}) // peer is the *identity.Peer, or fileid.Self
 if err != nil { return err } // a link to a share is refused before the share is contacted
 defer h.Close()

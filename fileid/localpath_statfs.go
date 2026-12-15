@@ -84,16 +84,29 @@ func probeVolume(ctx context.Context, path, abs string, inspect func() error) (s
 		endProbe(mount.point, p)
 		done <- err
 	}()
-	select {
-	case err := <-done:
+	answered := func(err error) (bool, error) {
 		if err != nil {
 			return true, &NotLocalPathError{Path: path, Reason: err.Error()}
 		}
 		return true, nil
-	case <-ctx.Done():
-		markStuck(mount.point, p)
-		return true, unknown()
 	}
+	select {
+	case err := <-done:
+		return answered(err)
+	case <-ctx.Done():
+	}
+	// A mount proven local that is slow to answer, as a disk while the
+	// machine goes to sleep or wakes, is waited for as long as a caller with
+	// no deadline of its own waits. The answer still comes from the volume.
+	if caller, ok := callerWithoutDeadline(ctx); ok && provenMount(mount.key) {
+		select {
+		case err := <-done:
+			return answered(err)
+		case <-caller.Done():
+		}
+	}
+	markStuck(mount.point, p)
+	return true, unknown()
 }
 
 var (

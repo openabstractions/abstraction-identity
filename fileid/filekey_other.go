@@ -16,6 +16,9 @@ func fileKey(path string) (string, error) {
 	return "", errors.New("identity: no file identity on this platform for " + path)
 }
 
+// entryKey has no file identity to read on this platform.
+func entryKey(path string) (string, error) { return fileKey(path) }
+
 // pathExists reports whether path names an existing file, folder or link,
 // as os.Lstat finds one.
 func pathExists(path string) bool {

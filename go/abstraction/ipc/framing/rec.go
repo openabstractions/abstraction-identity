@@ -183,9 +183,7 @@ const CapabilityTimeout int64 = 1
 
 const CapabilityParkedWait int64 = 2
 
-const CapabilityRequestShift int64 = 8
-
-const CapabilityRequestMask int64 = 7936
+const CapabilityContinued int64 = 4
 
 const ChannelOpen int64 = 3221225470
 
@@ -200,6 +198,8 @@ const ControlCallCancel int64 = 4294967293
 const ControlCallEnded int64 = 4294967292
 
 const ControlCallRefused int64 = 4294967291
+
+const ControlRequestPart int64 = 4294967290
 
 const ChannelCallsInFlight int64 = 64
 

@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/param.h>
+#include <sys/stat.h>
 
 struct oa_started_process { mach_port_t task; audit_token_t token; };
 
@@ -98,4 +101,48 @@ oa_xpc_status oa_started_process_request_code(oa_started_process *p, oa_xpc_requ
   result = oa_started_process_check(p, detail);
   if (!result && !oa_xpc_request_active(request)) result = OA_XPC_CLOSED;
   if (result) { CFRelease(code); return result; } *out = code; return OA_XPC_OK;
+}
+
+/* code_unique copies the code directory hash of a static or running code. */
+static CFDataRef code_unique(SecStaticCodeRef code, int32_t *detail) {
+  CFDictionaryRef info = NULL;
+  OSStatus s = SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &info);
+  if (s || !info) { if (info) CFRelease(info); *detail = s ?: errSecInternalComponent; return NULL; }
+  CFTypeRef unique = CFDictionaryGetValue(info, kSecCodeInfoUnique);
+  CFDataRef out = NULL;
+  if (unique && CFGetTypeID(unique) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)unique) > 0) out = CFDataCreateCopy(NULL, (CFDataRef)unique);
+  CFRelease(info);
+  if (!out) *detail = errSecCSUnsigned;
+  return out;
+}
+
+/* oa_started_process_runs_file answers OA_XPC_OK when the started occurrence
+   is alive and its running code has the code directory hash of the signed
+   file fd holds, and OA_XPC_UNTRUSTED when it runs other code. The path the
+   descriptor names must name the held file before and after the read. */
+oa_xpc_status oa_started_process_runs_file(oa_started_process *p, int fd, int32_t *detail) {
+  if (!p || !detail || fd < 0) return OA_XPC_INVALID_ARGUMENT;
+  char path[MAXPATHLEN];
+  struct stat held, before, after, now;
+  if (fstat(fd, &held) != 0 || !S_ISREG(held.st_mode) || fcntl(fd, F_GETPATH, path) == -1 || lstat(path, &before) != 0 ||
+      before.st_dev != held.st_dev || before.st_ino != held.st_ino) { *detail = errSecCSStaticCodeChanged; return OA_XPC_UNTRUSTED; }
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+  if (!url) { *detail = errSecAllocate; return OA_XPC_SYSTEM; }
+  SecStaticCodeRef file = NULL;
+  OSStatus s = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &file); CFRelease(url);
+  if (s || !file) { *detail = s ?: errSecInternalComponent; return OA_XPC_SYSTEM; }
+  CFDataRef want = code_unique(file, detail); CFRelease(file);
+  if (!want) return OA_XPC_UNTRUSTED;
+  SecCodeRef running = NULL;
+  oa_xpc_status result = oa_started_process_code(p, &running, detail);
+  if (result) { CFRelease(want); return result; }
+  CFDataRef got = code_unique((SecStaticCodeRef)running, detail); CFRelease(running);
+  int same = got && CFEqual(got, want);
+  if (got) CFRelease(got);
+  CFRelease(want);
+  if (fstat(fd, &now) != 0 || now.st_dev != held.st_dev || now.st_ino != held.st_ino || now.st_size != held.st_size ||
+      now.st_ctimespec.tv_sec != held.st_ctimespec.tv_sec || now.st_ctimespec.tv_nsec != held.st_ctimespec.tv_nsec ||
+      lstat(path, &after) != 0 || after.st_dev != held.st_dev || after.st_ino != held.st_ino) { *detail = errSecCSStaticCodeChanged; return OA_XPC_UNTRUSTED; }
+  if (!same) { *detail = 0; return OA_XPC_UNTRUSTED; }
+  return token_check(p, detail);
 }

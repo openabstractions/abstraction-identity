@@ -14,5 +14,6 @@ void oa_started_process_free(oa_started_process *);
 #ifdef __APPLE__
 oa_xpc_status oa_started_process_code(oa_started_process *, SecCodeRef *, int32_t *);
 oa_xpc_status oa_started_process_request_code(oa_started_process *, oa_xpc_request *, SecCodeRef *, int32_t *);
+oa_xpc_status oa_started_process_runs_file(oa_started_process *, int, int32_t *);
 #endif
 #endif

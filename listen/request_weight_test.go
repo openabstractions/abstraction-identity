@@ -54,11 +54,11 @@ func weighedServer(t *testing.T, opts SessionOptions) (endpoint string, weighed 
 }
 
 // TestWeighRaisesTheCount weighs received requests against a 32 MiB share:
-// the weight replaces the byte count, a small frame counts only above 16 MiB,
-// and both refusals reach the client as certain answers.
+// a frame counts only above 16 MiB, and both refusals reach the client as
+// certain answers.
 func TestWeighRaisesTheCount(t *testing.T) {
 	table := newRequestTable(32*mib, 64*mib)
-	endpoint, weighed, held, let := weighedServer(t, SessionOptions{MaxRequest: 4 * mib, Requests: table})
+	endpoint, weighed, held, let := weighedServer(t, SessionOptions{Requests: table})
 	client := channelClient(t, endpoint)
 	send := func(weight byte, n int) chan error {
 		done := make(chan error, 1)
@@ -80,14 +80,14 @@ func TestWeighRaisesTheCount(t *testing.T) {
 		}
 		waitHeld(t, table, before)
 	}
-	refused(33, 2*mib, ErrFrameTooLarge)
+	refused(33, mib, ErrFrameTooLarge)
 	refused(33, 64, ErrFrameTooLarge)
 	var open []chan error
 	for _, r := range []struct {
 		weight byte
 		n      int
 		held   int64
-	}{{16, 64, 0}, {17, 64, 17 * mib}, {3, 2 * mib, 20 * mib}, {1, 2 * mib, 22 * mib}} {
+	}{{16, mib, 0}, {17, 64, 17 * mib}, {3, mib, 17 * mib}} {
 		open = append(open, send(r.weight, r.n))
 		if err := <-weighed; err != nil {
 			t.Fatalf("%+v: %v", r, err)
@@ -98,7 +98,6 @@ func TestWeighRaisesTheCount(t *testing.T) {
 		}
 	}
 	refused(17, 64, ErrRequestBusy)
-	refused(11, 2*mib, ErrRequestBusy)
 	close(let)
 	for _, done := range open {
 		if err := <-done; err != nil {
@@ -112,7 +111,7 @@ func TestWeighRaisesTheCount(t *testing.T) {
 // its own connection for one request.
 func TestWeighRefusesASingleExchange(t *testing.T) {
 	table := newRequestTable(32*mib, 64*mib)
-	endpoint, weighed, _, _ := weighedServer(t, SessionOptions{MaxRequest: 4 * mib, Requests: table})
+	endpoint, weighed, _, _ := weighedServer(t, SessionOptions{Requests: table})
 	c := rawDial(t, endpoint)
 	rawWrite(t, c, words32(64), largeFrame(33, 64))
 	rawExpect(t, c, words32(callRefused, reasonTooLarge))
@@ -129,10 +128,10 @@ func TestWeighRefusesASingleExchange(t *testing.T) {
 // refuses to weigh a closed call.
 func TestWeighKeepsTheWeight(t *testing.T) {
 	table := newRequestTable(32*mib, 64*mib)
-	endpoint, weighed, held, let := weighedServer(t, SessionOptions{MaxRequest: 4 * mib, Requests: table})
+	endpoint, weighed, held, let := weighedServer(t, SessionOptions{Requests: table})
 	done := make(chan error, 1)
 	go func() {
-		_, err := channelClient(t, endpoint).ExchangeFrameContext(t.Context(), largeFrame(20, 2*mib))
+		_, err := channelClient(t, endpoint).ExchangeFrameContext(t.Context(), largeFrame(20, mib))
 		done <- err
 	}()
 	if err := <-weighed; err != nil {

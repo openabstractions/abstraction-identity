@@ -6,6 +6,8 @@
 // ABI-1 phase extension; it changes no generated protocol record.
 #include <abstraction/ipc/constants/rec.h>
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
 #include <chrono>
 #include <string>
 #include <memory>
@@ -43,8 +45,27 @@ static_assert(OA_IPC_OK == constants::kIpcOk && OA_IPC_TIMEOUT == constants::kIp
 struct ServerExpectation {
     std::uint32_t principal_kind;
     std::string principal, program;
+    bool runtime_signed = false; // select_runtime: the account's runtime, checked by its publisher
 };
-namespace detail { struct RuntimeActivationAccess; }
+namespace detail {
+// The native expectation for server. A runtime_signed expectation asks the
+// library for the publisher check when features report that it reads it;
+// an older library gets version 1, and the process logs that once.
+inline oa_ipc_server_expectation native_expectation(const ServerExpectation& server, std::uint32_t features) {
+    if (server.runtime_signed && (features & OA_IPC_FEATURE_RUNTIME_SIGNER))
+        return {sizeof(oa_ipc_server_expectation), 2, server.principal_kind, 0, server.principal.data(),
+                server.principal.size(), server.program.data(), server.program.size(), 1, 0};
+    if (server.runtime_signed) {
+        static std::once_flag noted;
+        std::call_once(noted, [] {
+            std::fprintf(stderr, "abstraction_ipc: this library cannot check the runtime's publisher; connecting as before\n");
+        });
+    }
+    return {OA_IPC_SERVER_EXPECTATION_V1_SIZE, 1, server.principal_kind, 0, server.principal.data(),
+            server.principal.size(), server.program.data(), server.program.size(), 0, 0};
+}
+struct RuntimeActivationAccess;
+}
 
 #ifdef _WIN32
 namespace detail {
@@ -178,8 +199,8 @@ struct RuntimeActivationAccess {
     static oa_ipc_status call(const ServerExpectation& server, Deadline deadline,
                               const CancellationToken& token, int32_t& outcome) {
         const auto ms=abi_budget(deadline);
-        const oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation),1,server.principal_kind,0,
-            server.principal.data(),server.principal.size(),server.program.data(),server.program.size()};
+        const oa_ipc_server_expectation expected{OA_IPC_SERVER_EXPECTATION_V1_SIZE,1,server.principal_kind,0,
+            server.principal.data(),server.principal.size(),server.program.data(),server.program.size(),0,0};
         return oa_ipc_activate_runtime(&expected,ms,token.handle_.get(),&outcome);
     }
 };
@@ -207,9 +228,7 @@ public:
            const std::optional<ServerExpectation>& server = std::nullopt) {
         const auto ms = detail::abi_budget(deadline);
         if (server) {
-            const oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation),1,
-                server->principal_kind,0,server->principal.data(),server->principal.size(),
-                server->program.data(),server->program.size()};
+            const oa_ipc_server_expectation expected = detail::native_expectation(*server, oa_ipc_features());
             status_ = oa_ipc_open_verified(path.data(),path.size(),ms,token.handle_.get(),&expected,&connection_);
             return;
         }

@@ -111,26 +111,7 @@ func processExe(pid int) (string, bool, error) {
 // starttime is quantized to USER_HZ; callers retain startTimeSlop when
 // comparing this timestamp with a connection's wall-clock time.
 func processStartTime(pid int) (time.Time, error) {
-	stat, err := os.ReadFile("/proc/" + itoa(pid) + "/stat")
-	if err != nil {
-		return time.Time{}, err
-	}
-	// The second field is the executable name in parentheses and may
-	// contain both spaces and close-parens, so the fields after it can only
-	// be found from the last close-paren in the line.
-	s := string(stat)
-	i := strings.LastIndexByte(s, ')')
-	if i < 0 {
-		return time.Time{}, errors.New("/proc/<pid>/stat is not in the expected form")
-	}
-	fields := strings.Fields(s[i+1:])
-	// Field 3 (state) is the first one after the parenthesis, so field 22
-	// is index 19 here.
-	const starttimeIndex = 19
-	if len(fields) <= starttimeIndex {
-		return time.Time{}, errors.New("/proc/<pid>/stat has too few fields for a start time")
-	}
-	ticks, err := strconv.ParseInt(fields[starttimeIndex], 10, 64)
+	since, err := processStartSinceBoot(pid)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -138,10 +119,91 @@ func processStartTime(pid int) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
+	return boot.Add(since), nil
+}
+
+// processStartSinceBoot is the start of pid on the boot clock: the starttime
+// field of /proc/<pid>/stat, in USER_HZ ticks since boot, as a duration.
+func processStartSinceBoot(pid int) (time.Duration, error) {
+	stat, err := os.ReadFile("/proc/" + itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	// The second field is the executable name in parentheses and may
+	// contain both spaces and close-parens, so the fields after it can only
+	// be found from the last close-paren in the line.
+	s := string(stat)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, errors.New("/proc/<pid>/stat is not in the expected form")
+	}
+	fields := strings.Fields(s[i+1:])
+	// Field 3 (state) is the first one after the parenthesis, so field 22
+	// is index 19 here.
+	const starttimeIndex = 19
+	if len(fields) <= starttimeIndex {
+		return 0, errors.New("/proc/<pid>/stat has too few fields for a start time")
+	}
+	ticks, err := strconv.ParseInt(fields[starttimeIndex], 10, 64)
+	if err != nil {
+		return 0, err
+	}
 	hz := clockTicks()
-	seconds := ticks / hz
-	nanos := (ticks % hz) * int64(time.Second) / hz
-	return time.Unix(boot.Unix()+seconds, nanos), nil
+	return time.Duration(ticks/hz)*time.Second + time.Duration((ticks%hz)*int64(time.Second)/hz), nil
+}
+
+// bootNow reads CLOCK_BOOTTIME, the clock /proc/<pid>/stat counts a start
+// on.
+var bootNow = func() (time.Duration, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		return 0, err
+	}
+	return time.Duration(ts.Nano()), nil
+}
+
+// sleptNow is how long the system has been suspended since boot: what
+// CLOCK_BOOTTIME counts and CLOCK_MONOTONIC leaves out.
+var sleptNow = func() (time.Duration, error) {
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		return 0, err
+	}
+	now, err := bootNow()
+	return now - time.Duration(mono.Nano()), err
+}
+
+// sleptAtStart is sleptNow when this program started, before it accepted any
+// connection.
+var sleptAtStart, sleptAtStartErr = sleptNow()
+
+// startedAfterConnection reports whether pid started more than
+// startTimeSlop after connectedAt. The order of a process's creation and its
+// connection is read on a clock that does not jump: the connection's place on
+// the boot clock is the boot clock now less the monotonic time since
+// connectedAt, and the start is the starttime ticks. The monotonic clock
+// stands still while the system sleeps, so after a sleep in this program's
+// life the connection's place is known only to lie within the time slept. A
+// start inside that span, a connectedAt without a monotonic reading, or an
+// unreadable boot clock leaves the decision to the wall-clock start against
+// connectedAt.
+func startedAfterConnection(pid int, started, connectedAt time.Time) bool {
+	if connectedAt.Round(0) != connectedAt {
+		since, sErr := processStartSinceBoot(pid)
+		now, nErr := bootNow()
+		slept, dErr := sleptNow()
+		if sErr == nil && nErr == nil && dErr == nil && sleptAtStartErr == nil {
+			latest := now - time.Since(connectedAt)
+			earliest := latest - max(slept-sleptAtStart, 0)
+			if since > latest+startTimeSlop {
+				return true
+			}
+			if since <= earliest+startTimeSlop {
+				return false
+			}
+		}
+	}
+	return started.After(connectedAt.Add(startTimeSlop))
 }
 
 var bootEpoch = sync.OnceValues(func() (time.Time, error) {

@@ -21,7 +21,8 @@ var (
 	// ErrPeerGone means there was no live process to bind to. It comes from
 	// [Bind] or [Binding.RetainProcess], from rechecking an exited Linux
 	// AF_UNIX peer, and from a Windows loopback recheck of a half-closed
-	// connection whose creator has exited. Explicitly retained process pins
+	// connection whose creator has exited. [WatchProcessInstanceEnd] answers
+	// it for a process instance that has ended. Explicitly retained process pins
 	// keep their historical capture after the process exits.
 	ErrPeerGone = errors.New("identity: there is no live peer to bind to")
 

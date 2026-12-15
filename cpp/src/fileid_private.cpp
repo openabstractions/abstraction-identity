@@ -46,8 +46,10 @@ void (*before_open)(const fs::path&)=nullptr;
 void (*worker_starting)()=nullptr;
 }
 namespace {
-[[noreturn]] void refuse(const fs::path& p,const char* reason){throw NotLocal("identity: "+p.u8string()+": "+reason);}
-[[noreturn]] void unknown(const fs::path& p,const char* reason){throw LocalityUnknown("identity: "+p.u8string()+": "+reason);}
+// The path's UTF-8 bytes as a std::string, under C++17 and C++20 alike.
+std::string utf8(const fs::path& p){const auto text=p.u8string();return std::string(text.begin(),text.end());}
+[[noreturn]] void refuse(const fs::path& p,const char* reason){throw NotLocal("identity: "+utf8(p)+": "+reason);}
+[[noreturn]] void unknown(const fs::path& p,const char* reason){throw LocalityUnknown("identity: "+utf8(p)+": "+reason);}
 #ifdef _WIN32
 [[noreturn]] void fail(const char* op){throw std::system_error(GetLastError(),std::system_category(),op);}
 struct Held {
@@ -432,7 +434,7 @@ Leaf leaf(const fs::path& p,bool create) {
 }
 std::optional<fs::path> within(const fs::path& p,const fs::path& root) {
  spelling_local(p);spelling_local(root);Key wanted{},current{};fs::path root_existing,ancestor;
- auto parent=walk(root,false,&wanted,&root_existing);if(parent!=root_existing)throw std::runtime_error("identity: containment root is missing");
+ auto parent=walk(root,false,&wanted,&root_existing);if(parent!=root_existing)throw std::system_error(std::make_error_code(std::errc::no_such_file_or_directory),"identity: containment root is missing");
  auto child=walk(p,false,&current,&ancestor);
  // Names supply only the relative spelling after native folder identity has
  // established ancestry; a lexical prefix never supplies containment proof.

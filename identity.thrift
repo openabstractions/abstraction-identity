@@ -95,9 +95,7 @@ const i32 ipc_default_call_budget_ms = 5000
 // IPC-D6: how long a receiver waits for the next byte of a frame it has begun
 // reading or writing, and for the first byte of a single exchange.
 const i32 ipc_io_idle_ms = 5000
-// The largest request an endpoint states in its capability answer.
-const i32 ipc_request_max_frame = 67108864
-// The receiver refused the request before dispatch: it is over the stated size,
-// or the receiver already holds as many request bytes as it allows.
+// The receiver refused the request before dispatch: its decoding would take
+// more than the caller's whole share, or the receiver did not take it now.
 const i32 ipc_too_large = 11
 const i32 ipc_busy = 12

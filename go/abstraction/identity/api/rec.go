@@ -324,8 +324,6 @@ const IPCDefaultCallBudgetMs int32 = 5000
 
 const IPCIoIdleMs int32 = 5000
 
-const IPCRequestMaxFrame int32 = 67108864
-
 const IPCTooLarge int32 = 11
 
 const IPCBusy int32 = 12

@@ -84,14 +84,6 @@ func NormalizeSubjectProgram(program string) string { return fileid.NormalizeSub
 // SameSubjectProgram is fileid.SameSubjectProgram.
 func SameSubjectProgram(a, b string) bool { return fileid.SameSubjectProgram(a, b) }
 
-// SameNormalizedSubjectProgram is fileid.SameNormalizedSubjectProgram.
-func SameNormalizedSubjectProgram(a, b string) bool { return fileid.SameNormalizedSubjectProgram(a, b) }
-
-// SameNormalizedSubjectProgramKeyed is fileid.SameNormalizedSubjectProgramKeyed.
-func SameNormalizedSubjectProgramKeyed(a, b string, keyA, keyB func() string) bool {
-	return fileid.SameNormalizedSubjectProgramKeyed(a, b, keyA, keyB)
-}
-
 // ProgramKey is fileid.ProgramKey.
 func ProgramKey(program string) string { return fileid.ProgramKey(program) }
 

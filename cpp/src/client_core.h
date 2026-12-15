@@ -3,6 +3,7 @@
 // RULING-2026-12-12-ipc-transport.md B3 splits them by concern.
 #pragma once
 #include <abstraction/ipc/client.h>
+#include <abstraction/ipc/constants/rec.h>
 #include <abstraction/ipc/framing/rec.h>
 #include "local_stream.h"
 #include "server_guard.h"
@@ -50,10 +51,12 @@ constexpr uint32_t kSessionFlag = uint32_t(words::kSessionFlag), kOneWayFlag = u
     kCapabilityTimeout = uint32_t(words::kCapabilityTimeout), kChannelOpen = uint32_t(words::kChannelOpen),
     kControlFloor = uint32_t(words::kControlFloor), kSessionClosing = uint32_t(words::kControlClosing),
     kProofRefusal = uint32_t(words::kControlProofRefusal), kCallCancel = uint32_t(words::kControlCallCancel),
-    kCallEnded = uint32_t(words::kControlCallEnded), kCallRefused = uint32_t(words::kControlCallRefused);
-// The largest request an endpoint accepts when it states no size.
-constexpr uint32_t kDefaultRequest = uint32_t(1) << 20;
+    kCallEnded = uint32_t(words::kControlCallEnded), kCallRefused = uint32_t(words::kControlCallRefused),
+    kCapabilityContinued = uint32_t(words::kCapabilityContinued), kRequestPart = uint32_t(words::kControlRequestPart);
 constexpr uint32_t kMaxChannelFrame = kControlFloor & kLengthMask;
+// The bytes of each part of a continued request (IPC-S13): one frame of the
+// default maximum, which every receiver takes.
+constexpr size_t kPartBytes = size_t(abstraction::ipc::constants::kIpcDefaultMaxFrame);
 constexpr int kSessionAttempts = 3;
 struct Owned {
     oa_ipc_connection* c = nullptr;
@@ -71,14 +74,6 @@ oa_ipc_status request_refusal(uint32_t reason);
 inline bool is_refusal(uint32_t header) { return header == kProofRefusal || header == kCallRefused; }
 // Reads the rest of a refusal control and returns its status.
 oa_ipc_status read_refusal(oa_ipc_connection* c, uint32_t header);
-// The largest request these capabilities state, or zero.
-uint32_t stated_request(uint32_t capabilities);
-// Whether a request of length bytes may go to an endpoint that answered
-// capabilities. large is the caller's LARGE_REQUEST flag.
-bool request_fits(uint32_t capabilities, size_t length, bool large);
-// Whether a frame rebuilt with its timeout keeps the size class and bound of
-// the original; one that does not is sent as the original.
-bool retimed_fits(uint32_t capabilities, size_t original, size_t rebuilt);
 oa_ipc_status refusal_after_write_error(oa_ipc_connection* c, oa_ipc_status write_error, bool opening_header = false);
 oa_ipc_status open_for(const std::string& endpoint, SessionClock::time_point deadline, oa_ipc_cancellation* cancellation,
     const oa_ipc_server_expectation* expectation, oa_ipc_connection** out);
@@ -92,6 +87,15 @@ void mark_single(const std::string& key);
 bool served_on_channel(const std::string& path, const std::string& key, SessionClock::time_point deadline,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const unsigned char* frame, size_t frame_length, uint32_t max_reply, bool one_way,
-    oa_ipc_retime_fn retime, void* retime_context, bool initial_open, bool large,
+    oa_ipc_retime_fn retime, void* retime_context, bool initial_open,
     oa_ipc_reply** reply, size_t* sent, oa_ipc_status* status);
+// channel.cpp: a request in parts on the endpoint's channel (IPC-S13): begin
+// finds the channel, send writes each part, end the last bytes and waits.
+struct ChannelParts;
+oa_ipc_status parts_begin(const std::string& path, const std::string& key, SessionClock::time_point deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation, size_t length,
+    uint32_t max_reply, bool one_way, bool initial_open, ChannelParts** out);
+oa_ipc_status parts_send(ChannelParts* p, const unsigned char* bytes, size_t length, bool last, bool* answered);
+oa_ipc_status parts_end(ChannelParts* p, const unsigned char* bytes, size_t length, oa_ipc_reply** reply, size_t* sent);
+void parts_release(ChannelParts* p);
 }}  // namespace abstraction::ipc_core

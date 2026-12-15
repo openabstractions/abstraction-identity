@@ -57,6 +57,14 @@ func processInstance(pid int) (Process, error) {
 	return Process{PID: pid, StartTime: started, Generation: generation}, nil
 }
 
+// CreatedAfter reports whether process a was created after process b, as
+// Process values from this package name them. The order is read on a clock
+// that does not jump where the platform keeps one for each process: on
+// Windows the interrupt time of each creation, while both processes can be
+// opened and are the ones their StartTime names. Otherwise StartTime
+// decides.
+func CreatedAfter(a, b Process) bool { return createdAfter(a, b) }
+
 // ParentProcess returns the process that started the calling one, as a
 // peer's Process names it: its id and its creation time, and on macOS its
 // pidversion. A process that later reuses the id carries another creation
@@ -72,7 +80,7 @@ func ParentProcess() (Process, error) {
 	if err != nil {
 		return Process{}, err
 	}
-	if parent.StartTime.After(self.StartTime) {
+	if createdAfter(parent, self) {
 		return Process{}, errors.New("identity: the parent's process id names a later process")
 	}
 	// A child whose parent exits is reparented, so an unchanged parent id

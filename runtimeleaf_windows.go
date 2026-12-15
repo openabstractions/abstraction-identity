@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/creation"
 )
 
 // parentHold is the inherited handle to the starting runtime's process,
@@ -51,11 +53,16 @@ func proveParent(launcher string, present bool) (*startingParent, error) {
 	if named != ppid {
 		return fail(fmt.Errorf("the launcher handle names pid %d; this process's parent is pid %d", named, ppid))
 	}
-	started, err := processStartTime(proc)
+	parentCreated, err := creation.Of(proc)
+	started := parentCreated.Wall
 	if err != nil {
 		return fail(fmt.Errorf("the launcher's creation time: %v", err))
 	}
-	if started.After(self.StartTime) {
+	selfCreated, err := creation.Of(windows.CurrentProcess())
+	if err != nil {
+		return fail(fmt.Errorf("this process's creation time: %w", err))
+	}
+	if parentCreated.After(selfCreated) {
 		return fail(fmt.Errorf("the launcher, pid %d, was created after this process", named))
 	}
 	return &startingParent{process: Process{PID: int(named), StartTime: started}, hold: parentHold{proc: proc}}, nil

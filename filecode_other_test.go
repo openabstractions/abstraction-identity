@@ -18,8 +18,11 @@ func TestVerifyFileIsUnimplementedOffWindows(t *testing.T) {
 }
 
 func TestVerifyHeldFilePublisherIsUnimplementedOffWindows(t *testing.T) {
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		t.Skip("Linux verifies a held file by its detached signature")
+	case "darwin":
+		t.Skip("macOS verifies a held file by its code signature")
 	}
 	code, proof, key, err := VerifyHeldFilePublisher(nil, nil)
 	if !errors.Is(err, ErrUnimplemented) || proof != ProofNone || code != (Code{}) || key != "" {

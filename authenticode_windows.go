@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/openabstractions/abstraction-identity/fileid"
 	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
@@ -117,17 +118,17 @@ func stillSameImage(proc, file windows.Handle, want string) error {
 }
 
 // stillSameFile requires the file an open handle names to be at want: the
-// kernel's final path for the handle, spelled for an open (winpath.Verbatim), and want
+// kernel's final path for the handle, spelled for an open (fileid.FinalPath), and want
 // must name one file by file identity (samePath, which is SameFile: the
 // volume serial number and file ID). A want in another case, an 8.3 alias or
 // a path through a junction or symbolic link to that file passes; a want that
 // names another file or no file fails, as after a rename or delete.
 func stillSameFile(file windows.Handle, want string) error {
-	got, err := winpath.FinalPath(file)
+	got, err := fileid.FinalPath(file)
 	if err != nil {
 		return err
 	}
-	return sameFinalPath(winpath.Verbatim(got), want)
+	return sameFinalPath(got, want)
 }
 
 // sameFinalPath is stillSameFile's comparison.
@@ -216,17 +217,19 @@ var windowsDirectory = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
-	return winpath.FinalPath(h)
+	return fileid.FinalPath(h)
 })
 
 // inWindowsDirectory reports whether the open file's final path lies under the
-// Windows directory's final path. A path that cannot be read is outside it.
+// Windows directory's final path, each spelled as fileid.FinalPath spells it,
+// so a folder whose name ends in a dot or a space is read as itself. A path
+// that cannot be read is outside it.
 func inWindowsDirectory(file windows.Handle) bool {
 	dir, err := windowsDirectory()
 	if err != nil {
 		return false
 	}
-	final, err := winpath.FinalPath(file)
+	final, err := fileid.FinalPath(file)
 	if err != nil {
 		return false
 	}
@@ -401,6 +404,10 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation revocationMode) 
 		// The digest and signature verified and only the chain's root is
 		// unknown: the leaf may be a listed development key.
 		signer = acceptedTrustSigner(data.StateData)
+	} else if revocation == revokeIgnore && revocationReadFault(err) && signerChainFaultsOnlyRevocation(data.StateData) {
+		// The policy made Windows check revocation and it could not be
+		// read; every other part of the chain holds.
+		signer, err = acceptedTrustSigner(data.StateData), nil
 	} else if errors.Is(err, syscall.Errno(certERevoked)) {
 		// The chain built and a certificate in it is revoked: the leaf
 		// names the revoked signer. Only a revocation answer reads it.
@@ -579,15 +586,19 @@ func trustVerdict(err error) (string, Proof) {
 	}
 	switch code {
 	case trustENoSignature, cryptENotFound:
-		return "no signature", ProofUnsigned
+		return StatusNoSignature, ProofUnsigned
 	case trustESubjectFormUnknown:
 		return "the file is not of a form Authenticode can sign", ProofUnsigned
 	case trustEProviderUnknown:
 		return "no trust provider for this file type", ProofUnsigned
 	case trustEBadDigest:
 		return "signed, but the file has been modified since it was signed", ProofInvalid
-	case certEUntrustedRoot, certEUntrustedTestRoot:
+	case certEUntrustedRoot:
 		return StatusUntrustedRoot, ProofInvalid
+	case certEUntrustedTestRoot:
+		// A test root is never a development key's root, which is the
+		// self-signed root the untrusted-root rung reads.
+		return statusUntrustedTestRoot, ProofInvalid
 	case certEExpired:
 		return "signed by an expired certificate", ProofInvalid
 	case certERevoked:
@@ -600,15 +611,14 @@ func trustVerdict(err error) (string, Proof) {
 	return "not trusted: " + err.Error(), ProofInvalid
 }
 
+// statusUntrustedTestRoot is Code.Status for a signature whose chain ends
+// at a test root; no rule admits it.
+const statusUntrustedTestRoot = "signed by a certificate chaining to a test root"
+
 // StatusRevocationUnknown is Code.Status for a signature whose revocation
 // status could not be read: no revocation source was reachable or cached.
 // The signature is neither accepted nor known revoked.
 const StatusRevocationUnknown = "revocation status could not be checked"
-
-// StatusUntrustedRoot is Code.Status for a signature whose digest and
-// signature verified while its chain ends at a root this machine does not
-// trust, as with a development key missing from the trust list.
-const StatusUntrustedRoot = "signed by a certificate chaining to a root this machine does not trust"
 
 func certName(cert *windows.CertContext, flags uint32) string {
 	n := windows.CertGetNameString(cert, windows.CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nil, nil, 0)

@@ -277,7 +277,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	if readable {
 		if started, err := processStartTime(read); err == nil {
 			proc.StartTime = started
-			if !bound && started.After(connectedAt.Add(startTimeSlop)) {
+			if !bound && startedAfterConnection(read, started, connectedAt) {
 				reused := fmt.Sprintf("pid %d now belongs to a process that started at %s, after this connection existed at %s; it is not the peer",
 					pid, started.Format(time.RFC3339Nano), connectedAt.Format(time.RFC3339Nano))
 				proc.Recycled = true
@@ -316,11 +316,14 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	// A path is a name; see CONTRACT.md before writing a rule against one.
 	link, deleted, err := processExe(read)
 	// A process already captured keeps the path of its first capture
-	// (instances_linux.go). Only a pidfd-pinned process is recorded.
+	// (instances_linux.go). Only a pidfd-pinned process is recorded; a
+	// record that could not be made, for want of a start time, a free record
+	// or a system call, leaves the image unread.
 	if bound && err == nil {
+		p.imageUnread = true
 		if started, startErr := processStartTime(read); startErr == nil {
 			if first, record, ok := firstImage(pidfd, pid, started.UnixNano(), link); ok {
-				link, deleted, p.image = first, false, record
+				link, deleted, p.image, p.imageUnread = first, false, record, false
 			}
 		}
 	}

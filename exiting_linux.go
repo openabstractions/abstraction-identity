@@ -19,7 +19,7 @@ const pfExiting = 0x4
 // procRoot is where the thread flags are read; tests point it at a stand-in.
 var procRoot = "/proc"
 
-// readStat reads one thread's stat file; tests replace it.
+// readStat reads one thread's stat or status file; tests replace it.
 var readStat = os.ReadFile
 
 // threadGone reports that a stat read found its thread gone. The file is
@@ -39,7 +39,10 @@ const exitedBeforeCheck = "identity: the caller exited before its request was ch
 
 // processExiting reports whether every thread of pid has begun to exit. It reads the task list, then each thread's
 // flags (the ninth field of /proc/<pid>/task/<tid>/stat), then the task list
-// again. A thread that vanishes during the reads counts as exited. A thread
+// again. A thread without PF_EXITING that has SIGKILL pending counts as
+// exiting: exit_group and a fatal signal queue SIGKILL on every other thread
+// before the first one releases the memory, and SIGKILL cannot be blocked or
+// caught. A thread that vanishes during the reads counts as exited. A thread
 // that appears in the second list, or holds a listed number with another start
 // time, was not looked at, and the answer is an error, as is any read that
 // fails.
@@ -66,7 +69,17 @@ func processExiting(pid int) (bool, error) {
 			return false, err
 		}
 		started[tid] = start
-		if flags&pfExiting == 0 {
+		if flags&pfExiting != 0 {
+			continue
+		}
+		killed, err := killPending(tasks + "/" + tid + "/status")
+		if threadGone(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !killed {
 			exiting = false
 		}
 	}
@@ -94,6 +107,30 @@ func processExiting(pid int) (bool, error) {
 		}
 	}
 	return exiting, nil
+}
+
+// sigkillBit is SIGKILL's bit in the pending masks of /proc status files.
+const sigkillBit = 1 << (unix.SIGKILL - 1)
+
+// killPending reports whether the thread's own pending mask (the SigPnd line
+// of /proc/<pid>/task/<tid>/status) holds SIGKILL.
+func killPending(name string) (bool, error) {
+	status, err := readStat(name)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		mask, ok := strings.CutPrefix(line, "SigPnd:")
+		if !ok {
+			continue
+		}
+		bits, err := strconv.ParseUint(strings.TrimSpace(mask), 16, 64)
+		if err != nil {
+			return false, fmt.Errorf("%s: SigPnd is not a mask: %w", name, err)
+		}
+		return bits&sigkillBit != 0, nil
+	}
+	return false, fmt.Errorf("%s has no SigPnd line", name)
 }
 
 func taskIDs(dir string) ([]string, error) {
@@ -131,15 +168,34 @@ func threadStat(name string) (uint64, string, error) {
 	return flags, fields[startIndex], err
 }
 
+// exitingAttempts bounds the reads of the thread flags exitingPeer makes for a
+// process that has a thread with neither PF_EXITING nor SIGKILL pending.
+const exitingAttempts = 10
+
 // exitingPeer is asked after a recheck could not read the pinned process's
 // image while its pidfd read alive. It reports true when every thread has
 // begun to exit and the pidfd, checked after the flags, still names the pinned
 // process: the flags were that process's. Any failed read reports false, and
 // the caller keeps its ErrNoBinding.
-func exitingPeer(pid int, alive func() (bool, error)) bool {
-	exiting, err := processExiting(pid)
-	if err != nil || !exiting {
-		return false
+//
+// A thread of a group exit takes its SIGKILL off the pending mask before it
+// sets PF_EXITING, and for that moment it carries neither. The flags are read
+// again after pause, up to exitingAttempts times, while a thread shows
+// neither; a thread that keeps running keeps the answer false. A nil pause
+// reads the flags once.
+func exitingPeer(pid int, alive func() (bool, error), pause func()) bool {
+	for attempt := 1; ; attempt++ {
+		exiting, err := processExiting(pid)
+		if err != nil {
+			return false
+		}
+		if exiting {
+			break
+		}
+		if pause == nil || attempt == exitingAttempts {
+			return false
+		}
+		pause()
 	}
 	live, err := alive()
 	return err == nil && live

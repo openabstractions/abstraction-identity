@@ -68,6 +68,17 @@ func fileKey(path string) (string, error) {
 	return fileKeyHandle(h)
 }
 
+// entryKey opens path without following a link in its last name and reads
+// the volume serial number and file ID of what it opened.
+func entryKey(path string) (string, error) {
+	h, err := openHandle(path, windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	return fileKeyHandle(h)
+}
+
 // FileKeyOf reads the filesystem identity from an already open handle.
 // A caller changing an access list can compare this exact handle with the
 // recorded path identity before the effect, without reopening a name.

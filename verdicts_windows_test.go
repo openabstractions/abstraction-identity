@@ -7,30 +7,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
-
-var (
-	queryPerformanceCounter   = modkernel32.NewProc("QueryPerformanceCounter")
-	queryPerformanceFrequency = modkernel32.NewProc("QueryPerformanceFrequency")
-)
-
-// performanceCounter reads QueryPerformanceCounter. time.Now on Windows follows
-// the interrupt clock, which is coarser than one binding.
-func performanceCounter() time.Duration {
-	var counter, frequency int64
-	queryPerformanceCounter.Call(uintptr(unsafe.Pointer(&counter)))
-	queryPerformanceFrequency.Call(uintptr(unsafe.Pointer(&frequency)))
-	return time.Duration(float64(counter) / float64(frequency) * float64(time.Second))
-}
 
 // countVerifications replaces verifyFile for one test and counts real or stub
 // verifications. It clears the verdict table before and after.
@@ -351,13 +335,10 @@ func TestCodeVerdictsOfExitedProcessesAreReleased(t *testing.T) {
 // TestSignedPeerIsVerifiedOncePerProcess connects a signed Windows program to
 // a pipe several times and binds each connection with signature verification
 // on. The first binding verifies; every later one reuses that verdict and
-// reports the same Code. Later bindings must each finish within
-// laterBindBound, a bound about ten times what a binding without verification
-// costs on a loaded machine, and far below the 30 to 150 ms one verification
-// of a signed interpreter costs.
+// reports the same Code. The test counts signature verifications and image
+// hashes: one verification for all connections, and no hash after the first.
 func TestSignedPeerIsVerifiedOncePerProcess(t *testing.T) {
 	const connections = 6
-	const laterBindBound = 10 * time.Millisecond
 	count := countVerifications(t, verifyImage)
 	name := pipeName(t)
 	server := listen(t, name)
@@ -388,13 +369,12 @@ func TestSignedPeerIsVerifiedOncePerProcess(t *testing.T) {
 	defer child.Wait()
 
 	var first Code
-	var later []time.Duration
+	var hashedAfterFirst int64
 	for i := 0; i < connections; i++ {
 		at := accept(t, server)
 		readFrom(t, server)
-		began := performanceCounter()
+		hashed := imageHashes.Load()
 		peer, err := OfHandle(Handle(server), &Options{ConnectedAt: at})
-		took := performanceCounter() - began
 		if err != nil {
 			t.Fatalf("connection %d: %v", i, err)
 		}
@@ -407,12 +387,12 @@ func TestSignedPeerIsVerifiedOncePerProcess(t *testing.T) {
 		}
 		if i == 0 {
 			first = code
-			t.Logf("first binding %v: code %v", took, peer.Code)
+			t.Logf("first binding: code %v", peer.Code)
 		} else {
 			if code != first {
 				t.Fatalf("connection %d: code %+v, want the first verdict %+v", i, code, first)
 			}
-			later = append(later, took)
+			hashedAfterFirst += imageHashes.Load() - hashed
 		}
 		var n uint32
 		if err := windows.WriteFile(server, []byte{1}, &n, nil); err != nil {
@@ -427,10 +407,8 @@ func TestSignedPeerIsVerifiedOncePerProcess(t *testing.T) {
 	if got := count.Load(); got != 1 {
 		t.Fatalf("%d verifications for %d connections from one process, want 1", got, connections)
 	}
-	sort.Slice(later, func(i, j int) bool { return later[i] < later[j] })
-	t.Logf("later bindings: %v", later)
-	if slowest := later[len(later)-1]; slowest > laterBindBound {
-		t.Fatalf("a later binding took %v, above %v", slowest, laterBindBound)
+	if hashedAfterFirst != 0 {
+		t.Fatalf("later bindings from one process hashed its image %d times, want 0", hashedAfterFirst)
 	}
 }
 

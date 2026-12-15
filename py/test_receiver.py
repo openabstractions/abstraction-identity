@@ -46,7 +46,7 @@ class SingleExchangeProofTests(unittest.TestCase):
                 receiver._launcher = Mock(pid=11)
                 receiver._launcher.present.return_value = False
                 receiver._admit = Mock(return_value=False)
-                receiver._budget = receiver._max_age = 1
+                receiver._io_idle = receiver._max_age = 1
                 receiver._capabilities, receiver._max_frame = 0, 1024
                 receiver._log = None
                 conn = Mock()
@@ -75,6 +75,43 @@ class SingleExchangeProofTests(unittest.TestCase):
                 receiver._launcher.present.assert_called_once_with()
                 exchange.assert_not_called()
                 one_way.assert_not_called()
+
+
+class StalledIoTests(unittest.TestCase):
+    """IPC-D6: the receiver ends a read only after ipc_io_idle_ms without a
+    byte; a request that keeps moving outlives that limit."""
+
+    def receiver(self, idle):
+        receiver = object.__new__(Receiver)
+        receiver._io_idle, receiver._stopping = idle, False
+        return receiver
+
+    def test_a_slow_request_that_progresses_is_read_and_a_stalled_one_ends(self):
+        idle = receiver_module.IPC_IO_IDLE_MS / 1000 / 10
+        receiver = self.receiver(idle)
+        ours, theirs = socket.socketpair()
+        ours.setblocking(False)
+        body = b"slow request"
+        stop = threading.Event()
+
+        def trickle():
+            # One byte per third of the idle limit: the whole body takes
+            # four times the limit, and no gap reaches it.
+            for byte in body:
+                theirs.send(bytes([byte]))
+                stop.wait(idle / 3)
+        sender = threading.Thread(target=trickle)
+        started = receiver_module.time.monotonic()
+        sender.start()
+        status, data = receiver._read(ours, len(body), idle)
+        sender.join()
+        self.assertEqual((status, data), (receiver_module._OK, body))
+        self.assertGreater(receiver_module.time.monotonic() - started, idle)
+        theirs.send(b"ab")
+        status, data = receiver._read(ours, 4, idle)
+        self.assertEqual((status, data), (receiver_module._TIMEOUT, b"ab"))
+        ours.close()
+        theirs.close()
 
 
 @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "POSIX AF_UNIX")

@@ -393,6 +393,11 @@ func (b *loopbackLinuxBinding) recheck() error {
 		return fmt.Errorf("%w: the process pinned as pid %d has exited, and pid %d now names another process that holds the client socket", ErrPeerMoved, b.pid, b.pid)
 	}
 	if exeErr != nil {
+		// Linux releases an exiting process's memory, and with it the image
+		// path, before it closes the files or signals the pidfd.
+		if exitingPeer(b.pid, b.alive) {
+			return peerExited(b.pid, b.client.String())
+		}
 		return fmt.Errorf("%w: /proc/%d/exe could not be read to recheck %s: %v", ErrNoBinding, b.pid, b.client, exeErr)
 	}
 	if exe != b.exe {

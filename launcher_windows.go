@@ -33,6 +33,17 @@ var snapshotParent = func(pid uint32) (uint32, error) {
 }
 
 func launcherOf(child Process, opts *Options) (*Peer, error) {
+	// The child is held open while its parent is read, and must still be
+	// the process created at child.StartTime: a walk past a launcher that
+	// exited would otherwise read the parent of whatever reused its id.
+	held, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(child.PID))
+	if err != nil {
+		return nil, fmt.Errorf("%w: pid %d could not be opened (%v)", ErrNoLauncher, child.PID, err)
+	}
+	defer windows.CloseHandle(held)
+	if created, err := processStartTime(held); err != nil || !created.Equal(child.StartTime) {
+		return nil, fmt.Errorf("%w: pid %d is no longer the process created at %v", ErrNoLauncher, child.PID, child.StartTime)
+	}
 	ppid, err := snapshotParent(uint32(child.PID))
 	if err != nil {
 		return nil, err

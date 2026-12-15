@@ -72,6 +72,12 @@ function freezeExpectation(server) {
  * One bounded native operation in a worker, with a shared cancellation object the
  * main thread signals on abort or deadline. The worker answers {status, ...}.
  */
+// OA_IPC_NO_BUDGET: the native library adds no limit of its own (IPC-D1).
+const noBudget = 0xffffffff;
+const validTimeout = (t) => t === null || (Number.isFinite(t) && t >= 0 && t <= 0xffffffff);
+/** The call's end: the caller's deadline, its timeout from now, or none (IPC-D1). */
+const callEnd = (deadline, timeout) => deadline ?? (timeout === null ? Infinity : performance.now() + timeout);
+
 async function bounded(deadline, cancellation, request) {
   if (cancellation?.aborted) throw new FrameError(Status.Cancelled, 'waiting cancelled');
   if (deadline - performance.now() <= 0) throw new FrameError(Status.Timeout, 'waiting budget exhausted');
@@ -96,6 +102,7 @@ async function bounded(deadline, cancellation, request) {
   };
   const abort = () => signal('cancel');
   const expire = () => {
+    if (!Number.isFinite(deadline)) return;
     const remaining = deadline - performance.now();
     if (remaining > 0) timer = setTimeout(expire, Math.min(2147483647, Math.ceil(remaining)));
     else signal('timeout');
@@ -111,7 +118,7 @@ async function bounded(deadline, cancellation, request) {
       worker.onerror = reject;
       worker.postMessage({...request, library: api.path, cancellation: nativeCancellation,
         ...(request.timedHead ? {timedDeadline: performance.timeOrigin + deadline} : {}),
-        timeout: Math.min(0xffffffff, Math.max(0, Math.floor(deadline - performance.now())))});
+        timeout: Number.isFinite(deadline) ? Math.min(noBudget - 1, Math.max(0, Math.floor(deadline - performance.now()))) : noBudget});
     });
     if (result.status !== Status.Ok) {
       const status = stopped === 'timeout' && result.status === Status.Cancelled ? Status.Timeout : result.status;
@@ -159,21 +166,21 @@ export class BunNativeConnector {
    * Go, C++, Python and Node defaults use. Missing or ambiguous installation
    * rejects with Status.Untrusted; unsupported facilities with Status.ProofUnavailable.
    */
-  async selectRuntime({timeout = ipc.ipcDefaultCallBudgetMs, deadline = null, cancellation = null} = {}) {
-    if (!Number.isFinite(timeout) || timeout < 0 || timeout > 0xffffffff ||
+  async selectRuntime({timeout = null, deadline = null, cancellation = null} = {}) {
+    if (!validTimeout(timeout) ||
         (deadline !== null && !Number.isFinite(deadline)) || !validCancellation(cancellation)) {
       throw new TypeError('invalid selection waiting');
     }
-    const result = await bounded(deadline ?? performance.now() + timeout, cancellation, {op: 'select'});
+    const result = await bounded(callEnd(deadline, timeout), cancellation, {op: 'select'});
     const server = {principalKind: result.principalKind, principal: result.principal, program: result.program};
     if (!validExpectation(server)) throw new FrameError(Status.InternalError, 'invalid native runtime identity');
     return freezeExpectation(server);
   }
-  async activateRuntime(expected, {timeout = ipc.ipcDefaultCallBudgetMs, deadline = null, cancellation = null} = {}) {
-    if (!validExpectation(expected) || !Number.isFinite(timeout) || timeout < 0 || timeout > 0xffffffff ||
+  async activateRuntime(expected, {timeout = null, deadline = null, cancellation = null} = {}) {
+    if (!validExpectation(expected) || !validTimeout(timeout) ||
         (deadline !== null && !Number.isFinite(deadline)) || !validCancellation(cancellation))
       throw new TypeError('invalid activation request');
-    const end=deadline ?? performance.now()+timeout;
+    const end=callEnd(deadline, timeout);
     const result = await bounded(end, cancellation,
       {op:'activate',server:freezeExpectation(expected)});
     if(cancellation?.aborted)throw new FrameError(Status.Cancelled,'waiting cancelled');
@@ -189,10 +196,10 @@ export class BunFrameTransport {
    * A server expectation is enforced by the shared library on every call, before
    * any application byte is sent. XPC endpoints require one.
    */
-  constructor(endpoint, {timeout = ipc.ipcDefaultCallBudgetMs, deadline = null, cancellation = null,
+  constructor(endpoint, {timeout = null, deadline = null, cancellation = null,
     maxFrame = ipc.ipcDefaultMaxFrame, server = null, sessions = true} = {}) {
     if (typeof endpoint !== 'string' || !endpoint || endpoint.includes('\0') ||
-        !Number.isFinite(timeout) || timeout < 0 || timeout > 0xffffffff ||
+        !validTimeout(timeout) ||
         (deadline !== null && !Number.isFinite(deadline)) ||
         !Number.isInteger(maxFrame) || maxFrame < 1 || maxFrame > ipc.ipcClientMaxFrame ||
         !validCancellation(cancellation) || typeof sessions !== 'boolean') {
@@ -216,7 +223,7 @@ export class BunFrameTransport {
 
   callScope() {
     return new BunFrameTransport(this.endpoint, {...this,
-      deadline: this.deadline ?? performance.now() + this.timeout});
+      deadline: this.deadline ?? (this.timeout === null ? null : performance.now() + this.timeout)});
   }
 
   withWaiting({deadline = null, cancellation = null} = {}) {
@@ -226,9 +233,9 @@ export class BunFrameTransport {
   async #call(frame, reply, timedHead, timedTail) {
     checkFrame(frame, this.maxFrame);
     const bound = requestBound(this.maxFrame, frame.byteLength);
-    const deadline = this.deadline ?? performance.now() + this.timeout;
+    const deadline = callEnd(this.deadline, this.timeout);
     const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, bound, reply, sessions:this.sessions};
-    if (reply && this.sessions && !this.endpoint.startsWith('xpc:') &&
+    if (reply && Number.isFinite(deadline) && this.sessions && !this.endpoint.startsWith('xpc:') &&
         timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
         timedHead.byteLength + 10 + timedTail.byteLength <= bound) {
       // Copy only the supplied spans, independently of their caller-owned buffers.

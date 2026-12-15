@@ -20,6 +20,12 @@ constexpr uint32_t kClientMaxFrame = static_cast<uint32_t>(constants::kIpcClient
 constexpr uint32_t kWireMaxFrame = static_cast<uint32_t>(constants::kIpcWireMaxFrame);
 // The receiver's fallback framing budget.
 constexpr uint32_t kDefaultCallBudgetMs = static_cast<uint32_t>(constants::kIpcDefaultCallBudgetMs);
+// A FrameTransport timeout of 0 adds no limit: the call ends at its caller's
+// deadline, cancellation or the connection's close (IPC-D1). Client libraries
+// pass this, never ipc_default_call_budget_ms or ipc_io_idle_ms.
+constexpr uint32_t kNoCallLimit = 0;
+// ipc_io_idle_ms (identity.thrift): the receivers' stalled-I/O limit (IPC-D6).
+constexpr uint32_t kIoIdleMs = 5000;
 // The largest request an endpoint may state that it accepts.
 constexpr uint32_t kMaxRequestFrame = static_cast<uint32_t>(constants::kIpcRequestMaxFrame);
 constexpr uint32_t kProofRefusalHeader = 0xFFFFFFFE;

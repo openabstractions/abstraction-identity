@@ -67,15 +67,13 @@ func TestLocalHandleReadsTheDescriptorsVolume(t *testing.T) {
 	if _, err := FromFile(ctx, f); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("FromFile with a 50 ms deadline on a stalled volume: %v, want the context's error", err)
 	}
-	if took := time.Since(began); took > localVolumeDeadline/2 {
+	if took := time.Since(began); took > defaultLocalityBudget/2 {
 		t.Errorf("FromFile took %v with a 50 ms deadline", took)
 	}
-	began = time.Now()
-	if _, err := FromFile(context.Background(), f); !errors.Is(err, ErrNotLocalPath) {
-		t.Fatalf("FromFile without a deadline on a stalled volume: %v, want ErrNotLocalPath", err)
-	}
-	if took := time.Since(began); took > 2*localVolumeDeadline {
-		t.Errorf("FromFile took %v; the volume deadline is %v", took, localVolumeDeadline)
+	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := FromFile(ctx, f); !errors.Is(err, ErrLocalityUnknown) || errors.Is(err, ErrNotLocalPath) {
+		t.Fatalf("FromFile on a stalled volume: %v, want ErrLocalityUnknown only", err)
 	}
 	if nameReads.Load() != 0 {
 		t.Errorf("the descriptor's name was read %d times before its volume answered", nameReads.Load())

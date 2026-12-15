@@ -251,7 +251,8 @@ func startCloser(t *testing.T, l net.Listener) closerClient {
 // by the system's at exit, is never ErrPeerMoved or ErrNoBinding, including
 // for rechecks that race its close and its reap: Linux answers it as a closed
 // connection, and Windows answers ErrPeerGone because its owner table cannot
-// tell it from a passed socket.
+// tell it from a passed socket. A Linux recheck that lands while the client
+// exits answers ErrPeerGone.
 func TestBindLoopbackHonestClose(t *testing.T) {
 	loopbackFamilies(t, func(t *testing.T, l net.Listener) {
 		t.Run("half", func(t *testing.T) {
@@ -293,8 +294,11 @@ func TestBindLoopbackHonestClose(t *testing.T) {
 								return
 							default:
 							}
+							// A recheck that lands while the client exits answers it
+							// gone: Windows from its owner table, Linux from the
+							// exit flag of every thread.
 							_, err := c.b.Shared().Peer()
-							if err == nil || runtime.GOOS == "windows" && errors.Is(err, ErrPeerGone) {
+							if err == nil || errors.Is(err, ErrPeerGone) && !errors.Is(err, ErrPeerMoved) && !errors.Is(err, ErrNoBinding) {
 								continue
 							}
 							select {

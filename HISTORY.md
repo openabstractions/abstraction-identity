@@ -2,6 +2,18 @@
 
 Linked from [CONTRACT.md](CONTRACT.md)'s "Reading this page."
 
+## 0.9.1 locality within the caller's time (`ID-F3`)
+
+- `LocalPath` gave a volume 500 ms to report its type and refused one that
+  did not answer, and one stuck probe refused every later path on its mount.
+  `LocalPathContext(ctx, path)` now asks within the caller's time,
+  `LocalPath` within `ipc_default_call_budget_ms`, and `FromFile` within its
+  context alone. A volume that has not answered is `ErrLocalityUnknown`, never
+  `ErrNotLocalPath`, and callers treat every error as no admission. Each path
+  is decided by its own lookup. A mount proven local is remembered while its
+  mount-table entry stays the same; the memory admits nothing and only lets
+  its paths wait for a probe slot.
+
 ## 0.9.0 inherited engine endpoints (`ID-T8`, 2026-11-25)
 
 - `BindInheritedUnixServer(c, job)` binds the server end of an AF_UNIX

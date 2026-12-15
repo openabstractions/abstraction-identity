@@ -168,14 +168,79 @@ func volumeAnswer(p string, st *unix.Statfs_t) error {
 	return nil
 }
 
-// systemMountPoints lists the mount points in /proc/self/mountinfo (field
-// 5), which procfs writes without asking any mounted volume.
-func systemMountPoints() ([]string, error) {
+// systemMountEntries lists the entries of /proc/self/mountinfo, which procfs
+// writes without asking any mounted volume, each keyed by mountKey.
+func systemMountEntries() ([]mountEntry, error) {
 	info, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return nil, err
 	}
-	return mountPointsOf(info), nil
+	var entries []mountEntry
+	for _, line := range strings.Split(string(info), "\n") {
+		if key, point, ok := mountKey(line); ok {
+			entries = append(entries, mountEntry{point: point, key: key})
+		}
+	}
+	return entries, nil
+}
+
+// mountKey is the key of one mountinfo line: the mount ID, mount point, file
+// system type and major:minor together, since a mount ID alone is reused
+// after an unmount.
+func mountKey(line string) (key, point string, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 9 {
+		return "", "", false
+	}
+	kind := ""
+	for i := 6; i+1 < len(fields); i++ {
+		if fields[i] == "-" {
+			kind = fields[i+1]
+			break
+		}
+	}
+	point = unescapeMountPath(fields[4])
+	return fields[0] + " " + point + " " + kind + " " + fields[2], point, true
+}
+
+// mountInstance is the kernel's unique ID of the mount holding p
+// (STATX_MNT_ID_UNIQUE, Linux 6.8 and later), or 0 where the kernel has none.
+func mountInstance(p string) uint64 {
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, p, unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID_UNIQUE, &st); err != nil {
+		return 0
+	}
+	if st.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
+		return 0
+	}
+	return st.Mnt_id
+}
+
+// volumeKey is the key of the mount holding the file at p: statx without
+// syncing names its mount ID, and the mountinfo entry with that ID supplies
+// the key. The entry is found by mount ID alone, since a file on a btrfs
+// subvolume or an overlay reports a device other than its mount's. Tests
+// replace it.
+var volumeKey = func(p string, _ *unix.Statfs_t) (string, bool) {
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, p, unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st); err != nil {
+		return "", false
+	}
+	if st.Mask&unix.STATX_MNT_ID == 0 || st.Mnt_id == 0 {
+		return "", false
+	}
+	info, err := readMountInfo()
+	if err != nil {
+		return "", false
+	}
+	id := strconv.FormatUint(st.Mnt_id, 10)
+	for _, line := range strings.Split(string(info), "\n") {
+		if fields := strings.Fields(line); len(fields) >= 9 && fields[0] == id {
+			key, _, ok := mountKey(line)
+			return key, ok
+		}
+	}
+	return "", false
 }
 
 // mountPointsOf lists the mount points (field 5) of a mountinfo table.

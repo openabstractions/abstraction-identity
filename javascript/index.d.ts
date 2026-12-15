@@ -46,7 +46,8 @@ export interface ServerExpectation {
 }
 
 export interface FrameOptions {
-  timeout?: number;
+  /** Milliseconds for the whole call; null or absent adds no limit (IPC-D1). */
+  timeout?: number | null;
   deadline?: number | null;
   cancellation?: AbortSignal | null;
   /** Bounds requests and replies. At the default, 1 MiB, a request may be as large as the endpoint states. */
@@ -60,7 +61,8 @@ export interface FrameOptions {
 export declare function runtimeEndpoint(): string;
 
 export interface SelectionOptions {
-  timeout?: number;
+  /** Milliseconds for the whole call; null or absent adds no limit (IPC-D1). */
+  timeout?: number | null;
   deadline?: number | null;
   cancellation?: AbortSignal | null;
 }
@@ -88,7 +90,7 @@ export declare class FrameTransport {
   constructor(endpoint: string, options?: FrameOptions);
   readonly server: Readonly<ServerExpectation> | null;
   readonly endpoint: string;
-  readonly timeout: number;
+  readonly timeout: number | null;
   readonly deadline: number | null;
   readonly cancellation: AbortSignal | null;
   readonly maxFrame: number;

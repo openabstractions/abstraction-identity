@@ -310,6 +310,8 @@ const IPCWireMaxFrame int32 = 1073741823
 
 const IPCDefaultCallBudgetMs int32 = 5000
 
+const IPCIoIdleMs int32 = 5000
+
 const IPCRequestMaxFrame int32 = 67108864
 
 const IPCTooLarge int32 = 11

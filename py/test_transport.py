@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, TIMEOUT, UNTRUSTED, PROOF_UNAVAILABLE
+from abstraction.ipc import Library, Cancellation, FrameTransport, FrameError, CANCELLED, DISCONNECTED, INVALID_ARGUMENT, IO_ERROR, OPEN_IO_ERROR, ServerExpectation, TIMEOUT, UNTRUSTED, PROOF_UNAVAILABLE
 
 
 def caller_wait():
@@ -241,6 +241,38 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(FrameError) as caught:
             FrameTransport(native, "endpoint", timeout=-1, deadline=deadline).exchange_frame(b"caller wins")
         self.assertEqual(caught.exception.status, CANCELLED)
+
+    def test_a_call_without_a_limit_ends_only_at_cancel_or_close(self):
+        # RULING-2026-12-22-call-budget.md decision 3: the library fills no
+        # limit; the native call receives OA_IPC_NO_BUDGET, and the
+        # connection's close ends the call.
+        seen = []
+
+        class Closing(Native):
+            def _session_call(self, endpoint, length, millis, token, expected, frame, size, limit, flags, out, sent):
+                seen.append(millis)
+                return DISCONNECTED
+
+        with self.assertRaises(FrameError) as caught:
+            FrameTransport(Closing(), "endpoint").exchange_frame(b"x")
+        self.assertEqual(caught.exception.status, DISCONNECTED)
+        self.assertEqual(seen, [(1 << 32) - 1])
+        native = Native()
+        stop = Cancellation(native)
+        outcomes = []
+
+        def call():
+            try:
+                FrameTransport(native, "endpoint", cancellation=stop).exchange_frame(b"x")
+            except FrameError as error:
+                outcomes.append(error.status)
+        worker = threading.Thread(target=call)
+        worker.start()
+        self.assertTrue(native.opened.wait(caller_wait()))
+        stop.signal()
+        worker.join(caller_wait())
+        self.assertEqual(outcomes, [CANCELLED])
+        stop.close()
 
     def test_bootstrap_size_change_retries_with_bound(self):
         library = Library.__new__(Library)

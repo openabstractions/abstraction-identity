@@ -655,7 +655,6 @@ func (k *channelCall) replyFrame(frame []byte) error {
 		return ErrSessionProtocol
 	}
 	k.replied = true
-	deadline := k.deadline
 	k.mu.Unlock()
 	select {
 	case <-k.c.gone:
@@ -664,7 +663,9 @@ func (k *channelCall) replyFrame(frame []byte) error {
 		}
 	default:
 	}
-	return k.c.write(sessionFlag|uint32(len(frame)), k.id, frame, deadline)
+	// A reply the caller does not take ends once no byte moves for the idle
+	// limit.
+	return k.c.write(sessionFlag|uint32(len(frame)), k.id, frame, time.Now().Add(IOIdle()))
 }
 
 // setWriteDeadline bounds the connection's writes on a transport that can

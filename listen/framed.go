@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
@@ -20,8 +21,12 @@ import (
 // DefaultMaxFrame is abstraction-ipc IPC-F1's default maximum frame.
 const DefaultMaxFrame = uint32(api.IPCDefaultMaxFrame)
 
-// DefaultFrameTimeout is the receiver's fallback framing budget.
+// DefaultFrameTimeout is ipc_default_call_budget_ms as a duration. No
+// receiver or client library uses it to end a call.
 const DefaultFrameTimeout = time.Duration(api.IPCDefaultCallBudgetMs) * time.Millisecond
+
+// replyAfterExit is the log line of a reply withheld because its caller exited.
+const replyAfterExit = "listen: the caller exited before the reply; the reply was not delivered"
 
 var ErrFrameTooLarge = errors.New("listen: frame exceeds limit")
 var ErrUnexpectedResponse = errors.New("listen: response bytes on one-way connection")
@@ -601,8 +606,13 @@ type FramedCall struct {
 	watchStopping atomic.Bool
 	park          *parkedFramedCall
 	receivedAt    time.Time
+	// ended is when ctx ended, in Unix nanoseconds, once watchOverrun runs.
+	ended atomic.Int64
 	// release ends this request's count in the endpoint's RequestTable.
 	release func()
+	// need is what the endpoint requires of its caller, checked again
+	// before a request that waited is dispatched.
+	need identity.Need
 }
 
 // KeepRequest hands the count of a large request to the operation that keeps
@@ -674,6 +684,7 @@ func (k *FramedCall) initWait() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.waitCtx, k.waitCancel = context.WithCancel(k.ctx)
+	context.AfterFunc(k.waitCtx, func() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) })
 }
 
 // End the observation phase before writing the reply. Go's Windows os.File
@@ -722,12 +733,11 @@ func (k *FramedCall) finishWatching() error {
 }
 
 func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame uint32) (*FramedCall, error) {
-	deadline, present := parent.Deadline()
-	if !present {
-		deadline = time.Now().Add(DefaultFrameTimeout)
-	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
-	k := &FramedCall{conn: c, ctx: ctx, cancel: cancel, limit: frameLimit(maxFrame)}
+	// The call runs until the caller's deadline, its close or the
+	// receiver's shutdown; only stalled I/O ends it otherwise.
+	ctx, cancel := context.WithCancel(parent)
+	idle := IOIdle()
+	k := &FramedCall{conn: c, ctx: ctx, cancel: cancel, limit: frameLimit(maxFrame), need: need}
 	// Close and binding checks serialize: Unix Conn.Close also releases binding.
 	k.mu.Lock()
 	k.stop = context.AfterFunc(ctx, func() { k.abort(nil) })
@@ -786,6 +796,13 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		k.Caller = SeenBy(message.binding, nil)
 		k.Frame = append([]byte(nil), message.frame...)
 		k.mu.Unlock()
+		if err := k.waitForPlace(parent, c, CallerOf(message.binding.Captured()), k.Frame); err != nil {
+			return fail(err)
+		}
+		if err := k.recheckAdmission(); err != nil {
+			return k.notDispatched(err)
+		}
+		k.watchOverrun()
 		select {
 		case <-message.done:
 			return fail(io.ErrClosedPipe)
@@ -805,11 +822,9 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	if !ok {
 		return fail(ErrFrameDeadline)
 	}
-	if err := d.SetDeadline(deadline); err != nil {
-		return fail(err)
-	}
+	in := idleReader{r: c, d: d, idle: idle}
 	var h [4]byte
-	if _, err := io.ReadFull(c, h[:]); err != nil {
+	if _, err := io.ReadFull(in, h[:]); err != nil {
 		return fail(err)
 	}
 	canRefuse = true
@@ -820,7 +835,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		if err := writeUint32(c, sessionUnsupported|helloAnswered); err != nil {
 			return fail(err)
 		}
-		if _, err := io.ReadFull(c, h[:]); err != nil {
+		if _, err := io.ReadFull(in, h[:]); err != nil {
 			return fail(err)
 		}
 		if n = binary.BigEndian.Uint32(h[:]); n&sessionFlag != 0 {
@@ -868,6 +883,13 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	if err != nil {
 		return fail(err)
 	}
+	// One caller reads at most CallerShare requests at once; this one waits,
+	// unread, for its turn. The idle clock starts with its first read.
+	leave, err := requestReading.enter(ctx, CallerOf(b.Captured()))
+	if err != nil {
+		return fail(err)
+	}
+	defer leave()
 	var frame []byte
 	if stated != 0 && n > DefaultMaxFrame {
 		if err := k.countRequest(n, stated, table); err != nil {
@@ -879,11 +901,15 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 			k.Close()
 			return nil, err
 		}
-		frame, err = readGrowing(c, n)
+		frame, err = readGrowing(in, n)
 	} else {
-		frame, err = readFrameBody(c, n, max(k.limit, stated))
+		frame, err = readFrameBody(in, n, max(k.limit, stated))
 	}
 	if err != nil {
+		return fail(err)
+	}
+	// The request is whole: the handler's time is the caller's.
+	if err := d.SetDeadline(time.Time{}); err != nil {
 		return fail(err)
 	}
 	k.receivedAt = time.Now()
@@ -902,7 +928,20 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	if err = ctx.Err(); err != nil {
 		return fail(err)
 	}
+	// The host's place is taken only now: a request still arriving holds
+	// none, and CallerShare bounds one caller's reads. A full host keeps the
+	// whole request in its line.
+	if err := k.waitForPlace(parent, c, CallerOf(b.Captured()), frame); err != nil {
+		return fail(err)
+	}
+	// A request may wait in the line past its session's binding age, its
+	// caller's need or a change of its caller's process: all are checked
+	// again before dispatch.
+	if err := k.recheckAdmission(); err != nil {
+		return k.notDispatched(err)
+	}
 	k.Frame = frame
+	k.watchOverrun()
 	return k, nil
 }
 
@@ -973,6 +1012,47 @@ func (k *FramedCall) raiseCount(table *RequestTable, weight int64) error {
 		k.release = more
 	}
 	return nil
+}
+
+// recheckAdmission checks again what admitted the request: its session's
+// binding age, the caller against the endpoint's need, the caller's process
+// on Linux, and the call's own end.
+func (k *FramedCall) recheckAdmission() error {
+	if current, ok := k.conn.(interface{ requestValid() error }); ok {
+		if err := current.requestValid(); err != nil {
+			return err
+		}
+	}
+	k.mu.Lock()
+	b, need := k.binding, k.need
+	k.mu.Unlock()
+	if b != nil {
+		var err error
+		if ch, ok := k.conn.(*channelCall); ok {
+			err = ch.c.check(b, need)
+		} else {
+			err = b.Check(need)
+		}
+		if err != nil {
+			return err
+		}
+		if k.linuxUnixPeer() {
+			if err := k.Recheck(); err != nil {
+				return err
+			}
+		}
+	}
+	return k.ctx.Err()
+}
+
+// notDispatched answers a whole request that failed its recheck busy, so its
+// caller knows it was never dispatched and may send it again, and closes the
+// call.
+func (k *FramedCall) notDispatched(err error) (*FramedCall, error) {
+	//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
+	k.refuseRequest(0, ErrRequestBusy)
+	k.Close()
+	return nil, err
 }
 
 // refuseRequest tells the caller its request of n bytes was never dispatched.
@@ -1064,6 +1144,9 @@ func (k *FramedCall) Reply(frame []byte) error {
 		// still-open socket. Every later frame is checked independently.
 		if k.replyRechecks() {
 			if err := k.Recheck(); err != nil && !(k.linuxUnixPeer() && errors.Is(err, identity.ErrPeerGone)) {
+				if errors.Is(err, identity.ErrPeerGone) {
+					slog.Info(replyAfterExit, "error", err)
+				}
 				k.replyErr = err
 				return
 			}
@@ -1080,10 +1163,7 @@ func (k *FramedCall) Reply(frame []byte) error {
 		} else if k.park != nil {
 			k.replyErr = k.writeParkedReply(frame)
 		} else {
-			k.replyErr = writeFrame(k.conn, frame, k.limit)
-			if k.replyErr == nil {
-				k.replyErr = waitFrameEOF(k.conn)
-			}
+			k.replyErr = k.writeIdle(frame)
 		}
 		k.replyErr = frameError(k.ctx, k.replyErr)
 	})
@@ -1121,6 +1201,26 @@ func (k *FramedCall) abort(owner *parkedFramedCall) {
 	k.mu.Unlock()
 }
 
+// writeIdle writes a single exchange's reply and waits for the caller's
+// close, each ending only when no byte moves for the idle limit.
+func (k *FramedCall) writeIdle(frame []byte) error {
+	d, ok := k.conn.(deadliner)
+	if !ok {
+		if err := writeFrame(k.conn, frame, k.limit); err != nil {
+			return err
+		}
+		return waitFrameEOF(k.conn)
+	}
+	idle := IOIdle()
+	if err := writeFrame(idleWriter{w: k.conn, d: d, idle: idle}, frame, k.limit); err != nil {
+		return err
+	}
+	if err := d.SetDeadline(time.Now().Add(idle)); err != nil {
+		return err
+	}
+	return waitFrameEOF(k.conn)
+}
+
 func (k *FramedCall) Close() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -1128,6 +1228,7 @@ func (k *FramedCall) Close() error {
 		return nil
 	}
 	k.closed = true
+	k.reportOverrun()
 	if k.park != nil {
 		k.park.interruptIO()
 	}

@@ -266,11 +266,12 @@ func readlinkat(dir int, name string) (string, error) {
 // describe reads the FileID and kernel name of fd. name is only a display
 // hint for failures/quota selection; the returned path is descriptor-derived.
 func describe(fd int, name string) (Handle, error) {
-	return describeContext(context.Background(), fd, name)
+	ctx, cancel := defaultLocalityContext()
+	defer cancel()
+	return describeContext(ctx, fd, name)
 }
 
-// describeContext is describe within the earlier of ctx's end and the volume
-// deadline. It admits fd's volume first, inside the bounded probe, and only
+// describeContext is describe within ctx. It admits fd's volume first, inside the bounded probe, and only
 // then reads anything else from fd: a POSIX Handle exists only for a
 // descriptor whose volume answered local, and an open descriptor keeps its
 // mount for the Handle's life (CAS-LOCAL-HANDLE ruling 7). It owns fd.

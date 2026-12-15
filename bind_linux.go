@@ -185,6 +185,14 @@ func (b *linuxBinding) recheck() error {
 		if exited, perr := pidfdExited(b.pidfd); perr == nil && exited {
 			return b.afterExit()
 		}
+		// A process whose every thread has begun to exit has lost its image
+		// before its pidfd signals; it is answered as an exited one.
+		if exitingPeer(b.pid, b.alive) {
+			if b.retained {
+				return b.afterExit()
+			}
+			return peerExited(b.pid, "a Unix socket peer")
+		}
 		return fmt.Errorf("%w: /proc/%d/exe could not be read while the pinned process still runs: %v", ErrNoBinding, b.pid, err)
 	}
 	if image.path != b.exe {

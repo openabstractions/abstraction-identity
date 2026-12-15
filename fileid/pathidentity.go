@@ -1,11 +1,15 @@
 package fileid
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/openabstractions/abstraction-identity/go/abstraction/identity/api"
 )
 
 // Path identity has one owner, here, and three questions, each with its own
@@ -57,16 +61,77 @@ func (e *NotLocalPathError) Is(target error) bool { return target == ErrNotLocal
 // any folder and with any extension; a UNC path, a \\.\ or other \\?\ path,
 // an NT object path and a network drive letter are refused. On macOS a path
 // is local when the volume holding it, or its deepest existing folder,
-// reports MNT_LOCAL to statfs within a short deadline; a network volume and
-// one that does not answer are refused; a mount that stops answering refuses
-// only paths spelled on it. On Linux the volume's file system
-// type decides under the same deadline: NFS, SMB/CIFS, Ceph, AFS, 9P and the
+// reports MNT_LOCAL to statfs; a network volume is refused. On Linux the
+// volume's file system type decides: NFS, SMB/CIFS, Ceph, AFS, 9P and the
 // other network and shared file systems are refused, and a FUSE mount is
 // local only when its type in /proc/self/mountinfo is known local (fuseblk,
 // lxcfs, squashfuse, fuse-overlayfs). Elsewhere every path is local. It
 // reads the spelling, the drive's type or the volume's mount flags or type,
-// and opens nothing on the volume; a refusal is a *NotLocalPathError.
+// and opens nothing on the volume; a refusal is a *NotLocalPathError. It is
+// LocalPathContext within the default call time (ipc_default_call_budget_ms).
 func LocalPath(path string) error { return localPath(path) }
+
+// LocalPathContext is LocalPath within ctx: identity adds no time of its
+// own to a context with a deadline, and gives one without a deadline the
+// default call time. A volume that has not answered when ctx ends, or a mount whose probes
+// are all outstanding with one past its caller's deadline, answers a
+// *LocalityUnknownError, which does not match ErrNotLocalPath; a caller
+// treats every non-nil error as no admission. Each path is decided by its own
+// lookup. A mount once proven local is remembered while its mount-table entry
+// stays the same, and a path spelled on it waits for a probe slot instead of
+// being answered at once; the memory admits nothing.
+func LocalPathContext(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := withLocalityDeadline(ctx)
+	defer cancel()
+	return localPathContext(ctx, path)
+}
+
+// withLocalityDeadline gives a context with no deadline the default call
+// time; a context with a deadline keeps its own.
+func withLocalityDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultLocalityBudget)
+}
+
+// defaultLocalityBudget is the time LocalPath and identity's other callers
+// with no context give a volume: the default call time.
+var defaultLocalityBudget = time.Duration(api.IPCDefaultCallBudgetMs) * time.Millisecond
+
+// defaultLocalityContext is a context ending after defaultLocalityBudget.
+func defaultLocalityContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), defaultLocalityBudget)
+}
+
+// ErrLocalityUnknown is what errors.Is matches for a path whose volume has
+// not yet said whether it is local (LocalPathContext). It is never
+// ErrNotLocalPath; the question can be asked again.
+var ErrLocalityUnknown = errors.New("identity: the path's volume has not said whether it is local")
+
+// LocalityUnknownError answers a path whose volume did not say whether it is
+// local in the caller's time. Mount is the mount point the path is spelled
+// on, Waited how long the call waited, and Err the caller's context error
+// when its time ended.
+type LocalityUnknownError struct {
+	Path   string
+	Mount  string
+	Waited time.Duration
+	Err    error
+}
+
+func (e *LocalityUnknownError) Error() string {
+	return "identity: the volume at " + e.Mount + " holding " + e.Path + " did not answer within " + e.Waited.Round(time.Millisecond).String()
+}
+
+// Is makes errors.Is(err, ErrLocalityUnknown) true.
+func (e *LocalityUnknownError) Is(target error) bool { return target == ErrLocalityUnknown }
+
+// Unwrap is the caller's context error, if its time ended.
+func (e *LocalityUnknownError) Unwrap() error { return e.Err }
 
 // OlderPath is the gate of the functions identity exported before fileid,
 // for code that opens a path by name as they do: LocalPath, and on Windows
@@ -170,12 +235,13 @@ func Inside(path, folder string) bool {
 
 // InsideRel is Inside that returns path's remainder below folder, with the
 // platform's separators, and the error behind a false answer: a
-// *NotLocalPathError (errors.Is ErrNotLocalPath) for a refused path, or the
+// *NotLocalPathError (errors.Is ErrNotLocalPath) for a refused path, a
+// *LocalityUnknownError for a volume that did not answer, or the
 // read error when folder exists but the question could not be asked. A
 // caller tells "outside" (nil error) from "not answered" by the error.
 func InsideRel(path, folder string) (string, bool, error) {
 	rel, inside, err := WithinRel(path, folder)
-	if err == nil || errors.Is(err, ErrNotLocalPath) {
+	if err == nil || errors.Is(err, ErrNotLocalPath) || errors.Is(err, ErrLocalityUnknown) {
 		return rel, inside, err
 	}
 	// WithinRel checked both paths with OlderPath, so folder passed its

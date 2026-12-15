@@ -24,8 +24,10 @@ names can be resolved without creating them; `folder(path, true)` explicitly
 creates folders. The header documents that these results supply names rather
 than retained file capabilities or caller authority.
 
-On POSIX, FileID bounds native volume queries to 500 ms and eight outstanding
-probes per device. A timed-out native query retains its own close-on-exec
+On POSIX, FileID bounds native volume queries to the default call time
+(`ipc_default_call_budget_ms`) and eight outstanding probes per device. A
+volume that does not answer in that time throws `LocalityUnknown`, which is
+no `NotLocal` answer and can be asked again. A timed-out native query retains its own close-on-exec
 descriptor until its inspection finishes. Worker TLS lifetime registration
 protects code in an embedding
 shared module; healthy queries finish their workers before returning. On

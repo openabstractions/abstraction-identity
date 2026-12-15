@@ -3,6 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "fileid_private.h"
+#include "../abstraction/identity/api/rec.h"
 #include <algorithm>
 #include <deque>
 #include <system_error>
@@ -46,6 +47,7 @@ void (*worker_starting)()=nullptr;
 }
 namespace {
 [[noreturn]] void refuse(const fs::path& p,const char* reason){throw NotLocal("identity: "+p.u8string()+": "+reason);}
+[[noreturn]] void unknown(const fs::path& p,const char* reason){throw LocalityUnknown("identity: "+p.u8string()+": "+reason);}
 #ifdef _WIN32
 [[noreturn]] void fail(const char* op){throw std::system_error(GetLastError(),std::system_category(),op);}
 struct Held {
@@ -219,14 +221,14 @@ std::shared_ptr<void> startup_residency(const fs::path& path) {
 // detached queries are bounded per device and retain their own descriptor.
 void volume_local(int fd,const fs::path& path) {
  // Device identity selects only admission accounting; the descriptor query
- // below supplies locality. Healthy bursts share the original 500ms budget.
+ // below supplies locality. Healthy bursts share the default call time.
  struct Answer{bool registered=false,done=false,local=false,stuck=false;int fd=-1;};
  struct Count{unsigned running=0,stuck=0;};
  struct Pool{std::mutex mutex;std::condition_variable changed;std::map<dev_t,Count> devices;};
  static const std::shared_ptr<Pool> owner(new Pool);
  auto pool=owner;
  auto device=key(fd).device;
- auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+ auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(abstraction::identity::api::kIpcDefaultCallBudgetMs);
  // Avoid GNU_UNIQUE allocation-helper tags that independently prevent ELF
  // module collection. Worker TLS supplies the required temporary residency.
  auto answer=std::shared_ptr<Answer>(new Answer);
@@ -234,7 +236,7 @@ void volume_local(int fd,const fs::path& path) {
  {
   std::unique_lock<std::mutex> held(pool->mutex);
   for(;;){auto& count=pool->devices[device];if(count.running<8){++count.running;break;}
-   if(count.stuck||pool->changed.wait_until(held,deadline)==std::cv_status::timeout)refuse(path,"volume query quota exhausted");}
+   if(count.stuck||pool->changed.wait_until(held,deadline)==std::cv_status::timeout)unknown(path,"volume did not answer in time");}
  }
  auto finish=[answer,device,pool]{
   {std::lock_guard<std::mutex> held(pool->mutex);auto& count=pool->devices.at(device);
@@ -276,7 +278,7 @@ void volume_local(int fd,const fs::path& path) {
  std::unique_lock<std::mutex> held(pool->mutex);
  if(!pool->changed.wait_until(held,deadline,[&]{return answer->registered&&answer->done;})){
   answer->stuck=true;++pool->devices.at(device).stuck;pool->changed.notify_all();
-  held.unlock();worker.detach();refuse(path,"volume query exceeded 500ms");
+  held.unlock();worker.detach();unknown(path,"volume did not answer in time");
  }
  held.unlock();worker.join();
  if(!answer->local)refuse(path,"network, unknown FUSE or unavailable volume");

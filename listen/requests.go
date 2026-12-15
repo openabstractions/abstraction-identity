@@ -1,6 +1,7 @@
 package listen
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -344,3 +345,51 @@ func (c *sessionCall) refusing() io.Writer {
 }
 
 func (c *replayConn) requestSize() (uint32, *RequestTable) { return c.stated, c.table }
+
+// readingGate lets one caller read at most CallerShare requests at once. A
+// further request of that caller waits, unread, until one of its requests is
+// whole.
+type readingGate struct {
+	mu      sync.Mutex
+	callers map[RequestCaller]*readingSlots
+}
+
+type readingSlots struct {
+	slots chan struct{}
+	users int
+}
+
+var requestReading = readingGate{callers: map[RequestCaller]*readingSlots{}}
+
+// enter waits for one of caller's reading slots. It returns ctx's error if
+// ctx ends first; otherwise leave gives the slot back and is idempotent.
+func (g *readingGate) enter(ctx context.Context, caller RequestCaller) (leave func(), err error) {
+	g.mu.Lock()
+	s := g.callers[caller]
+	if s == nil {
+		s = &readingSlots{slots: make(chan struct{}, CallerShare())}
+		g.callers[caller] = s
+	}
+	s.users++
+	g.mu.Unlock()
+	done := func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if s.users--; s.users == 0 {
+			delete(g.callers, caller)
+		}
+	}
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		done()
+		return nil, ctx.Err()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-s.slots
+			done()
+		})
+	}, nil
+}

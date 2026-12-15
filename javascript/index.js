@@ -7,6 +7,12 @@ import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 // OpenIoError is the optional ABI-1 native open-phase extension (feature 8).
 const require = createRequire(import.meta.url);
 const featureTimedCall = 16, featureLargeRequest = 64;
+// OA_IPC_NO_BUDGET: the native library adds no limit of its own (IPC-D1).
+const noBudget = 0xffffffff;
+const validTimeout = (t) => t===null || (Number.isFinite(t)&&t>=0&&t<=0xffffffff);
+/** The call's end: the caller's deadline, its timeout from now, or none (IPC-D1). */
+const callEnd = (deadline, timeout) => deadline ?? (timeout===null ? Infinity : performance.now()+timeout);
+const remainingMs = (end) => Number.isFinite(end) ? Math.min(noBudget-1,Math.max(0,Math.floor(end-performance.now()))) : noBudget;
 export const Status = Object.freeze({Ok:ipc.ipcOk, Timeout:ipc.ipcTimeout, Disconnected:ipc.ipcDisconnected,
   IoError:ipc.ipcIoError, InvalidArgument:ipc.ipcInvalidArgument, NoMemory:ipc.ipcNoMemory,
   InternalError:ipc.ipcInternalError, Cancelled:ipc.ipcCancelled, Untrusted:ipc.ipcUntrusted,
@@ -73,6 +79,7 @@ async function waiting(deadline, cancellation, invoke) {
   let stopped=null,timer;
   const abort=()=>{stopped??='cancel';api.cancel(signal);};
   const expire=()=>{
+    if(!Number.isFinite(deadline))return;
     const remaining=deadline-performance.now();
     if(remaining>0)timer=setTimeout(expire,Math.min(2147483647,Math.ceil(remaining)));
     else {stopped??='timeout';api.cancel(signal);}
@@ -82,7 +89,7 @@ async function waiting(deadline, cancellation, invoke) {
   // Abort can occur between the initial check and listener installation.
   if (cancellation?.aborted) abort();
   try {
-    return await invoke(api,signal,Math.min(0xffffffff,Math.max(0,Math.floor(deadline-performance.now()))));
+    return await invoke(api,signal,remainingMs(deadline));
   } catch (error) {
     const status=stopped==='timeout'&&error.status===Status.Cancelled?Status.Timeout:error.status;
     throw new FrameError(status??Status.InternalError,error.message,error.transferred??0,(error instanceof FrameError&&error.code)||refusalCode(status));
@@ -92,14 +99,14 @@ export function runtimeEndpoint() { return native().runtimeEndpoint(); }
 export const ActivationOutcome = Object.freeze({None:0, RequestCompleted:1, EndpointPresent:2,
   UpgradeInProgress:3, Refused:4});
 /** Request activation using independent evidence and the caller's remaining budget. */
-export function activateRuntime(expected, {timeout=ipc.ipcDefaultCallBudgetMs, deadline=null, cancellation=null}={}) {
+export function activateRuntime(expected, {timeout=null, deadline=null, cancellation=null}={}) {
   if (!expected || ![1,2].includes(expected.principalKind) ||
       [expected.principal,expected.program].some(v=>typeof v!=='string'||!v||v.includes('\0')) ||
-      !Number.isFinite(timeout)||timeout<0||timeout>0xffffffff||(deadline!==null&&!Number.isFinite(deadline)) ||
+      !validTimeout(timeout)||(deadline!==null&&!Number.isFinite(deadline)) ||
       (cancellation!==null && (typeof cancellation.addEventListener!=='function'||typeof cancellation.removeEventListener!=='function')))
     return Promise.reject(new TypeError('invalid activation request'));
   const server=Object.freeze({...expected});
-  const end=deadline??performance.now()+timeout;
+  const end=callEnd(deadline,timeout);
   return waiting(end,cancellation,async(api,signal,ms)=>{
     if(typeof api.activateRuntime!=='function')
       throw new FrameError(Status.ProofUnavailable,'native runtime activation unavailable');
@@ -116,11 +123,11 @@ export function activateRuntime(expected, {timeout=ipc.ipcDefaultCallBudgetMs, d
  * No installation, or an ambiguous one, rejects with Status.Untrusted; a platform
  * without the required facilities rejects with Status.ProofUnavailable.
  */
-export function selectRuntime({timeout=ipc.ipcDefaultCallBudgetMs, deadline=null, cancellation=null}={}) {
-  if (!Number.isFinite(timeout)||timeout<0||timeout>0xffffffff||(deadline!==null&&!Number.isFinite(deadline)) ||
+export function selectRuntime({timeout=null, deadline=null, cancellation=null}={}) {
+  if (!validTimeout(timeout)||(deadline!==null&&!Number.isFinite(deadline)) ||
       (cancellation!==null && (typeof cancellation.addEventListener!=='function'||typeof cancellation.removeEventListener!=='function')))
     return Promise.reject(new TypeError('invalid selection waiting'));
-  return waiting(deadline??performance.now()+timeout,cancellation,async (api,signal,ms)=>{
+  return waiting(callEnd(deadline,timeout),cancellation,async (api,signal,ms)=>{
     const s=await api.selectRuntime(ms,signal);
     return Object.freeze({principalKind:s.principalKind,principal:s.principal,program:s.program});
   });
@@ -141,9 +148,9 @@ export class FrameTransport {
    * predates channels. sessions:false opens a connection per call, for a peer
    * that neither answers nor closes an oversized header.
    */
-  constructor(endpoint, {timeout=ipc.ipcDefaultCallBudgetMs, deadline=null, cancellation=null, maxFrame=ipc.ipcDefaultMaxFrame, server=null, sessions=true}={}) {
+  constructor(endpoint, {timeout=null, deadline=null, cancellation=null, maxFrame=ipc.ipcDefaultMaxFrame, server=null, sessions=true}={}) {
     if (typeof endpoint!=='string'||!endpoint||endpoint.includes('\0') ||
-        !Number.isFinite(timeout)||timeout<0||timeout>0xffffffff ||
+        !validTimeout(timeout) ||
         (deadline!==null&&!Number.isFinite(deadline)) ||
         !Number.isInteger(maxFrame)||maxFrame<1||maxFrame>ipc.ipcClientMaxFrame ||
         (cancellation!==null && (typeof cancellation.addEventListener!=='function'||typeof cancellation.removeEventListener!=='function')))
@@ -161,7 +168,7 @@ export class FrameTransport {
   /** Independent view with one total budget; original reusable binding stays unchanged. */
   callScope() {
     return new FrameTransport(this.endpoint, {...this,
-      deadline:this.deadline??performance.now()+this.timeout});
+      deadline:this.deadline??(this.timeout===null?null:performance.now()+this.timeout)});
   }
   withWaiting({deadline=null, cancellation=null}={}) {
     return new FrameTransport(this.endpoint,{...this,deadline,cancellation});
@@ -169,7 +176,8 @@ export class FrameTransport {
   #call(frame, reply, timedHead, timedTail) {
     try { checkFrame(frame,this.maxFrame); } catch (error) { return Promise.reject(error); }
     const bound=requestBound(this.maxFrame,frame.byteLength), large=bound!==this.maxFrame;
-    return waiting(this.deadline??performance.now()+this.timeout,this.cancellation,
+    const end=callEnd(this.deadline,this.timeout);
+    return waiting(end,this.cancellation,
       (api,signal,ms)=>{
         if(!this.sessions&&!this.endpoint.startsWith('xpc:')&&
             (typeof api.features!=='function'||!(api.features()&4)))
@@ -178,7 +186,7 @@ export class FrameTransport {
           throw new FrameError(Status.TooLarge,'request too large for this native addon');
         // An addon without the feature takes no argument for it.
         const size=large?[true]:[];
-        if(reply&&this.sessions&&!this.endpoint.startsWith('xpc:')&&
+        if(reply&&Number.isFinite(end)&&this.sessions&&!this.endpoint.startsWith('xpc:')&&
             timedHead instanceof Uint8Array&&timedTail instanceof Uint8Array&&
             timedHead.byteLength+10+timedTail.byteLength<=bound&&
             typeof api.callTimed==='function'&&typeof api.features==='function'&&(api.features()&featureTimedCall))

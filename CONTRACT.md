@@ -1233,6 +1233,22 @@ pid matches while that pidfd no longer names it MUST be refused with
 `ErrPeerMoved`. A retained process pin whose process still runs and whose
 image path cannot be read MUST refuse with `ErrNoBinding`.
 
+A pinned process whose every thread has begun to exit no longer runs for
+this rule: each `/proc/<pid>/task/<tid>/stat` flags field (the ninth)
+carries `PF_EXITING` (`0x4`), and a thread that vanishes during the read
+counts as exited. A recheck that cannot read that process's image path
+MUST then answer `ErrPeerGone`, the answer for a holder reaped during the
+reads. The flags are read after the failed image read, and the pidfd is
+checked after the flags, as for the other reads. When the flags cannot be
+read, the sentence above stands and the answer is `ErrNoBinding`. The task
+list is read before and after the flags; a thread in the second list counts
+as read only with the start time (the 22nd stat field) of its first read,
+and any other thread in the second list answers `ErrNoBinding`. The answer is a plain
+`ErrPeerGone`, never `ErrPeerPending`. An AF_UNIX binding pinned with
+`RetainProcess` whose process is exiting rechecks as one whose process has
+exited: it answers with its historical capture
+(RULING-2026-12-22-exiting-peer).
+
 The scan reads only the descriptor tables it may inspect, and only each
 process's main descriptor table. A socket held beside the bound process
 is invisible to the scan, and the binding names the bound process alone,
@@ -1477,14 +1493,30 @@ path with a reserved device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9 and
 their superscript forms, CONIN$, CONOUT$) as any component, with any
 extension. On macOS it admits a path whose volume, or the volume of its
 deepest existing folder, reports `MNT_LOCAL` to `statfs`, and refuses with
-the same error a network volume (SMB, NFS, AFP, WebDAV), a path no part of
-which can be read, and a volume that does not answer within 500 ms. A dead
-mount can block `statfs`, so probes are counted per mount, the mount-table
-entry whose mount point is the longest prefix of the path's spelling: at most
-eight are outstanding on one mount, a further path on a mount with a probe
-past its deadline is refused at once, and one on a mount whose eight probes
-are all still within their deadline waits for a slot within its own 500 ms.
-A dead mount therefore refuses only paths spelled on it. On macOS a path and
+the same error a network volume (SMB, NFS, AFP, WebDAV) and a path no part
+of which can be read. `LocalPathContext(ctx, path)` asks within the caller's
+context, and identity adds no time of its own; `LocalPath(path)` is
+`LocalPathContext` within the default call time `ipc_default_call_budget_ms`.
+A volume that has not answered when that time ends is not known yet: the
+call answers a `LocalityUnknownError` naming the path and the mount
+(`errors.Is(err, ErrLocalityUnknown)`), which never matches `ErrNotLocalPath`
+and can be asked again. A dead mount can block `statfs`, so probes are
+counted per mount, the mount-table entry whose mount point is the longest
+prefix of the path's spelling: at most eight are outstanding on one mount, a
+further path on a mount with a probe past its caller's deadline answers
+`LocalityUnknownError` at once, and one on a mount whose eight probes are all
+still within their deadlines waits for a slot within its own time. Every
+path is decided by its own lookup, which follows links (`statfs`), and that
+lookup's own answer must show a local file system; a path-prefix match
+against the mount table never decides. A mount once proven local is
+remembered for the process, keyed by its mount-table entry (mount point,
+`f_fsid` and file system type on macOS; mount ID, mount point, file system
+type and `major:minor` from `/proc/self/mountinfo` on Linux). The memory
+never admits a path: it only spares a path spelled on a remembered mount the
+at-once answer, so the path waits for a slot within its own time, and one
+whose own lookup does not answer in that time is a `LocalityUnknownError`. The memory ends when the entry
+changes: unmounted, remounted, or another file system at the same point.
+Not-local and unknown answers are not remembered. On macOS a path and
 the mount points are first rewritten through the firmlinks in
 `/usr/share/firmlinks` and the symbolic links directly in `/` (`/Users` is
 `/System/Volumes/Data/Users`, `/home` is the `auto_home` automount at
@@ -1494,8 +1526,8 @@ mount its spelling names. The mount table is read without asking any volume
 (`getfsstat` with `MNT_NOWAIT`, `/proc/self/mountinfo`), by one reader at a
 time and never past a caller's deadline: a stale table is used while a fresh
 one is read, and a caller that finds no table yet waits for the first read
-only within its 500 ms. `statfs` looks the path up and opens nothing. On
-Linux the same deadline and cap apply, and the volume's `statfs` `f_type`
+only within its own time. `statfs` looks the path up and opens nothing. On
+Linux the same caller's time, cap and memory apply, and the volume's `statfs` `f_type`
 decides: NFS, SMB, CIFS, SMB2, Ceph, AFS, 9P, Coda, NCP, Lustre, GPFS,
 BeeGFS, GFS2, OCFS2, PanFS, StorNext, IBRIX, ACFS, VirtualBox, VMware and
 Parallels shared folders, and an automount point left unmounted (autofs) are
@@ -1934,8 +1966,8 @@ its trusted set. On Linux and macOS it returns nil. Both refusals wrap
 every platform. On Linux and macOS, `FromFile` admits the descriptor's volume
 through the descriptor within the caller's deadline before it reads anything
 else, and refuses a volume that is not local with `ErrNotLocalPath`. The
-bound is the earlier of the caller's deadline, whose end returns the
-context's error, and the 500 ms volume deadline. It refuses a symbolic link
+bound is the caller's context alone; a volume that has not answered when it
+ends answers a `LocalityUnknownError`, which wraps the context's error. It refuses a symbolic link
 object with `ErrLink`. `fileid.LocalHandle(ctx, h)` reports whether the
 volume holding `h`'s open file is local by the rule `LocalPath` applies to a
 path. On Windows it reads `FileFsDeviceInformation` through the handle and

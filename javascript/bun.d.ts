@@ -18,7 +18,7 @@ export declare class BunFrameTransport implements FrameTransport {
   readonly endpoint: string;
   /** Enforced by the shared library on every call; required for XPC endpoints. */
   readonly server: Readonly<ServerExpectation> | null;
-  readonly timeout: number;
+  readonly timeout: number | null;
   readonly deadline: number | null;
   readonly cancellation: AbortSignal | null;
   readonly maxFrame: number;

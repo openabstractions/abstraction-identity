@@ -2,7 +2,10 @@
 
 package fileid
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // localPath is LocalPath on systems other than Windows, macOS and Linux:
 // every nonempty path is local. Telling an NFS, SMB or CIFS mount apart is
@@ -13,3 +16,6 @@ func localPath(path string) error {
 	}
 	return nil
 }
+
+// localPathContext is localPath; it reads no volume that could stall.
+func localPathContext(_ context.Context, path string) error { return localPath(path) }

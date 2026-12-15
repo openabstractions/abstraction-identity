@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The volume tests give LocalPath a short default call time, so a volume
+// that never answers ends each call quickly.
+func init() { defaultLocalityBudget = 500 * time.Millisecond }
+
 func stubStatfs(t *testing.T, f func(string, *unix.Statfs_t) error) {
 	t.Helper()
 	previous := statfsVolume
@@ -40,7 +44,7 @@ func stubAliases(t *testing.T, aliases ...alias) {
 // mountName is mountOf waiting as long as the table read takes.
 func mountName(p string) string {
 	m, _ := mountOf(p, nil)
-	return m
+	return m.point
 }
 
 // [ID-F3] Root aliases put a path and the mount it lies on in one spelling:
@@ -129,10 +133,10 @@ func TestLocalPathMountTableReadThatBlocks(t *testing.T) {
 		return []string{"/"}, nil
 	}, nil))
 	begun := time.Now()
-	if err := LocalPath("/home/u/model.bin"); !errors.Is(err, ErrNotLocalPath) {
+	if err := LocalPath("/home/u/model.bin"); !errors.Is(err, ErrLocalityUnknown) {
 		t.Fatalf("LocalPath with no mount table = %v", err)
 	}
-	if elapsed := time.Since(begun); elapsed > localVolumeDeadline+time.Second {
+	if elapsed := time.Since(begun); elapsed > defaultLocalityBudget+time.Second {
 		t.Fatalf("LocalPath waited %v on a blocked mount-table read", elapsed)
 	}
 	var wg sync.WaitGroup
@@ -153,7 +157,7 @@ func TestLocalPathMountTableReadThatBlocks(t *testing.T) {
 	block := make(chan struct{})
 	defer close(block)
 	mountTable.Lock()
-	mountTable.readPoints = func() ([]string, error) { <-block; return []string{"/"}, nil }
+	mountTable.readPoints = func() ([]mountEntry, error) { <-block; return []mountEntry{{point: "/", key: "/"}}, nil }
 	mountTable.read = time.Now().Add(-2 * mountTableTTL)
 	mountTable.Unlock()
 	begun = time.Now()
@@ -162,7 +166,7 @@ func TestLocalPathMountTableReadThatBlocks(t *testing.T) {
 			t.Fatalf("LocalPath during a blocked refresh = %v", err)
 		}
 	}
-	if elapsed := time.Since(begun); elapsed > localVolumeDeadline/2 {
+	if elapsed := time.Since(begun); elapsed > defaultLocalityBudget/2 {
 		t.Fatalf("a blocked refresh held callers for %v", elapsed)
 	}
 }
@@ -195,7 +199,7 @@ func TestLocalPathDeadMountDoesNotStarveOtherMounts(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := LocalPath("/mnt/dead/models/m.bin"); !errors.Is(err, ErrNotLocalPath) {
+			if err := LocalPath("/mnt/dead/models/m.bin"); !errors.Is(err, ErrLocalityUnknown) {
 				t.Errorf("dead mount admitted: %v", err)
 			}
 		}()
@@ -212,7 +216,7 @@ func TestLocalPathDeadMountDoesNotStarveOtherMounts(t *testing.T) {
 		if err := LocalPath(p); err != nil {
 			t.Errorf("LocalPath(%q) beside a dead mount = %v", p, err)
 		}
-		if time.Since(begun) > localVolumeDeadline/2 {
+		if time.Since(begun) > defaultLocalityBudget/2 {
 			t.Errorf("LocalPath(%q) waited %v", p, time.Since(begun))
 		}
 	}
@@ -309,10 +313,10 @@ func TestLocalPathBoundsADeadMount(t *testing.T) {
 	}
 	t.Cleanup(drain)
 	start := time.Now()
-	if err := LocalPath("/Volumes/dead/program"); !errors.Is(err, ErrNotLocalPath) {
+	if err := LocalPath("/Volumes/dead/program"); !errors.Is(err, ErrLocalityUnknown) {
 		t.Fatalf("dead mount admitted: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > localVolumeDeadline+time.Second {
+	if elapsed := time.Since(start); elapsed > defaultLocalityBudget+time.Second {
 		t.Fatalf("LocalPath waited %v on a dead mount", elapsed)
 	}
 	const burst = 64
@@ -323,10 +327,10 @@ func TestLocalPathBoundsADeadMount(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			began := time.Now()
-			if err := LocalPath("/Volumes/dead/program"); !errors.Is(err, ErrNotLocalPath) {
+			if err := LocalPath("/Volumes/dead/program"); !errors.Is(err, ErrLocalityUnknown) {
 				t.Errorf("dead mount admitted in the burst: %v", err)
 			}
-			if time.Since(began) < localVolumeDeadline/2 {
+			if time.Since(began) < defaultLocalityBudget/2 {
 				refusedAtOnce.Add(1)
 			}
 		}()

@@ -114,7 +114,7 @@ func Sessions(l Listener, opts SessionOptions) Listener {
 		opts.MaxSessions = DefaultMaxSessions
 	}
 	if opts.FirstRequest <= 0 {
-		opts.FirstRequest = DefaultFrameTimeout
+		opts.FirstRequest = IOIdle()
 	}
 	s := &sessionListener{inner: l, opts: opts, calls: make(chan Conn), done: make(chan struct{}), acceptDone: make(chan struct{}), pending: map[*pendingSessionConn]struct{}{}, sessions: map[*session]struct{}{}}
 	go s.acceptLoop()
@@ -623,13 +623,18 @@ func (s *session) run(header uint32) {
 		s.capabilities = s.l.opts.Capabilities & capabilityMask
 		answer = sessionAccept | helloAnswered | s.capabilities
 	}
+	// The session's age counts from its acknowledgement at the latest: the
+	// caller may send as soon as it reads it, whatever the binding takes.
+	acknowledged := time.Now()
 	if err := writeUint32(s.pc, answer); err != nil {
 		return
 	}
 	s.binding, s.bindErr = s.pc.Bind()
-	boundAt, evidenceUntil := time.Now(), time.Time{}
+	boundAt, evidenceUntil := acknowledged, time.Time{}
 	if s.binding != nil {
-		boundAt = s.binding.BoundAt()
+		if at := s.binding.BoundAt(); at.Before(boundAt) {
+			boundAt = at
+		}
 		evidenceUntil = s.binding.EvidenceValidUntil()
 	}
 	s.expires = sessionDeadline(boundAt, s.l.opts.MaxAge, evidenceUntil)
@@ -695,7 +700,7 @@ func (s *session) run(header uint32) {
 			s.mu.Unlock()
 			// The client was told it may send again; tell it not to.
 			//unchecked: this run() goroutine returns unconditionally next regardless of the deadline/write outcome, so checking would not change behavior
-			s.pc.SetDeadline(time.Now().Add(DefaultFrameTimeout))
+			s.pc.SetDeadline(time.Now().Add(IOIdle()))
 			//unchecked: best-effort closing-marker write; the return below is unconditional either way, and a failed write leaves the deferred pc.Close() to end the connection
 			writeUint32(s.pc, sessionClosing)
 			return
@@ -742,7 +747,7 @@ func (s *session) nextHeader() (uint32, bool) {
 			// Nothing of a next request was read, so the marker tells the
 			// client it is safe to repeat on another connection.
 			//unchecked: the return below is unconditional either way, so checking the deadline/write outcome would not change behavior
-			s.pc.SetDeadline(time.Now().Add(DefaultFrameTimeout))
+			s.pc.SetDeadline(time.Now().Add(IOIdle()))
 			//unchecked: best-effort closing-marker write; the return below is unconditional either way, and a failed write leaves the deferred pc.Close() to end the connection
 			writeUint32(s.pc, sessionClosing)
 		}
@@ -752,7 +757,7 @@ func (s *session) nextHeader() (uint32, bool) {
 		if os.IsTimeout(err) {
 			// A natural idle timeout with no next request retires the session.
 			//unchecked: the return below is unconditional either way, so checking the deadline/write outcome would not change behavior
-			s.pc.SetDeadline(time.Now().Add(DefaultFrameTimeout))
+			s.pc.SetDeadline(time.Now().Add(IOIdle()))
 			//unchecked: best-effort closing-marker write; the return below is unconditional either way, and a failed write leaves the deferred pc.Close() to end the connection
 			writeUint32(s.pc, sessionClosing)
 		}

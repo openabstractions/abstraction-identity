@@ -11,13 +11,17 @@
 namespace abstraction::fileid {
 namespace fs = std::filesystem;
 struct NotLocal : std::runtime_error { using std::runtime_error::runtime_error; };
+// A volume that did not say whether it is local within the default call time.
+// It is no NotLocal answer; the question can be asked again.
+struct LocalityUnknown : std::runtime_error { using std::runtime_error::runtime_error; };
 struct ReadEscape : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Leaf {
     fs::path folder, name;
     fs::path path() const { return folder / name; }
 };
 // Refuses unsafe/nonlocal spelling or volume. A missing path is checked through
-// its deepest existing folder. Queries that cannot establish locality refuse.
+// its deepest existing folder. A volume that does not answer in time throws
+// LocalityUnknown; every other query that cannot establish locality refuses.
 void local(const fs::path&);
 // Resolves links physically. With create=false, safe missing remainder names are
 // returned beneath the deepest existing folder; create=true creates folders.

@@ -1,6 +1,10 @@
 package identity
 
-import "github.com/openabstractions/abstraction-identity/fileid"
+import (
+	"context"
+
+	"github.com/openabstractions/abstraction-identity/fileid"
+)
 
 // File identity has one owner, the fileid package (ID-F1; PLAN 0.8.0 T12).
 // The path functions identity exported before it are kept here, each one a
@@ -18,8 +22,19 @@ type NotLocalPathError = fileid.NotLocalPathError
 // PackagedProgramPrefix is fileid.PackagedProgramPrefix.
 const PackagedProgramPrefix = fileid.PackagedProgramPrefix
 
+// ErrLocalityUnknown is fileid.ErrLocalityUnknown.
+var ErrLocalityUnknown = fileid.ErrLocalityUnknown
+
+// LocalityUnknownError is fileid.LocalityUnknownError.
+type LocalityUnknownError = fileid.LocalityUnknownError
+
 // LocalPath is fileid.LocalPath.
 func LocalPath(path string) error { return fileid.LocalPath(path) }
+
+// LocalPathContext is fileid.LocalPathContext.
+func LocalPathContext(ctx context.Context, path string) error {
+	return fileid.LocalPathContext(ctx, path)
+}
 
 // SameFile is fileid.SameFile.
 func SameFile(a, b string) (bool, error) { return fileid.SameFile(a, b) }

@@ -73,7 +73,7 @@ struct ReceiverOptions {
     // kDefaultMaxFrame is rounded down to a power of two and bounded by
     // kMaxRequestFrame.
     std::uint32_t max_request = 0;
-    std::chrono::milliseconds call_budget{kDefaultCallBudgetMs};      // IPC-D1: header, body and reply I/O
+    std::chrono::milliseconds call_budget{kIoIdleMs};                // I/O ends after this long without a byte
     std::chrono::milliseconds idle{30000};                           // IPC-S4
     std::chrono::milliseconds max_age{300000};                       // IPC-S4, at most five minutes
     unsigned max_sessions = 64;                                      // IPC-S4
@@ -467,7 +467,7 @@ private:
         o.max_frame = std::min(o.max_frame, kWireMaxFrame);
         o.capabilities &= ~receiver_detail::kRequestMask;
         o.capabilities |= receiver_detail::request_capability(o.max_request);
-        if (o.call_budget.count() <= 0) o.call_budget = milliseconds(kDefaultCallBudgetMs);
+        if (o.call_budget.count() <= 0) o.call_budget = milliseconds(kIoIdleMs);
         if (o.idle.count() <= 0) o.idle = seconds(30);
         if (o.max_age.count() <= 0 || o.max_age > minutes(5)) o.max_age = minutes(5);
         if (o.max_sessions == 0) o.max_sessions = 64;
@@ -502,13 +502,14 @@ private:
     Io wait(Socket s, short events, Clock::time_point deadline) const {
         return wait(s, events, deadline, [] { return false; });
     }
-    // Reads exactly n bytes; got counts the bytes read.
-    Io read(Socket s, char* out, std::size_t n, Clock::time_point deadline, std::size_t& got) const {
+    // Reads exactly n bytes; got counts them. Timeout only after idle without a byte.
+    Io read(Socket s, char* out, std::size_t n, std::chrono::milliseconds idle, std::size_t& got) const {
         using namespace receiver_detail;
         got = 0;
+        auto deadline = Clock::now() + idle;
         while (got < n) {
             const long long r = receive(s, out + got, n - got);
-            if (r > 0) { got += static_cast<std::size_t>(r); continue; }
+            if (r > 0) { got += static_cast<std::size_t>(r); deadline = Clock::now() + idle; continue; }
             if (r == 0) return Io::Closed;
             if (!again(error())) return Io::Failed;
             const Io w = wait(s, POLLIN, deadline);
@@ -516,18 +517,17 @@ private:
         }
         return Io::Ok;
     }
-    bool read_word(Socket s, std::uint32_t& word, Clock::time_point deadline, std::size_t& got) const {
-        char b[4];
-        if (read(s, b, 4, deadline, got) != Io::Ok) return false;
+    bool read_word(Socket s, std::uint32_t& word, std::chrono::milliseconds idle, std::size_t& got) const {
+        char b[4]; if (read(s, b, 4, idle, got) != Io::Ok) return false;
         word = receiver_detail::get32(b);
         return true;
     }
     bool write(Socket s, const char* data, std::size_t n) const {
         using namespace receiver_detail;
-        const auto deadline = Clock::now() + options_.call_budget;
+        auto deadline = Clock::now() + options_.call_budget;
         while (n > 0) {
             const long long r = transmit(s, data, n);
-            if (r > 0) { data += r; n -= static_cast<std::size_t>(r); continue; }
+            if (r > 0) { data += r; n -= static_cast<std::size_t>(r); deadline = Clock::now() + options_.call_budget; continue; }
             if (r < 0 && !again(error())) return false;
             if (wait(s, POLLOUT, deadline) != Io::Ok) return false;
         }
@@ -576,7 +576,7 @@ private:
     // read_body reads a request body. A body over kDefaultMaxFrame grows its
     // buffer as its bytes arrive: the declared size is never allocated up front.
     bool read_body(Socket s, std::uint32_t length, std::string& body) const {
-        const auto deadline = Clock::now() + options_.call_budget;
+        const auto deadline = options_.call_budget;
         if (length <= kDefaultMaxFrame) {
             body.assign(length, '\0');
             std::size_t got = 0;
@@ -633,7 +633,7 @@ private:
         receiver_detail::put32(control, kCallRefused);
         receiver_detail::put32(control + 4, reason);
         if (!write(c, control, sizeof control)) { receiver_detail::close(c); return; }
-        const auto deadline = Clock::now() + options_.call_budget;
+        const auto deadline = options_.call_budget;
         std::size_t left = length, got = 0;
         char scratch[4096];
         while (left > 0) {
@@ -697,7 +697,7 @@ private:
         using namespace receiver_detail;
         std::uint32_t header = 0;
         std::size_t got = 0;
-        if (!read_word(c, header, Clock::now() + std::chrono::seconds(1), got) || header == kClosing ||
+        if (!read_word(c, header, std::chrono::seconds(1), got) || header == kClosing ||
             (!(header & kSession) && header > options_.max_frame)) {
             close(c);
             return;
@@ -710,7 +710,7 @@ private:
         using namespace receiver_detail;
         std::uint32_t header = 0;
         std::size_t got = 0;
-        if (!read_word(c, header, Clock::now() + options_.call_budget, got) || header == kClosing) { close(c); return; }
+        if (!read_word(c, header, options_.call_budget, got) || header == kClosing) { close(c); return; }
         if (!(header & kSession)) { single(c, header, false, handlers); return; }
         const bool hello = header == kHello;
         Session session;
@@ -721,7 +721,7 @@ private:
             if (!write_word(c, hello ? kHelloAnswered | (options_.capabilities & kCapabilityBits) : kDecline)) { close(c); return; }
             if (hello) {
                 got = 0;
-                if (!read_word(c, header, Clock::now() + options_.call_budget, got) || (header & kSession)) { close(c); return; }
+                if (!read_word(c, header, options_.call_budget, got) || (header & kSession)) { close(c); return; }
                 single(c, header, false, handlers);
                 return;
             }
@@ -843,7 +843,7 @@ private:
             return false;
         }
         std::size_t got = 0;
-        return read_word(c, header, Clock::now() + options_.call_budget, got) && !s.expired();
+        return read_word(c, header, options_.call_budget, got) && !s.expired();
     }
 
     receiver_detail::Launcher launcher_;

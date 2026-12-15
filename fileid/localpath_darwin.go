@@ -4,6 +4,7 @@ package fileid
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,9 +28,9 @@ func descriptorVolumeAnswer(_ int, st *unix.Statfs_t) error {
 	return volumeAnswer("", st)
 }
 
-// systemMountPoints lists the mount points getfsstat reports with
+// systemMountEntries lists the mount-table entries getfsstat reports with
 // MNT_NOWAIT, which returns the kernel's cached entries and asks no volume.
-func systemMountPoints() ([]string, error) {
+func systemMountEntries() ([]mountEntry, error) {
 	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
 	if err != nil {
 		return nil, err
@@ -39,12 +40,29 @@ func systemMountPoints() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	points := make([]string, 0, n)
+	entries := make([]mountEntry, 0, n)
 	for i := range buf[:n] {
-		points = append(points, unix.ByteSliceToString(buf[i].Mntonname[:]))
+		key, _ := statfsKey(&buf[i])
+		entries = append(entries, mountEntry{point: unix.ByteSliceToString(buf[i].Mntonname[:]), key: key})
 	}
-	return points, nil
+	return entries, nil
 }
+
+// statfsKey is the mount-table key of the volume st describes: its mount
+// point, f_fsid and file system type.
+func statfsKey(st *unix.Statfs_t) (string, bool) {
+	point := unix.ByteSliceToString(st.Mntonname[:])
+	if point == "" {
+		return "", false
+	}
+	return fmt.Sprintf("%s\x00%d:%d\x00%s", point, st.Fsid.Val[0], st.Fsid.Val[1], unix.ByteSliceToString(st.Fstypename[:])), true
+}
+
+// mountInstance is 0 on macOS: f_fsid in the key names the instance.
+func mountInstance(string) uint64 { return 0 }
+
+// volumeKey is the key of the mount statfs read at a path; tests replace it.
+var volumeKey = func(_ string, st *unix.Statfs_t) (string, bool) { return statfsKey(st) }
 
 // dataVolume is where the read-only system volume's firmlinks lead.
 const dataVolume = "/System/Volumes/Data"

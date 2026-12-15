@@ -188,3 +188,6 @@ func TestLocalPathRefusesRealNetworkMount(t *testing.T) {
 		t.Fatalf("LocalPath(%q) = %v on a network volume", p, err)
 	}
 }
+
+// markNetwork makes a stubbed statfs answer a network volume (no MNT_LOCAL).
+func markNetwork(st *unix.Statfs_t) { st.Flags = 0 }

@@ -29,7 +29,8 @@ import sys
 import threading
 import time
 
-from .constants import IPC_DEFAULT_MAX_FRAME, IPC_WIRE_MAX_FRAME, IPC_DEFAULT_CALL_BUDGET_MS
+from .constants import IPC_DEFAULT_MAX_FRAME, IPC_WIRE_MAX_FRAME
+from ..identity.api import IPC_IO_IDLE_MS
 
 __all__ = ["Receiver", "ReceiverError", "serve_provider", "CAPABILITY_TIMEOUT"]
 
@@ -111,8 +112,7 @@ def _peer_pid(conn):
 
 
 def _handed_launcher():
-    """The handle ABSTRACTION_LAUNCHER names, oa-launcher:<H> with H in canonical
-    decimal, made not inheritable by this process's children."""
+    """The handle ABSTRACTION_LAUNCHER names (oa-launcher:<H>), made not inheritable."""
     prefix = "oa-launcher:"
     value = os.environ.get("ABSTRACTION_LAUNCHER", "")
     if not value:
@@ -301,7 +301,8 @@ class Receiver:
     def __init__(self, endpoint, *, max_frame=None, call_budget=None, idle=None, max_age=None,
                  max_sessions=None, max_connections=None, log=None, capabilities=0):
         self._max_frame = min(max_frame or IPC_DEFAULT_MAX_FRAME, IPC_WIRE_MAX_FRAME)  # IPC-F1, each direction
-        self._budget = call_budget if call_budget and call_budget > 0 else IPC_DEFAULT_CALL_BUDGET_MS / 1000  # IPC-D1
+        # call_budget, its former name, limits I/O without progress.
+        self._io_idle = call_budget if call_budget and call_budget > 0 else IPC_IO_IDLE_MS / 1000
         self._idle = idle if idle and idle > 0 else 30.0  # IPC-S4
         self._max_age = min(max_age, 300.0) if max_age and max_age > 0 else 300.0
         self._max_sessions = max_sessions or 64
@@ -326,8 +327,7 @@ class Receiver:
         return self._launcher.pid
 
     def stop(self):
-        """Ends serving: idle sessions end with the closing marker, and serve()
-        returns once every handler call in progress has returned."""
+        """Ends serving: idle sessions get the closing marker; serve() returns after running calls."""
         self._stopping = True
 
     def close(self):
@@ -424,10 +424,9 @@ class Receiver:
             self._ended()
 
     def _stranger(self, conn, peer):
-        """Any peer but the launcher: its header within one second, then the
-        IPC-P3 refusal before any body byte."""
+        """Any peer but the launcher: its header within a second, then refusal before any body byte."""
         try:
-            header = self._read_word(conn, time.monotonic() + _STRANGER_WAIT)
+            header = self._read_word(conn, _STRANGER_WAIT)
             if header is None or header == _CLOSING or (not header & _SESSION and header > self._max_frame):
                 conn.close()
             else:
@@ -453,9 +452,10 @@ class Receiver:
             except OSError:
                 return _FAILED
 
-    def _read(self, sock, n, deadline):
-        """(status, bytes): exactly n bytes, or why not."""
+    def _read(self, sock, n, idle):
+        """(status, bytes): exactly n bytes; _TIMEOUT after idle seconds without one."""
         held = bytearray()
+        deadline = time.monotonic() + idle
         while len(held) < n:
             try:
                 part = sock.recv(n - len(held))
@@ -469,14 +469,15 @@ class Receiver:
             if not part:
                 return _CLOSED, bytes(held)
             held += part
+            deadline = time.monotonic() + idle
         return _OK, bytes(held)
 
-    def _read_word(self, sock, deadline):
-        status, data = self._read(sock, 4, deadline)
+    def _read_word(self, sock, idle):
+        status, data = self._read(sock, 4, idle)
         return struct.unpack("!I", data)[0] if status == _OK else None
 
     def _write(self, sock, data):
-        deadline = time.monotonic() + self._budget
+        deadline = time.monotonic() + self._io_idle
         view = memoryview(data)
         while view:
             try:
@@ -488,11 +489,11 @@ class Receiver:
             except OSError:
                 return False
             view = view[sent:]
+            deadline = time.monotonic() + self._io_idle
         return True
 
     def _finish(self, sock, discard, within):
-        """Ends the connection gracefully: no more output, then wait for the
-        peer's end, discarding at most discard bytes it still sends."""
+        """Ends gracefully: no more output, then the peer's end, discarding at most discard bytes."""
         try:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
@@ -560,7 +561,7 @@ class Receiver:
 
     def _connection(self, conn, exchange, one_way):
         """The launcher's connection, its peer proved at accept."""
-        header = self._read_word(conn, time.monotonic() + self._budget)
+        header = self._read_word(conn, self._io_idle)
         if header is None or header == _CLOSING:
             conn.close()
             return
@@ -576,7 +577,7 @@ class Receiver:
                 conn.close()
                 return
             if hello:
-                header = self._read_word(conn, time.monotonic() + self._budget)
+                header = self._read_word(conn, self._io_idle)
                 if header is None or header & _SESSION:
                     conn.close()
                     return
@@ -593,29 +594,28 @@ class Receiver:
             self._finish(conn, 0, 1.0)
 
     def _single(self, conn, length, is_one_way, exchange, one_way):
-        """A single exchange (IPC-F3): one request, at most one response, then
-        the client's close."""
+        """A single exchange: one request, at most one response, then the client's close."""
         if length > self._max_frame:  # IPC-F2: before allocation
             conn.close()
             return
         if not self._launcher.present():  # IPC-P1: recheck the peer before the body.
             self._refuse(conn, length, self._launcher.pid)
             return
-        status, body = self._read(conn, length, time.monotonic() + self._budget)
+        status, body = self._read(conn, length, self._io_idle)
         if status != _OK:
             conn.close()
             return
         if is_one_way:
             if one_way is not None:
                 self._call(one_way, body)
-            self._finish(conn, 0, self._budget)
+            self._finish(conn, 0, self._io_idle)
             return
         ok, reply = self._answer(conn, exchange, body)
         if (not ok or not isinstance(reply, (bytes, bytearray)) or len(reply) > self._max_frame
                 or not self._write(conn, struct.pack("!I", len(reply)) + bytes(reply))):
             conn.close()
             return
-        self._finish(conn, 0, self._budget)
+        self._finish(conn, 0, self._io_idle)
 
     def _admit(self, session):
         with self._lock:
@@ -651,7 +651,7 @@ class Receiver:
             if not self._launcher.present():
                 self._refuse(conn, length, self._launcher.pid)
                 return False
-            status, body = self._read(conn, length, time.monotonic() + self._budget)
+            status, body = self._read(conn, length, self._io_idle)
             if status != _OK or session.expired():
                 return True
             if is_one_way:
@@ -697,7 +697,7 @@ class Receiver:
         if retiring or status != _OK:
             self._write(conn, struct.pack("!I", _CLOSING))
             return None
-        header = self._read_word(conn, time.monotonic() + self._budget)
+        header = self._read_word(conn, self._io_idle)
         return None if session.expired() else header
 
 

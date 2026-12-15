@@ -41,6 +41,7 @@ struct Work {
 #endif
   Token signal;
   Clock::time_point deadline;
+  bool unbounded=false; // OA_IPC_NO_BUDGET: the caller set no limit (IPC-D1)
   size_t limit=0,transferred=0;
   // The caller set no maximum: limit bounds the reply, and the endpoint's
   // stated size the request.
@@ -211,8 +212,8 @@ void execute(napi_env,void* p){
   auto& w=*static_cast<Work*>(p);
   try{
     auto left=w.deadline-Clock::now();
-    if(left<=Clock::duration::zero()){w.status=OA_IPC_TIMEOUT;return;}
-    const auto ms=static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
+    if(!w.unbounded&&left<=Clock::duration::zero()){w.status=OA_IPC_TIMEOUT;return;}
+    const auto ms=w.unbounded?static_cast<uint32_t>(OA_IPC_NO_BUDGET):static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count());
     const auto capabilities=oa_ipc_features();
     const bool xpc=w.endpoint.compare(0,4,"xpc:")==0;
     if(xpc && !(capabilities & OA_IPC_FEATURE_XPC)){
@@ -292,7 +293,7 @@ napi_value call_impl(napi_env env,napi_callback_info info,bool timed){
     if(kind!=napi_uint8_array&&kind!=napi_uint8_clamped_array)throw napi_invalid_arg;
     double timeout,limit;checked(napi_get_value_double(env,args[2],&timeout));checked(napi_get_value_double(env,args[4],&limit));
     if(!std::isfinite(timeout)||timeout<0||timeout>UINT32_MAX||!std::isfinite(limit)||limit<1||limit>frame_bound||std::floor(limit)!=limit||bytes>(w->large?request_bound:limit))throw napi_invalid_arg;
-    w->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));w->limit=static_cast<size_t>(limit);
+    w->unbounded=timeout==UINT32_MAX;w->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));w->limit=static_cast<size_t>(limit);
     napi_valuetype type;checked(napi_typeof(env,args[3],&type));if(type!=napi_null&&type!=napi_undefined)w->signal=token(env,args[3]);
     checked(napi_get_value_bool(env,args[5],&w->reply));
     if(n>=8){
@@ -354,21 +355,22 @@ struct Selection {
   bool activation=false;
   int32_t outcome=OA_IPC_ACTIVATION_NONE;
   Clock::time_point deadline;
+  bool unbounded=false;
 };
 void select_execute(napi_env,void* p){
   auto& s=*static_cast<Selection*>(p);
   try{
     if(s.activation){
       auto left=s.deadline-Clock::now();
-      if(left<=Clock::duration::zero()){s.status=OA_IPC_TIMEOUT;return;}
+      if(!s.unbounded&&left<=Clock::duration::zero()){s.status=OA_IPC_TIMEOUT;return;}
       if(!(oa_ipc_features()&OA_IPC_FEATURE_RUNTIME_ACTIVATION)){s.status=OA_IPC_PROOF_UNAVAILABLE;return;}
       auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(left).count();
       oa_ipc_server_expectation expected{sizeof(oa_ipc_server_expectation),1,s.kind,0,
         s.principal.data(),s.principal.size(),s.program.data(),s.program.size()};
-      s.status=oa_ipc_activate_runtime(&expected,static_cast<uint32_t>(std::min<int64_t>(UINT32_MAX,std::max<int64_t>(1,ms))),
+      s.status=oa_ipc_activate_runtime(&expected,s.unbounded?static_cast<uint32_t>(OA_IPC_NO_BUDGET):static_cast<uint32_t>(std::min<int64_t>(UINT32_MAX-1,std::max<int64_t>(1,ms))),
         s.signal?s.signal->value:nullptr,&s.outcome);
       if(s.status==OA_IPC_OK&&(s.outcome<OA_IPC_ACTIVATION_REQUEST_COMPLETED||s.outcome>OA_IPC_ACTIVATION_REFUSED))s.status=OA_IPC_INTERNAL_ERROR;
-      if(s.status==OA_IPC_OK&&Clock::now()>=s.deadline)s.status=OA_IPC_TIMEOUT;
+      if(s.status==OA_IPC_OK&&!s.unbounded&&Clock::now()>=s.deadline)s.status=OA_IPC_TIMEOUT;
       return;
     }
     oa_ipc_runtime_selection* raw=nullptr;
@@ -426,7 +428,7 @@ napi_value activate_runtime(napi_env env,napi_callback_info info){
       std::string value_text(bytes.data(),size);if(value_text.find('\0')!=std::string::npos)throw napi_invalid_arg;return value_text;};
     s->principal=text("principal");s->program=text("program");
     checked(napi_get_value_double(env,args[1],&timeout));if(!std::isfinite(timeout)||timeout<0||timeout>UINT32_MAX)throw napi_invalid_arg;
-    s->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));
+    s->unbounded=timeout==UINT32_MAX;s->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));
     napi_valuetype type;checked(napi_typeof(env,args[2],&type));if(type!=napi_null&&type!=napi_undefined)s->signal=token(env,args[2]);
     unsigned previous=active.fetch_add(1);counted=true;if(previous>=32)throw napi_queue_full;
     napi_value promise;checked(napi_create_promise(env,&s->deferred,&promise));

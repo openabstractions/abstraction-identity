@@ -452,7 +452,7 @@ func TestDescriptorProbeTimeoutKeepsWorkerDescriptor(t *testing.T) {
 		fstatfsVolume = previous
 	})
 	started := time.Now()
-	if _, _, err := descriptorLocal(fd, p); !errors.Is(err, ErrNotLocalPath) {
+	if _, _, err := descriptorLocal(fd, p); !errors.Is(err, ErrLocalityUnknown) {
 		t.Fatalf("blocked descriptor probe: %v", err)
 	}
 	if time.Since(started) > 2*time.Second {
@@ -505,7 +505,7 @@ func TestDescriptorChildStatDeadlineKeepsWorkerParent(t *testing.T) {
 	}
 	defer stop()
 	started := time.Now()
-	if _, err := Resolve(bg, Self, p, Options{}); !errors.Is(err, ErrNotLocalPath) {
+	if _, err := Resolve(bg, Self, p, Options{}); !errors.Is(err, ErrLocalityUnknown) {
 		t.Fatalf("blocked child classification: %v", err)
 	}
 	if time.Since(started) > 2*time.Second {

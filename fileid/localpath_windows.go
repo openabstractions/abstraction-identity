@@ -1,6 +1,7 @@
 package fileid
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -157,3 +158,6 @@ func trimCreatedNames(path string) string {
 	}
 	return volume + rest
 }
+
+// localPathContext is localPath; it reads no volume that could stall.
+func localPathContext(_ context.Context, path string) error { return localPath(path) }

@@ -12,9 +12,10 @@ import (
 // FromFile describes a duplicate of an already-open descriptor. The caller
 // retains f; the returned Handle owns its duplicate. The duplicate is the
 // only syscall before the volume is admitted through the descriptor, within
-// the earlier of ctx's deadline and the volume deadline, and a volume that
-// is not local is refused with a *NotLocalPathError, as Open refuses the same
-// folder (ID-D4). It then reads the descriptor's identity and final path,
+// ctx (the default call time when ctx has no deadline). A volume that is not
+// local is refused with a *NotLocalPathError, as Open refuses the same
+// folder, and one that does not answer in that time is a
+// *LocalityUnknownError. It then reads the descriptor's identity and final path,
 // refuses a symbolic link object with ErrLink, and performs no ancestor walk
 // or authority check. Its access stays the descriptor's.
 func FromFile(ctx context.Context, f *os.File) (Handle, error) {
@@ -28,6 +29,8 @@ func FromFile(ctx context.Context, f *os.File) (Handle, error) {
 	if err != nil {
 		return Handle{}, &pathError{op: "duplicate", path: f.Name(), err: err}
 	}
+	ctx, cancel := withLocalityDeadline(ctx)
+	defer cancel()
 	return describeContext(ctx, duplicate, f.Name())
 }
 

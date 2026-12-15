@@ -77,7 +77,7 @@ func systemProgram(t *testing.T, parts ...string) string {
 	return filepath.Join(append([]string{root}, parts...)...)
 }
 
-// ID-S2: the launcher is the process that started the peer, read from this
+// The launcher is the process that started the peer, read from this
 // process's own snapshot and pinned, with its path read through the handle.
 func TestLauncherOfNamesTheProcessThatStartedThePeer(t *testing.T) {
 	launcher, err := LauncherOf(processPeer(t, os.Getpid()), &Options{SkipCodeSignature: true})
@@ -105,7 +105,7 @@ func TestLauncherOfNamesTheProcessThatStartedThePeer(t *testing.T) {
 	}
 }
 
-// ID-S2: a peer started by powershell.exe names powershell.exe as its
+// A peer started by powershell.exe names powershell.exe as its
 // launcher, a script host.
 func TestLauncherOfAPowerShellChildIsPowerShell(t *testing.T) {
 	powershell := systemProgram(t, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -131,7 +131,7 @@ func TestLauncherOfAPowerShellChildIsPowerShell(t *testing.T) {
 	}
 }
 
-// ID-S2: a peer whose launcher has exited has no launcher, even while the
+// A peer whose launcher has exited has no launcher, even while the
 // snapshot still records the parent's id.
 func TestLauncherOfRefusesAnExitedParent(t *testing.T) {
 	powershell := systemProgram(t, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -152,7 +152,7 @@ func TestLauncherOfRefusesAnExitedParent(t *testing.T) {
 	}
 }
 
-// ID-S2: a recorded parent id that names a process created after the peer
+// A recorded parent id that names a process created after the peer
 // is a reused id, never the launcher.
 func TestLauncherOfRefusesAReusedParentID(t *testing.T) {
 	later := exec.Command(systemProgram(t, "System32", "PING.EXE"), "-n", "30", "127.0.0.1")
@@ -166,5 +166,25 @@ func TestLauncherOfRefusesAReusedParentID(t *testing.T) {
 	t.Cleanup(func() { snapshotParent = saved })
 	if _, err := LauncherOf(self, nil); !errors.Is(err, ErrNoLauncher) {
 		t.Fatal("a later process was named the launcher", err)
+	}
+}
+
+// A walk reads a launcher's own launcher only while that process is still
+// the one created at the time its description names: a process that took
+// the id of one that exited is not read.
+func TestLauncherOfRefusesAChildThatIsNoLongerTheDescribedProcess(t *testing.T) {
+	self := processPeer(t, os.Getpid())
+	proc, err := self.Process.AtLeast(ProofBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := *self
+	proc.StartTime = proc.StartTime.Add(-time.Second)
+	stale.Process = attr("process", proc, ProofKernel, "a description of a process that has since exited")
+	if _, err := LauncherOf(&stale, nil); !errors.Is(err, ErrNoLauncher) {
+		t.Fatal("the parent of a reused id was read", err)
+	}
+	if _, err := LauncherOf(self, nil); err != nil {
+		t.Fatal("the described process's launcher was refused", err)
 	}
 }

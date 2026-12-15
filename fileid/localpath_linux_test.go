@@ -181,8 +181,10 @@ func TestLocalPathBoundsABlockedFUSEStat(t *testing.T) {
 		statDevice = previous
 	})
 	begun := time.Now()
-	wantRefused(t, "/home/u/fuse/model.bin")
-	if elapsed := time.Since(begun); elapsed > localVolumeDeadline+time.Second {
+	if err := LocalPath("/home/u/fuse/model.bin"); !errors.Is(err, ErrLocalityUnknown) || errors.Is(err, ErrNotLocalPath) {
+		t.Fatalf("LocalPath on a blocked FUSE stat = %v, want ErrLocalityUnknown only", err)
+	}
+	if elapsed := time.Since(begun); elapsed > defaultLocalityBudget+time.Second {
 		t.Fatalf("LocalPath waited %v on a blocked FUSE stat", elapsed)
 	}
 	if n := outstandingProbes(); n != 1 {
@@ -350,5 +352,26 @@ func TestLocalPathRefusesRealNetworkMount(t *testing.T) {
 	}
 	if err := LocalPath(p); !errors.Is(err, ErrNotLocalPath) {
 		t.Fatalf("LocalPath(%q) = %v on a network mount", p, err)
+	}
+}
+
+// markNetwork makes a stubbed statfs answer a network volume (nfs).
+func markNetwork(st *unix.Statfs_t) { setFSType(&st.Type, 0x6969) }
+
+// A file whose device differs from its mount's, as on a btrfs subvolume or an
+// overlay, still finds its mountinfo entry by mount ID.
+func TestMountKeyIsFoundByMountIDAlone(t *testing.T) {
+	dir := t.TempDir()
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, dir, unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st); err != nil || st.Mask&unix.STATX_MNT_ID == 0 {
+		t.Skipf("statx gives no mount ID here: %v", err)
+	}
+	previous := readMountInfo
+	line := strconv.FormatUint(st.Mnt_id, 10) + " 1 999:999 / /subvolume rw - btrfs /dev/disk rw\n"
+	readMountInfo = func() ([]byte, error) { return []byte(line), nil }
+	t.Cleanup(func() { readMountInfo = previous })
+	key, ok := volumeKey(dir, nil)
+	if !ok || !strings.Contains(key, " /subvolume btrfs 999:999") {
+		t.Fatalf("volumeKey = %q, %v; want the entry with the file's mount ID", key, ok)
 	}
 }

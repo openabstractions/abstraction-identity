@@ -32,6 +32,14 @@ func InstalledPython() (string, bool) {
 			continue
 		}
 		path := strings.TrimSpace(string(out))
+		// A macOS framework build's bin/python3.N is a launcher that execs
+		// the framework's Python.app; that image is the interpreter a
+		// running process shows, and the one a copy must be made of.
+		// Only a macOS framework install has this file.
+		app := filepath.Join(filepath.Dir(filepath.Dir(path)), "Resources", "Python.app", "Contents", "MacOS", "Python")
+		if info, err := os.Stat(app); err == nil && info.Mode().IsRegular() {
+			path = app
+		}
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
 			return path, true
 		}

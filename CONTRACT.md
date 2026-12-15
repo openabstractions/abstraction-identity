@@ -1062,6 +1062,11 @@ xpc-process-instance).
   `task_info(TASK_AUDIT_TOKEN)`, and requires the token's pid to equal pid.
   When that right is refused it reports `StartTime` with a zero
   `Generation`, and such a value cannot pin a server over XPC.
+- On Linux `SelfNamespaces` reads the calling process's user and mount
+  namespaces, as `Bind` reads a peer's into `Peer.Namespaces` inside the
+  pidfd checks of `ID-U2`. `Peer.Namespaces` is the state at bind: a process
+  that enters another namespace later, or hands its connection to a process
+  in one, keeps the answer it had at bind.
 - An XPC peer's instance is proven by the kernel-stamped pid of a coherent
   message (`ID-M3`) together with a fresh read, taken after that message was
   received, that shows the expected pid still carrying the expected

@@ -120,6 +120,9 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 		return nil, nil, err
 	}
 	current, imageErr := readLinuxUnixImage(b.pid)
+	// The namespaces are read here, before the pidfd's last check, so they
+	// are this process's and not a successor's.
+	namespaces, namespacesErr := readProcessNamespaces(b.pid)
 	var currentPathErr error
 	if imageErr == nil {
 		currentPathErr = current.checkLocalPath()
@@ -143,6 +146,9 @@ func bindHandle(h Handle, opts *Options) (binder, *Peer, error) {
 		pathErr != nil || capturedPath != image.path || current != image {
 		b.release()
 		return nil, nil, fmt.Errorf("%w: the captured image and its path in the service could not be matched", ErrNoBinding)
+	}
+	if namespacesErr == nil {
+		peer.namespaces = &namespaces
 	}
 	b.exe, b.image = image.path, &image
 	return b, peer, nil

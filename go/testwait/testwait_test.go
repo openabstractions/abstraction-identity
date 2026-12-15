@@ -1,6 +1,9 @@
 package testwait
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestForReturnsTheEvent(t *testing.T) {
 	signal := make(chan int, 1)
@@ -10,7 +13,13 @@ func TestForReturnsTheEvent(t *testing.T) {
 	}
 	n := 0
 	Until(t, "the third check", func() bool { n++; return n == 3 })
-	if !Deadline(t).After(Deadline(t).Add(-1)) {
-		t.Fatal("no deadline")
+	// One value: a second call lies later, by a twentieth of the time that
+	// passed between the two.
+	got := Deadline(t)
+	if !got.After(time.Now()) {
+		t.Fatalf("deadline %v is not ahead", got)
+	}
+	if own, ok := t.Deadline(); ok && !got.Before(own) {
+		t.Fatalf("deadline %v is not before the test's own %v", got, own)
 	}
 }

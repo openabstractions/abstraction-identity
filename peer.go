@@ -79,6 +79,26 @@ type Peer struct {
 	// image is the process-instance record's image file, where a record
 	// holds the peer's process.
 	image recordedImage
+	// namespaces are the peer process's user and mount namespaces, read at
+	// bind under the same proof as its image (Linux).
+	namespaces *ProcessNamespaces
+}
+
+// NamespaceID names one kernel namespace by its device and inode.
+type NamespaceID struct{ Dev, Ino uint64 }
+
+// ProcessNamespaces are a process's user and mount namespaces.
+type ProcessNamespaces struct{ User, Mount NamespaceID }
+
+// Namespaces are the user and mount namespaces the peer's process ran in
+// when it was bound, read while the binding proved that process. ok is
+// false where the bind read none: other systems, and peers bound without a
+// process proof.
+func (p *Peer) Namespaces() (ProcessNamespaces, bool) {
+	if p == nil || p.namespaces == nil {
+		return ProcessNamespaces{}, false
+	}
+	return *p.namespaces, true
 }
 
 // recordedImage reads the image file a process-instance record names.

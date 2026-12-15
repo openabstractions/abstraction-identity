@@ -178,6 +178,16 @@ func SameSubjectProgram(a, b string) bool {
 	return SameNormalizedSubjectProgram(NormalizeSubjectProgram(a), NormalizeSubjectProgram(b))
 }
 
+// SameSubjectProgramKeyed is SameSubjectProgram with each side's ProgramKey
+// read through key, which receives the normalized name.
+func SameSubjectProgramKeyed(a, b string, key func(string) string) bool {
+	if !comparableSubjectProgram(a) || !comparableSubjectProgram(b) {
+		return false
+	}
+	a, b = NormalizeSubjectProgram(a), NormalizeSubjectProgram(b)
+	return SameNormalizedSubjectProgramKeyed(a, b, func() string { return key(a) }, func() string { return key(b) })
+}
+
 // SameNormalizedSubjectProgram compares two subject programs that are already
 // in the spelling NormalizeSubjectProgram gives. Byte-equal names are one
 // program, and a package family is a name and compares only by SamePathName.

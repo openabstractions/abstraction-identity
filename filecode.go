@@ -32,14 +32,23 @@ func VerifyFile(path string, opts *Options) (Code, Proof, error) {
 	return verifyPathFile(path, opts)
 }
 
+// SignerKeys are the keys of the accepted embedded signer. Publisher is
+// P-06's publisher key, the SHA-256 of the leaf's DER subject. Issuer is the
+// issuer key, "authenticode-issuer-dn-sha256:<hex>", the SHA-256 of the
+// leaf's DER issuer name. Both are empty for an untrusted or catalog-signed
+// image and outside a machine root.
+type SignerKeys struct {
+	Publisher, Issuer string
+}
+
 // VerifyFilePublisher uses VerifyFile's held native verification and also copies
 // P-06's opaque publisher key from the accepted embedded signer's DER subject.
 // The key is empty for an untrusted, catalog-signed or unsupported image. Code,
 // Proof, Options and native FFI layouts retain their existing representation.
 func VerifyFilePublisher(path string, opts *Options) (Code, Proof, string, error) {
-	var key string
-	code, proof, err := verifyPathFileCaptured(path, opts, &key)
-	return code, proof, key, err
+	var keys SignerKeys
+	code, proof, err := verifyPathFileCaptured(path, opts, &keys)
+	return code, proof, keys.Publisher, err
 }
 
 // VerifyHeldFile is VerifyFile for a regular file the caller already holds
@@ -60,7 +69,17 @@ func VerifyHeldFile(f *os.File, opts *Options) (Code, Proof, error) {
 // Options and native FFI layouts retain their existing representation. Every
 // other platform returns ErrUnimplemented (ID-E4) and an empty key.
 func VerifyHeldFilePublisher(f *os.File, opts *Options) (Code, Proof, string, error) {
-	var key string
-	code, proof, err := verifyHeldFileCaptured(f, opts, &key)
-	return code, proof, key, err
+	var keys SignerKeys
+	code, proof, err := verifyHeldFileCaptured(f, opts, &keys)
+	return code, proof, keys.Publisher, err
+}
+
+// VerifyHeldFileSigner is VerifyHeldFilePublisher that gives both keys of
+// the same accepted signer as one value, under the same machine-root rule.
+// The keys are a
+// separate output beside Code: a kept Code compares as before.
+func VerifyHeldFileSigner(f *os.File, opts *Options) (Code, Proof, SignerKeys, error) {
+	var keys SignerKeys
+	code, proof, err := verifyHeldFileCaptured(f, opts, &keys)
+	return code, proof, keys, err
 }

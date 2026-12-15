@@ -221,7 +221,6 @@ func waitWaiting(t *testing.T, ctx context.Context, gate CallAdmission, n int) {
 	}
 }
 
-
 // Under steady memory pressure a small call from another caller runs at once,
 // a heavy call waits while another heavy call admitted from the line runs, and
 // the line still moves though the pressure never ends.

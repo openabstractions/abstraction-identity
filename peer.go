@@ -69,6 +69,8 @@ type Peer struct {
 	// particular answer: every place it came out weaker than this platform's
 	// best, and why. It is for humans, for logs and for tests.
 	Notes []string
+	// codeUnchecked records that a code verification started and failed.
+	codeUnchecked bool
 	// evidenceValidUntil bounds reuse of time-sensitive captured evidence.
 	// A zero value means no such expiry was recorded.
 	evidenceValidUntil time.Time
@@ -330,7 +332,12 @@ type Code struct {
 	Country      string
 	SerialNumber string
 	Jurisdiction string
-	Product      string
+	// State and Locality are the same subject's ST and L attributes, read
+	// on the same terms. A maker carries them; a publisher subject does
+	// not.
+	State    string
+	Locality string
+	Product  string
 	// TeamAnchored is true on macOS when the validated signature also
 	// satisfies "anchor apple generic", the leaf certificate's OU is TeamID
 	// and the identifier is Product: the team id was issued by Apple, not
@@ -405,6 +412,10 @@ func (p *Peer) String() string {
 func (p *Peer) note(format string, a ...any) {
 	p.Notes = append(p.Notes, fmt.Sprintf(format, a...))
 }
+
+// CodeUnavailable reports that the peer's code check started and could not
+// be performed, so Code proves nothing about the program either way.
+func (p *Peer) CodeUnavailable() bool { return p != nil && p.codeUnchecked }
 
 // recordCode attaches the platform's verdict about the peer's code: verified
 // code at the rung the transport's binding is worth, a verdict below ProofPID
@@ -600,6 +611,12 @@ type Options struct {
 	// hangs is a permission prompt that gets clicked through.
 	CheckRevocation bool
 
+	// FetchRevocation asks the platform to fetch revocation information
+	// from the network when its cache holds none, which CheckRevocation
+	// never does. It waits on the network: a background check uses it,
+	// never a start or a prompt. It implies CheckRevocation.
+	FetchRevocation bool
+
 	// SkipCodeSignature skips signature verification entirely. On Windows
 	// the first verification for a process costs tens of milliseconds, and
 	// more for a large signed image; later connections from the same live
@@ -630,7 +647,26 @@ func (o *Options) connectedAt() time.Time {
 	return time.Now()
 }
 
-func (o *Options) checkRevocation() bool   { return o != nil && o.CheckRevocation }
+// revocationMode is how a verification reads revocation.
+type revocationMode uint8
+
+const (
+	revokeNone  revocationMode = iota // no revocation check
+	revokeCache                       // revocation from the URL cache only
+	revokeFetch                       // revocation fetched from the network when not cached
+)
+
+func (o *Options) checkRevocation() revocationMode {
+	switch {
+	case o == nil:
+		return revokeNone
+	case o.FetchRevocation:
+		return revokeFetch
+	case o.CheckRevocation:
+		return revokeCache
+	}
+	return revokeNone
+}
 func (o *Options) skipCodeSignature() bool { return o != nil && o.SkipCodeSignature }
 
 func (o *Options) codeRequirement() string {

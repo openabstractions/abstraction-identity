@@ -89,10 +89,25 @@ func statedRequest(capabilities uint32) uint32 {
 
 // RequestCaller names who holds large requests: a verified account and program
 // across all its processes, or a paired key.
-type RequestCaller struct{ kind, account, program string }
+type RequestCaller struct {
+	kind, account, program string
+	// unproven marks a caller whose program could not be proven, named by
+	// its process.
+	unproven bool
+}
 
-// CallerOf is the local caller a peer was verified as. Callers whose program
-// is unproven share one count per account.
+// shared is the account entry all unproven callers of caller's account
+// share, or the zero caller for a proven one.
+func (c RequestCaller) shared() (RequestCaller, bool) {
+	if !c.unproven {
+		return RequestCaller{}, false
+	}
+	return RequestCaller{kind: c.kind, account: c.account, program: "unproven"}, true
+}
+
+// CallerOf is the local caller a peer was verified as. A caller whose program
+// is unproven is its process; all unproven processes of one account also
+// share one account bound, so more processes bring no more room.
 func CallerOf(p *identity.Peer) RequestCaller {
 	c := RequestCaller{kind: "local"}
 	if u, err := p.User.AtLeast(identity.ProofPID); err == nil {
@@ -106,7 +121,22 @@ func CallerOf(p *identity.Peer) RequestCaller {
 			c.program = fileid.PathNameKey(path)
 		}
 	}
+	if c.program == "" {
+		proc, err := p.Process.AtLeast(identity.ProofPID)
+		c.program = unprovenProgram(proc, err)
+		c.unproven = c.program != ""
+	}
 	return c
+}
+
+// unprovenProgram names a caller whose program is unproven by its process:
+// the pid and the process's start time. A process OA could not open names
+// nothing, and such callers share one count per account.
+func unprovenProgram(proc identity.Process, err error) string {
+	if err != nil || proc.StartTime.IsZero() {
+		return ""
+	}
+	return "process:" + strconv.Itoa(proc.PID) + ":" + strconv.FormatInt(proc.StartTime.UnixNano(), 10)
 }
 
 // PairedCaller is the remote caller that authenticated with a paired key.
@@ -119,6 +149,73 @@ type RequestTable struct {
 	mu             sync.Mutex
 	held           int64
 	callers        map[RequestCaller]int64
+	// reclaimers free kept bytes a request needs (Keep).
+	reclaimers map[*reclaimer]struct{}
+}
+
+// Shortage says which counts refuse a request or a Keep now.
+type Shortage struct {
+	Own     bool // the caller's own share (its process, for an unproven caller)
+	Account bool // the shared share of an unproven caller's account
+	Total   bool // the table's total
+}
+
+// Need is what a reclaimer frees room for: the caller, and for a Keep the
+// bytes it asks to keep, zero for a request.
+type Need struct {
+	Caller RequestCaller
+	Keep   int64 // the bytes a Keep asks to keep, zero for a request
+}
+
+// reclaimer is one AddReclaimer registration.
+type reclaimer struct {
+	reclaim func(need Need, short func() Shortage)
+}
+
+// AddReclaimer has the table call reclaim while a request or a Keep is
+// short: reclaim frees bytes its owner keeps until short reports nothing
+// short, or nothing it keeps would make room. Kept bytes never hold a request
+// up. reclaim runs without the table's lock and may release kept bytes.
+// remove ends the registration.
+func (t *RequestTable) AddReclaimer(reclaim func(need Need, short func() Shortage)) (remove func()) {
+	r := &reclaimer{reclaim: reclaim}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.reclaimers == nil {
+		t.reclaimers = map[*reclaimer]struct{}{}
+	}
+	t.reclaimers[r] = struct{}{}
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.reclaimers, r)
+	}
+}
+
+// Keep counts n bytes that caller keeps between calls, to the byte. They
+// count as requests do, against the caller's share, its unproven account's
+// and the table's total. A Keep that is short runs the reclaimers as a
+// request does. Keep pairs with Take and returns the same release.
+func (t *RequestTable) Keep(caller RequestCaller, n int64) (release func(), err error) {
+	if n <= 0 {
+		return func() {}, nil
+	}
+	return t.claim(caller, n, true)
+}
+
+// shortage reports what refuses n more bytes of caller now.
+func (t *RequestTable) shortage(caller RequestCaller, n int64) func() Shortage {
+	return func() Shortage {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return Shortage{Own: n > t.perCaller-t.callers[caller], Account: !unprovenBytes.fits(caller, n), Total: n > t.all-t.held}
+	}
+}
+
+// UnprovenAccount is the account share that an unproven caller's bytes also
+// count in.
+func (c RequestCaller) UnprovenAccount() (account RequestCaller, ok bool) {
+	return c.shared()
 }
 
 // NewRequestTable constructs a table with the contract's bounds.
@@ -141,12 +238,44 @@ func (t *RequestTable) Take(caller RequestCaller, n int64) (release func(), err 
 }
 
 func (t *RequestTable) take(caller RequestCaller, n int64) (release func(), err error) {
+	return t.claim(caller, n, false)
+}
+
+// claim counts n bytes of caller, a Keep's when keep, and runs the
+// reclaimers once when they do not fit.
+func (t *RequestTable) claim(caller RequestCaller, n int64, keep bool) (release func(), err error) {
+	release, err = t.grant(caller, n)
+	if !errors.Is(err, ErrRequestBusy) {
+		return release, err
+	}
+	t.mu.Lock()
+	reclaimers := make([]*reclaimer, 0, len(t.reclaimers))
+	for r := range t.reclaimers {
+		reclaimers = append(reclaimers, r)
+	}
+	t.mu.Unlock()
+	if len(reclaimers) == 0 {
+		return nil, err
+	}
+	need := Need{Caller: caller}
+	if keep {
+		need.Keep = n
+	}
+	short := t.shortage(caller, n)
+	for _, r := range reclaimers {
+		r.reclaim(need, short)
+	}
+	return t.grant(caller, n)
+}
+
+// grant counts n bytes of caller when they fit now.
+func (t *RequestTable) grant(caller RequestCaller, n int64) (release func(), err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if n > t.perCaller {
 		return nil, ErrFrameTooLarge
 	}
-	if n > t.all-t.held || n > t.perCaller-t.callers[caller] {
+	if n > t.all-t.held || n > t.perCaller-t.callers[caller] || !unprovenBytes.take(caller, n) {
 		return nil, ErrRequestBusy
 	}
 	t.held += n
@@ -160,6 +289,7 @@ func (t *RequestTable) take(caller RequestCaller, n int64) (release func(), err 
 			if t.callers[caller] -= n; t.callers[caller] == 0 {
 				delete(t.callers, caller)
 			}
+			unprovenBytes.give(caller, n)
 		})
 	}, nil
 }
@@ -212,9 +342,29 @@ func sendRequestRefusal(c Conn, n uint32, reason error) error {
 	if _, err := w.Write(b[:]); err != nil {
 		return err
 	}
-	if _, err := io.CopyN(io.Discard, c, int64(n)); err != nil {
-		return err
+	// Each read of the discard and of the close runs under the idle clock.
+	idle := func() {}
+	if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
+		idle = func() {
+			//unchecked: a connection that cannot take a deadline fails its read instead
+			d.SetReadDeadline(time.Now().Add(IOIdle()))
+		}
 	}
+	var step [32 << 10]byte
+	for left := int64(n); left > 0; {
+		idle()
+		got, err := c.Read(step[:min(left, int64(len(step)))])
+		left -= int64(got)
+		if err != nil {
+			if errors.Is(err, io.EOF) && left > 0 {
+				err = io.ErrUnexpectedEOF
+			}
+			if left > 0 {
+				return err
+			}
+		}
+	}
+	idle()
 	return waitFrameEOF(c)
 }
 
@@ -393,3 +543,73 @@ func (g *readingGate) enter(ctx context.Context, caller RequestCaller) (leave fu
 		})
 	}, nil
 }
+
+// unprovenAccounts is the bound all unproven callers of one account share,
+// across every table and held call of this process: one verified caller's
+// worth.
+type unprovenAccounts struct {
+	perAccount int64
+	mu         sync.Mutex
+	held       map[RequestCaller]int64
+	// freed is closed and replaced whenever bytes are given back.
+	freed chan struct{}
+}
+
+func newUnprovenAccounts(perAccount int64) *unprovenAccounts {
+	return &unprovenAccounts{perAccount: perAccount, held: map[RequestCaller]int64{}, freed: make(chan struct{})}
+}
+
+var unprovenBytes = newUnprovenAccounts(callerRequestBytes)
+
+// freedNow is the channel the next give closes.
+func (u *unprovenAccounts) freedNow() <-chan struct{} {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.freed
+}
+
+// take counts n bytes of caller against its account's unproven bound and
+// reports whether they fit. A proven caller always fits and counts nothing.
+func (u *unprovenAccounts) take(caller RequestCaller, n int64) bool {
+	shared, unproven := caller.shared()
+	if !unproven {
+		return true
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.held[shared]+n > u.perAccount {
+		return false
+	}
+	u.held[shared] += n
+	return true
+}
+
+// fits reports whether n more bytes of caller fit its unproven account.
+func (u *unprovenAccounts) fits(caller RequestCaller, n int64) bool {
+	shared, unproven := caller.shared()
+	if !unproven {
+		return true
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.held[shared]+n <= u.perAccount
+}
+
+// give ends a take of n bytes.
+func (u *unprovenAccounts) give(caller RequestCaller, n int64) {
+	shared, unproven := caller.shared()
+	if !unproven {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.held[shared] -= n; u.held[shared] <= 0 {
+		delete(u.held, shared)
+	}
+	close(u.freed)
+	u.freed = make(chan struct{})
+}
+
+// CallerShareBytes is the caller's share: the most one caller's large
+// requests may hold together.
+func (t *RequestTable) CallerShareBytes() int64 { return t.perCaller }

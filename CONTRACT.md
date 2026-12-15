@@ -600,6 +600,35 @@ kept, and at most 256 are held. Asserted by
 `TestSignedPeerIsVerifiedOncePerProcess`,
 `TestCodeVerdictIsReusedOnlyForTheSameInstanceAndPath` and
 `TestCodeVerdictRefreshAheadKeepsOriginalBindingDeadline`.
+A valid check, a trusted Code without error, is also kept in the
+runtime's memory by the image file's volume, file ID and change-journal
+number, image path, `CheckRevocation`, development trust list and Developer
+Mode, with the whole Code, Proof and original verification time. A later
+process started from that unchanged file takes it while it answers, until
+thirty seconds before the five-minute ceiling from that time; a capture after
+that verifies afresh, and a failed or not-valid verification removes it. A
+not-valid check is never kept by file. Asserted by
+`TestValidVerdictIsKeptPerFileAndChangeNumber`,
+`TestNotValidVerdictIsNotKeptPerFile`,
+`TestKeptVerdictRefreshFailureRemovesIt` and
+`TestKeptVerdictEndsAtItsLifetime`.
+A process instance's image digest is the SHA-256 and size of the file the
+process was started from, read by that file's identity, and the instance
+keeps it for its life. On Windows a digest is also kept in the runtime's
+memory by the file's volume, file ID and change-journal number, and a later
+process started from the same unchanged file takes it without hashing again.
+The file is opened for this without write sharing; a file someone holds for
+writing, a file on a volume without a change journal, or a change number that
+moved during the hash keeps nothing. Every data or attribute change gives a
+file a new change number, and a file put at the path has another file ID: a
+running process keeps its own digest after its file is renamed, replaced or
+updated, and a process of the new file gets the new file's. Deleting and
+recreating a volume's change journal, which needs an administrator, can
+repeat a change number; an administrator is outside this boundary. Asserted
+by `TestImageFingerprintIsKeptPerFileAndChangeNumber`,
+`TestImageFingerprintFollowsChangedBytesBehindSameSizeAndTimes`,
+`TestImageFingerprintIsNotTakenWhileTheFileIsHeldForWriting` and
+`TestImageFingerprintOfARunningProcessOutlivesItsFile`.
 The shared IPC session binding retires by the original verdict's five-minute
 deadline, including when Bind reused a verdict from an earlier connection.
 Later requests establish a new binding and receive a current verdict.

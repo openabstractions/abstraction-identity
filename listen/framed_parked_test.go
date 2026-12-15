@@ -1,9 +1,14 @@
 package listen
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,6 +244,41 @@ func TestFramedParkedEndInterruptsStalledWrite(t *testing.T) {
 				// Let the test fixture release the writer even on a regression.
 				wire.Conn.Close()
 				t.Fatalf("parked ending did not interrupt the stalled writer (direct close=%v)", closeCall)
+			}
+		})
+	}
+}
+
+// A parked call ends with its park: the handler of a long park that answers
+// in time is not reported as returning after its call ended, and one that
+// returns long after the park ended is.
+func TestFramedParkedOverrunCountsFromThePark(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			defer log.SetOutput(os.Stderr)
+			k, _, client, _ := parkedFixture(t, t.Context())
+			k.Frame = []byte(`{"version":1,"service":"abstraction.test/park@1","method":"Observe"}`)
+			k.watchOverrun()
+			parked, endPark := context.WithCancel(t.Context())
+			defer endPark()
+			if err := k.promoteParked(parked, time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			go io.Copy(io.Discard, client)
+			// The park outlasts the read window many times over: ten
+			// windows of the bubble's fake clock, no real time.
+			parkSpan := 10 * IOIdle()
+			time.Sleep(parkSpan)
+			if late {
+				endPark()
+				synctest.Wait()
+				time.Sleep(parkSpan)
+			}
+			k.Close()
+			if reported := strings.Contains(logged.String(), "abstraction.test/park@1.Observe"); reported != late {
+				t.Fatalf("late=%v: log %q", late, logged.String())
 			}
 		})
 	}

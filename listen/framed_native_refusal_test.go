@@ -91,7 +91,7 @@ func TestFramedNativeEarlyRefusal(t *testing.T) {
 				witness := &refusalReadWitness{closed: make(chan struct{})}
 				listener = &refusalWitnessListener{Listener: listener, witness: witness}
 				if route.sessions {
-					listener = Sessions(listener, SessionOptions{})
+					listener = Sessions(listener, SessionOptions{PlainFrames: true})
 				}
 				defer listener.Close()
 

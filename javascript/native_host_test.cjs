@@ -2,6 +2,7 @@
 // Run with a selected existing Node host: host native_host_test.cjs ADDON ROOT.
 // ROOT contains own-identity/sentinel.txt and an existing other-identity folder.
 // This checks actual exported native identity; it makes no OA/runtime calls.
+require('./test/runtime-isolation.mjs');
 const path = require('node:path');
 const report = {pid: process.pid, ppid: process.ppid, execPath: process.execPath,
   versions: process.versions, phase: 'entry'};

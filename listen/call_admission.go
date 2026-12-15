@@ -2,7 +2,6 @@ package listen
 
 import (
 	"context"
-	"errors"
 	"io"
 	"reflect"
 	"runtime"
@@ -61,6 +60,9 @@ type Place struct {
 	// pressed marks a call admitted from the line under pressure that was
 	// not small.
 	pressed bool
+	// away marks a wait holding no place, whose bytes the line does not
+	// count.
+	away bool
 }
 
 // TakePlace is Take returning the place itself. The caller defers Release
@@ -86,7 +88,7 @@ func (a CallAdmission) TakePlace(connection io.Closer) (*Place, bool) {
 // held. A freed place goes to the waiting caller holding the fewest call bytes
 // in this admission, and each caller's requests go in arrival order.
 type placeLine struct {
-	mu      sync.Mutex
+	mu sync.Mutex
 	// pressed counts running calls admitted from the line under pressure
 	// that were not small.
 	pressed int
@@ -99,7 +101,13 @@ type placeWaiter struct {
 	p       *Place
 	seq     uint64
 	granted chan struct{}
+	// round marks a waiter that was in the line when the current round
+	// began; only such waiters are granted until the round is done.
+	round bool
 }
+
+// heavy reports whether w waits under pressure.
+func (w *placeWaiter) heavy() bool { return w.p.size > int64(DefaultMaxFrame) }
 
 var admissionLines sync.Map // CallAdmission -> *placeLine
 
@@ -108,16 +116,32 @@ func (a CallAdmission) line() *placeLine {
 	return l.(*placeLine)
 }
 
-// grantLocked gives free places to waiters, fairest first. Under memory
+// grantLocked gives free places to waiters, fairest first among the waiters
+// of the current round. A round holds every waiter in the line when it
+// begins, and a new one begins once all of them are granted or gone, so a
+// later arrival goes behind them all. Under memory
 // pressure a small call still runs at once, a heavier one waits, and the
 // fairest waiter runs whenever no call admitted from the line under pressure
 // is running, so the line never stands still. The caller holds l.mu.
 func (l *placeLine) grantLocked(a CallAdmission) {
 	for len(l.waiting) > 0 {
 		pressure := memoryPressure.Load()
+		if len(a) == cap(a) || pressure && l.pressed > 0 && l.onlyHeavy() {
+			// Nothing can be granted now; the round forms when a place can.
+			return
+		}
+		inRound := false
+		for _, w := range l.waiting {
+			inRound = inRound || w.round
+		}
+		if !inRound {
+			for _, w := range l.waiting {
+				w.round = true
+			}
+		}
 		best := -1
 		for i, w := range l.waiting {
-			if pressure && w.p.size > int64(DefaultMaxFrame) && l.pressed > 0 {
+			if !w.round || pressure && w.heavy() && l.pressed > 0 {
 				continue
 			}
 			if best < 0 || l.fairer(w, l.waiting[best]) {
@@ -136,13 +160,23 @@ func (l *placeLine) grantLocked(a CallAdmission) {
 		l.waiting = append(l.waiting[:best], l.waiting[best+1:]...)
 		w.p.mu.Lock()
 		w.p.held = true
-		if pressure && w.p.size > int64(DefaultMaxFrame) {
+		if pressure && w.heavy() {
 			w.p.pressed = true
 			l.pressed++
 		}
 		w.p.mu.Unlock()
 		close(w.granted)
 	}
+}
+
+// onlyHeavy reports whether every waiter is heavy. The caller holds l.mu.
+func (l *placeLine) onlyHeavy() bool {
+	for _, w := range l.waiting {
+		if !w.heavy() {
+			return false
+		}
+	}
+	return true
 }
 
 // fairer reports whether w goes before x: its caller holds fewer call bytes,
@@ -228,7 +262,7 @@ func (p *Place) Release() {
 		<-p.a
 		p.held = false
 	}
-	if !p.done && p.size != 0 {
+	if !p.done && !p.away && p.size != 0 {
 		if l.bytes[p.caller] -= p.size; l.bytes[p.caller] <= 0 {
 			delete(l.bytes, p.caller)
 		}
@@ -243,42 +277,6 @@ func (p *Place) Release() {
 // CallerShare is how many requests one caller may have being read at once.
 func CallerShare() int { return runtime.GOMAXPROCS(0) }
 
-// ErrWaitShare is the refusal of a wait whose caller already has
-// CallerShare waits without a place in the same admission, on a system that
-// reports no memory pressure to bound them.
-var ErrWaitShare = errors.New("listen: this caller already has its share of waiting calls")
-
-// waitShares counts each caller's waits without a place, per admission.
-type waitShares struct {
-	mu sync.Mutex
-	n  map[RequestCaller]int
-}
-
-var admissionWaits sync.Map // CallAdmission -> *waitShares
-
-func (a CallAdmission) waits() *waitShares {
-	w, _ := admissionWaits.LoadOrStore(a, &waitShares{n: map[RequestCaller]int{}})
-	return w.(*waitShares)
-}
-
-func (w *waitShares) take(caller RequestCaller) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.n[caller] >= CallerShare() {
-		return false
-	}
-	w.n[caller]++
-	return true
-}
-
-func (w *waitShares) give(caller RequestCaller) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.n[caller]--; w.n[caller] <= 0 {
-		delete(w.n, caller)
-	}
-}
-
 type placeKey struct{}
 
 // WithPlace gives a handler's context its place.
@@ -288,49 +286,93 @@ func WithPlace(ctx context.Context, p *Place) context.Context {
 
 // WaitWithoutPlace runs wait, a wait that holds nothing a handler needs a
 // place for, with the handler's place given back. It takes the place again
-// before it returns; if ctx ends first it returns ctx's error and wait's
-// result is dropped. A context without a place runs wait as it is.
+// through the line before it returns; if ctx ends first it returns ctx's
+// error and wait's result is dropped. A context without a place runs wait as
+// it is.
 func WaitWithoutPlace(ctx context.Context, wait func() error) error {
 	p, _ := ctx.Value(placeKey{}).(*Place)
 	if p == nil {
 		return wait()
 	}
 	p.mu.Lock()
-	if !p.held || p.done {
+	if !p.held {
 		p.mu.Unlock()
 		return wait()
 	}
-	if !pressureReported() {
-		shares, caller := p.a.waits(), p.caller
-		if !shares.take(caller) {
-			p.mu.Unlock()
-			return ErrWaitShare
-		}
-		defer shares.give(caller)
-	}
-	<-p.a
-	p.held = false
 	p.mu.Unlock()
 	l := p.a.line()
 	l.mu.Lock()
+	p.mu.Lock()
+	p.leaveLocked(l)
+	p.mu.Unlock()
 	l.grantLocked(p.a)
 	l.mu.Unlock()
 	err := wait()
-	select {
-	case p.a <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	// A woken wait may have taken its place back already (Placed).
+	p.mu.Lock()
+	held := p.held
+	p.mu.Unlock()
+	if held {
+		return err
 	}
+	if lineErr := l.queue(ctx, p); lineErr != nil {
+		return lineErr
+	}
+	return err
+}
+
+// leaveLocked gives a running call's place back for a wait: it stops counting
+// as a heavy call admitted under pressure. The caller holds l.mu and p.mu.
+func (p *Place) leaveLocked(l *placeLine) {
+	if p.pressed {
+		p.pressed = false
+		l.pressed--
+	}
+	if p.held {
+		<-p.a
+		p.held = false
+	}
+	// A wait holding no place counts in neither places nor the line.
+	if !p.done && !p.away && p.size != 0 {
+		if l.bytes[p.caller] -= p.size; l.bytes[p.caller] <= 0 {
+			delete(l.bytes, p.caller)
+		}
+		p.away = true
+	}
+}
+
+// queue takes p's place again through the line. It returns ctx's error if ctx ends first, or
+// context.Canceled for a place already released.
+func (l *placeLine) queue(ctx context.Context, p *Place) error {
+	l.mu.Lock()
 	p.mu.Lock()
 	if p.done {
-		<-p.a
 		p.mu.Unlock()
-		l.mu.Lock()
-		l.grantLocked(p.a)
 		l.mu.Unlock()
-		return ctx.Err()
+		return context.Canceled
 	}
-	p.held = true
+	if p.away {
+		l.bytes[p.caller] += p.size
+		p.away = false
+	}
 	p.mu.Unlock()
-	return err
+	l.seq++
+	w := &placeWaiter{p: p, seq: l.seq, granted: make(chan struct{})}
+	l.waiting = append(l.waiting, w)
+	l.grantLocked(p.a)
+	l.mu.Unlock()
+	select {
+	case <-w.granted:
+		return nil
+	case <-ctx.Done():
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, x := range l.waiting {
+		if x == w {
+			l.waiting = append(l.waiting[:i], l.waiting[i+1:]...)
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
 }

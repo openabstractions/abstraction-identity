@@ -19,7 +19,28 @@ import (
 //
 // floor is the least time the step needs on a busy machine; fallback bounds
 // a step whose caller set no deadline.
+//
+// The step carries its outermost caller's context for Caller.
 func Within(ctx context.Context, floor, fallback time.Duration) (context.Context, context.CancelFunc) {
+	step, cancel := within(ctx, floor, fallback)
+	return context.WithValue(step, callerKey{}, Caller(ctx)), cancel
+}
+
+type callerKey struct{}
+
+// Caller is the context of the outermost caller a Within step was made for:
+// its deadline and cancellation are the caller's own time. A context no
+// Within step made is its own caller. Work the caller waits for that is
+// not one step, such as OpenAbstractions saving its own record, ends with
+// the caller instead of with the step.
+func Caller(ctx context.Context) context.Context {
+	if caller, ok := ctx.Value(callerKey{}).(context.Context); ok {
+		return caller
+	}
+	return ctx
+}
+
+func within(ctx context.Context, floor, fallback time.Duration) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return context.WithTimeout(ctx, fallback)

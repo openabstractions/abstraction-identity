@@ -47,12 +47,15 @@ type codeVerdictKey struct {
 	pid        uint32
 	started    int64
 	image      string
-	revocation bool
+	revocation revocationMode
 	// devTrust is the development trust list generation the verdict was
 	// reached under; a changed list decides afresh.
 	devTrust uint64
 	// developerMode is the Developer Mode switch the verdict was reached under.
 	developerMode bool
+	// revoked is the revoked-signer generation the verdict was reached
+	// under; a newly revoked signer decides afresh.
+	revoked uint64
 }
 
 type codeVerdict struct {
@@ -136,8 +139,11 @@ func verifyProcessImage(proc windows.Handle, pid uint32, started time.Time, imag
 // image is the process-instance record's handle to the file the instance
 // was first captured running, and the verification reads that file.
 func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, imagePath string, image windows.Handle, account string, opts *Options) (code Code, verdict Proof, at time.Time, err error) {
+	if err := identityTestCodeCheckFailure(imagePath); err != nil {
+		return Code{}, ProofNone, time.Time{}, err
+	}
 	_, devTrust := DevTrustKeys()
-	key := codeVerdictKey{pid: pid, started: started.UnixNano(), image: imagePath, revocation: opts.checkRevocation(), devTrust: devTrust, developerMode: developerMode()}
+	key := codeVerdictKey{pid: pid, started: started.UnixNano(), image: imagePath, revocation: opts.checkRevocation(), devTrust: devTrust, developerMode: developerMode(), revoked: revokedGeneration()}
 	codeVerdicts.Lock()
 	if entry, ok := codeVerdicts.entries[key]; ok {
 		now := codeVerdictNow()
@@ -146,6 +152,17 @@ func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, im
 			return entry.code, entry.verdict, entry.at, nil
 		}
 		dropVerdict(key, entry)
+	}
+	var fk fileVerdictKey
+	fileKeyed := false
+	if image != 0 {
+		codeVerdicts.Unlock()
+		if fk, fileKeyed = fileVerdictKeyOf(image, key); fileKeyed {
+			if code, verdict, at, ok := takeFileVerdict(fk); ok {
+				return code, verdict, at, nil
+			}
+		}
+		codeVerdicts.Lock()
 	}
 	if working := codeVerdicts.working[key]; working != nil {
 		codeVerdicts.Unlock()
@@ -177,6 +194,11 @@ func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, im
 	if err == nil {
 		at = codeVerdictNow()
 		keepVerdict(key, proc, code, verdict, at)
+		if fileKeyed {
+			keepFileVerdict(fk, image, key, code, verdict, at)
+		}
+	} else if fileKeyed {
+		dropFileVerdict(fk)
 	}
 	completed = true
 	return code, verdict, at, err

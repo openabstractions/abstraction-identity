@@ -3,6 +3,7 @@
 // work (B4a's storage Commit ended at the old 5 s default), and ends only at the
 // caller's cancellation or the connection's close. Connecting to an endpoint
 // that does not exist still fails at once. Runs where the native addon is built.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {mkdtempSync, rmSync} from 'node:fs';

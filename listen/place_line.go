@@ -16,8 +16,8 @@ import (
 func (k *FramedCall) waitForPlace(parent context.Context, c Conn, caller RequestCaller, frame []byte) error {
 	waiting := func() (context.Context, context.CancelFunc) {
 		ctx, cancel := context.WithCancel(k.ctx)
-		if ms, ok := frameTimeoutMs(frame); ok {
-			ctx, cancel = context.WithTimeout(k.ctx, time.Duration(ms)*time.Millisecond)
+		if k.hasTimeout {
+			ctx, cancel = context.WithTimeout(k.ctx, time.Duration(k.timeoutMs)*time.Millisecond)
 		}
 		return ctx, watchCallerClose(c, cancel)
 	}
@@ -26,6 +26,9 @@ func (k *FramedCall) waitForPlace(parent context.Context, c Conn, caller Request
 	k.mu.Lock()
 	armed := k.stop != nil && k.stop()
 	k.mu.Unlock()
+	if v, ok := pendingAdmissions.Load(c); ok {
+		k.place = v.(*Place)
+	}
 	err := claimPlace(waiting, c, caller, int64(len(frame)))
 	if armed && err == nil {
 		k.mu.Lock()
@@ -55,18 +58,7 @@ func frameTimeoutMs(frame []byte) (int64, bool) {
 
 // writeStopping answers frame's call unavailable with detail stopping.
 func writeStopping(c Conn, frame []byte) error {
-	service, method := frameServiceMethod(frame)
-	type serviceError struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	reply, err := json.Marshal(struct {
-		Version int32        `json:"version"`
-		Service string       `json:"service"`
-		Method  string       `json:"method"`
-		Ok      bool         `json:"ok"`
-		Payload serviceError `json:"payload"`
-	}{1, service, method, false, serviceError{"unavailable", "stopping"}})
+	reply, err := stoppingReply(frame)
 	if err != nil {
 		return err
 	}
@@ -76,6 +68,23 @@ func writeStopping(c Conn, frame []byte) error {
 		}
 	}
 	return writeFrame(c, reply, uint32(len(reply)))
+}
+
+// stoppingReply is the answer unavailable, detail stopping, to frame's
+// method: the request was never dispatched and may be sent again.
+func stoppingReply(frame []byte) ([]byte, error) {
+	service, method := frameServiceMethod(frame)
+	type serviceError struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	return json.Marshal(struct {
+		Version int32        `json:"version"`
+		Service string       `json:"service"`
+		Method  string       `json:"method"`
+		Ok      bool         `json:"ok"`
+		Payload serviceError `json:"payload"`
+	}{1, service, method, false, serviceError{"unavailable", "stopping"}})
 }
 
 // watchCallerClose ends a wait in the line when the caller of a single
@@ -109,4 +118,14 @@ func watchCallerClose(c Conn, cancel context.CancelFunc) context.CancelFunc {
 		d.SetDeadline(time.Time{})
 		cancel()
 	}
+}
+
+// newConnection reports a single exchange on a connection of its own, as
+// opposed to a call on a session or channel.
+func newConnection(c Conn) bool {
+	switch c.(type) {
+	case *sessionCall, *channelCall, messageReceiver:
+		return false
+	}
+	return true
 }

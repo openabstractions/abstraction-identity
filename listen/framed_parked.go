@@ -89,6 +89,7 @@ func (k *FramedCall) promoteParked(lifetime context.Context, replyBy time.Time) 
 	ctx, cancel := context.WithCancel(lifetime)
 	k.ctx, k.cancel, k.park = ctx, cancel, park
 	k.stop = context.AfterFunc(ctx, func() { k.abort(park) })
+	k.watchParkedOverrun(ctx, replyBy)
 	oldStop()
 	oldCancel()
 	go func() {

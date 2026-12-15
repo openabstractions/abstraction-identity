@@ -24,3 +24,8 @@ func installFolder() string {
 	}
 	return fn()
 }
+
+// InstallFolder names OA's per-machine install folder, "" when none is
+// registered. Containment in it is checked by file identity
+// (InstallFolderImage); this name only locates files there.
+func InstallFolder() string { return installFolder() }

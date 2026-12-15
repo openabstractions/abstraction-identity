@@ -108,7 +108,7 @@ func TestServerDeadlineFromTimeoutNeverPrecedesTheCallers(t *testing.T) {
 // A server that answers the hello without the capability is sent the frame
 // as the caller built it.
 func TestHelloWithoutTheCapabilitySendsThePlainFrame(t *testing.T) {
-	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
+	s := serveSessions(t, SessionOptions{PlainFrames: true}, framingNeed, echo)
 	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 2; i++ {
 		reply, err := client.ExchangeFrameTimed([]byte("plain"), timedProbe)
@@ -329,5 +329,41 @@ func TestADeclinedHelloCarriesRemainingTimeInOnePlainExchange(t *testing.T) {
 	}
 	if err := <-held; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Every listener answers the timeout capability unless it marks its frames
+// plain: a caller's 20 s limit reaches the handler, and a plain listener's
+// caller sends none.
+func TestEveryListenerCarriesTheCallersLimit(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		opts  SessionOptions
+		carry bool
+	}{
+		{"default", SessionOptions{}, true},
+		{"bounded", SessionOptions{MaxSessions: 32}, true},
+		{"explicit", SessionOptions{Capabilities: CapabilityTimeout}, true},
+		{"plain", SessionOptions{PlainFrames: true}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := serveSessions(t, c.opts, framingNeed, echo)
+			client := FrameClient{Endpoint: s.endpoint, Sessions: true, noChannel: true}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second) // product wait: the caller's limit the frame carries
+			defer cancel()
+			reply, err := client.ExchangeFrameTimedContext(ctx, []byte("plain"), timedProbe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !c.carry {
+				if string(reply) != "plain" {
+					t.Fatalf("a plain listener's caller sent %q", reply)
+				}
+				return
+			}
+			if ms := remainingSent(t, reply); ms <= 19000 || ms > 20000 {
+				t.Fatalf("the handler saw %d ms of the caller's 20 s", ms)
+			}
+		})
 	}
 }

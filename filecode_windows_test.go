@@ -213,7 +213,7 @@ func recordTrust(t *testing.T, catalogAnswer error) *[]trustCall {
 	t.Helper()
 	calls := &[]trustCall{}
 	previous := winTrustCall
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		c := trustCall{choice: choice}
 		switch choice {
 		case windows.WTD_CHOICE_FILE:

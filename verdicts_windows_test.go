@@ -48,6 +48,9 @@ func countVerifications(t *testing.T, stub func(windows.Handle, string, *Options
 }
 
 func clearVerdicts() {
+	fileVerdicts.Lock()
+	fileVerdicts.entries = map[fileVerdictKey]*fileVerdict{}
+	fileVerdicts.Unlock()
 	codeVerdicts.Lock()
 	defer codeVerdicts.Unlock()
 	for k, e := range codeVerdicts.entries {

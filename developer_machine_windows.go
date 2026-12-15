@@ -38,6 +38,16 @@ func DeveloperMachine(file windows.Handle) error {
 	if !developerMode() {
 		return ErrDeveloperModeOff
 	}
+	return InstallFolderImage(file)
+}
+
+// InstallFolderImage reports nil when the held image at file lies inside OA's
+// per-machine install folder, by the final path read from the handle and that
+// path's file identity, and that file and every folder above it are owned and
+// changed only by SYSTEM, Administrators and TrustedInstaller. It is
+// DeveloperMachine without the Developer Mode switch: the check a declaring
+// image passes before an unsigned runtime trusts its declaration.
+func InstallFolderImage(file windows.Handle) error {
 	path, err := handlePath(file)
 	if err != nil {
 		return err

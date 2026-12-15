@@ -29,8 +29,8 @@ func TestAcceptedPublisherKeySharesHeldVerificationAndClearsOnRefusal(t *testing
 	t.Cleanup(func() { winTrustCall = previous })
 	key := "authenticode-dn-sha256:" + strings.Repeat("a", 64)
 	var refused bool
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
-		if choice != windows.WTD_CHOICE_FILE || !revocation || (*windows.WinTrustFileInfo)(subject).File == 0 {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
+		if choice != windows.WTD_CHOICE_FILE || revocation == revokeNone || (*windows.WinTrustFileInfo)(subject).File == 0 {
 			t.Fatal("publisher evidence used another verification boundary")
 		}
 		if writable, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {

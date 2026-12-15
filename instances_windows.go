@@ -9,7 +9,10 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"unsafe"
+
+	"github.com/openabstractions/abstraction-identity/fileid"
 
 	"golang.org/x/sys/windows"
 )
@@ -55,32 +58,100 @@ func (e *instance) fileKey() (string, bool) {
 }
 
 // digest is the SHA-256 and size of the recorded image file, read once by
-// file identity.
+// file identity. Processes started from one file share its fingerprint while
+// the file keeps its change number (imageDigests).
 func (e *instance) digest() (string, int64, bool) {
 	e.hashed.Lock()
 	defer e.hashed.Unlock()
 	if e.sum != "" {
 		return e.sum, e.size, true
 	}
-	h := openRecordedImage(e.volume, e.file)
+	// An open that lets no one write finds a file no one holds for writing,
+	// a writable mapping included, and keeps that so while it is held. Only
+	// such a file's fingerprint is looked up or kept.
+	h := openRecordedImageShared(e.volume, e.file, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE)
+	unwritten := h != 0
+	if !unwritten {
+		h = openRecordedImage(e.volume, e.file)
+	}
 	if h == 0 {
 		return "", 0, false
 	}
 	// The file owns the handle from here and closes it.
 	f := os.NewFile(uintptr(h), e.path)
 	defer f.Close()
+	var stamp imageStamp
+	if unwritten {
+		if usn, err := fileid.FileUSN(h); err == nil {
+			stamp = imageStamp{file: e.file, usn: usn}
+			if kept, ok := imageDigests.get(stamp); ok {
+				e.sum, e.size = kept.sum, kept.size
+				return e.sum, e.size, true
+			}
+		}
+	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 		return "", 0, false
 	}
+	imageHashes.Add(1)
 	sum := sha256.New()
 	n, err := io.Copy(sum, io.NewSectionReader(f, 0, info.Size()))
 	if err != nil || n != info.Size() {
 		return "", 0, false
 	}
 	e.sum, e.size = hex.EncodeToString(sum.Sum(nil)), n
+	if stamp.usn != 0 {
+		if usn, err := fileid.FileUSN(h); err == nil && usn == stamp.usn {
+			imageDigests.put(stamp, imageSum{sum: e.sum, size: e.size})
+		}
+	}
 	return e.sum, e.size, true
 }
+
+// imageStamp names one content of one image file: its volume serial number,
+// 128-bit file ID and the change number the volume's journal gave it. NTFS
+// and ReFS give a file a new change number on every data or attribute change,
+// a rename and a write that puts its times back included, and no caller can
+// set it. A file put at the program's path is another file with another ID.
+type imageStamp struct {
+	file fileIDInfo
+	usn  uint64
+}
+
+type imageSum struct {
+	sum  string
+	size int64
+}
+
+// imageDigests keeps image fingerprints by imageStamp in this process's
+// memory only, at most instanceLimit, and starts empty when full. A volume
+// without a change journal, or a file someone holds for writing, keeps none.
+var imageDigests imageDigestTable
+
+type imageDigestTable struct {
+	mu   sync.Mutex
+	seen map[imageStamp]imageSum
+}
+
+func (t *imageDigestTable) get(stamp imageStamp) (imageSum, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v, ok := t.seen[stamp]
+	return v, ok
+}
+
+func (t *imageDigestTable) put(stamp imageStamp, v imageSum) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.seen == nil || len(t.seen) >= instanceLimit {
+		t.seen = map[imageStamp]imageSum{}
+	}
+	t.seen[stamp] = v
+}
+
+// imageHashes counts image files hashed; tests read it.
+var imageHashes atomic.Int64
 
 // fileIDInfo is FILE_ID_INFO: the volume serial number and the 128-bit file
 // ID.
@@ -154,6 +225,11 @@ func firstImage(proc windows.Handle, pid uint32, started int64, path string) (fi
 // openRecordedImage opens the file whose identity is file on the volume
 // mounted at volume, for reading, and confirms its identity.
 func openRecordedImage(volume string, file fileIDInfo) windows.Handle {
+	return openRecordedImageShared(volume, file, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+}
+
+// openRecordedImageShared is openRecordedImage with the given share mode.
+func openRecordedImageShared(volume string, file fileIDInfo, share uint32) windows.Handle {
 	volumeW, err := windows.UTF16PtrFromString(volume)
 	if err != nil {
 		return 0
@@ -167,7 +243,7 @@ func openRecordedImage(volume string, file fileIDInfo) windows.Handle {
 	defer closeRecordHandle(hint)
 	desc := fileIDDescriptor{size: uint32(unsafe.Sizeof(fileIDDescriptor{})), kind: extendedFileIDType, fileID: file.FileID}
 	r, _, _ := procOpenFileByID.Call(uintptr(hint), uintptr(unsafe.Pointer(&desc)), uintptr(windows.GENERIC_READ),
-		uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE), 0, 0)
+		uintptr(share), 0, 0)
 	h := windows.Handle(r)
 	if h == windows.InvalidHandle || h == 0 {
 		return 0

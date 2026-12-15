@@ -149,7 +149,7 @@ func TestEndpointThatPredatesTheAnswerIsRefusedInTheClient(t *testing.T) {
 func TestStatedSizeBorders(t *testing.T) {
 	const stated = 4 * mib
 	table := NewRequestTable()
-	s := serveLarge(t, SessionOptions{MaxRequest: stated, Requests: table}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: stated, Requests: table}, DefaultFrameTimeout)
 	client := channelClient(t, s.endpoint)
 	for _, n := range []int{mib - 1, mib, mib + 1, stated - 1, stated} {
 		mustDigest(t, client, largeFrame(0, n))
@@ -181,7 +181,7 @@ func TestStatedSizeBorders(t *testing.T) {
 
 func TestBusyRefusesOneCallAndKeepsTheChannel(t *testing.T) {
 	table := newRequestTable(4*mib, 8*mib)
-	s := serveLarge(t, SessionOptions{MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
 	client := channelClient(t, s.endpoint)
 	results := make(chan error, 2)
 	send := func(frame []byte) {
@@ -221,7 +221,7 @@ func TestBusyRefusesOneCallAndKeepsTheChannel(t *testing.T) {
 
 func TestKeptRequestIsCountedUntilItsRelease(t *testing.T) {
 	table := newRequestTable(4*mib, 8*mib)
-	s := serveLarge(t, SessionOptions{MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
 	client := channelClient(t, s.endpoint)
 	done := make(chan error, 1)
 	go func() { _, err := client.ExchangeFrame(largeFrame(holdByte, 3*mib)); done <- err }()
@@ -257,7 +257,7 @@ func TestRequestShareHelper(t *testing.T) {
 
 func TestOneProgramSharesOneCount(t *testing.T) {
 	table := newRequestTable(4*mib, 64*mib)
-	opts := SessionOptions{MaxRequest: 4 * mib, Requests: table}
+	opts := SessionOptions{PlainFrames: true, MaxRequest: 4 * mib, Requests: table}
 	s := serveLarge(t, opts, time.Until(testEnd(t)))
 	other := serveLarge(t, opts, DefaultFrameTimeout)
 	helper := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRequestShareHelper$")
@@ -297,7 +297,7 @@ func TestOneProgramSharesOneCount(t *testing.T) {
 
 func TestRequestTableBounds(t *testing.T) {
 	table := NewRequestTable()
-	a, b, c := RequestCaller{"local", "u", "a"}, RequestCaller{"local", "u", "b"}, PairedCaller("u")
+	a, b, c := RequestCaller{kind: "local", account: "u", program: "a"}, RequestCaller{kind: "local", account: "u", program: "b"}, PairedCaller("u")
 	take := func(who RequestCaller, n int64, want error) func() {
 		t.Helper()
 		release, err := table.Take(who, n)
@@ -344,7 +344,7 @@ func TestDeclaredBodyThatNeverArrives(t *testing.T) {
 				if gone {
 					budget = time.Until(testEnd(t))
 				}
-				s := serveLarge(t, SessionOptions{MaxRequest: MaxRequestFrame, Requests: table}, budget)
+				s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: MaxRequestFrame, Requests: table}, budget)
 				c := rawOpen(t, s.endpoint, form.open, sessionAccept|helloAnswered|uint32(26)<<uint32(framing.CapabilityRequestShift))
 				head := words32(form.request)
 				if form.id {
@@ -400,7 +400,7 @@ func TestReadGrowingNeverExceedsTwiceWhatArrived(t *testing.T) {
 // A call whose context ends keeps its count until its handler closes it.
 func TestCancelledExchangeStaysCountedUntilClose(t *testing.T) {
 	table := NewRequestTable()
-	s := serveLarge(t, SessionOptions{MaxSessions: 1, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout/10)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxSessions: 1, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout/10)
 	busy := channelClient(t, s.endpoint)
 	go busy.ExchangeFrame([]byte("h"))
 	<-s.held
@@ -422,7 +422,7 @@ func TestCancelledExchangeStaysCountedUntilClose(t *testing.T) {
 
 func TestDeclinedChannelCarriesOneLargeExchange(t *testing.T) {
 	table := newRequestTable(3*mib, 8*mib)
-	s := serveLarge(t, SessionOptions{MaxSessions: 1, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxSessions: 1, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
 	busy := rawOpen(t, s.endpoint, channelOpen, sessionAccept|helloAnswered|22<<uint32(framing.CapabilityRequestShift))
 	rawWrite(t, busy, rawCall(1, 1), []byte{holdByte})
 	<-s.held
@@ -451,7 +451,7 @@ func TestDeclinedChannelCarriesOneLargeExchange(t *testing.T) {
 func TestKeptSessionFollowsTheStatedSize(t *testing.T) {
 	skipUnsignedXPC(t)
 	table := newRequestTable(3*mib, 8*mib)
-	s := serveLarge(t, SessionOptions{MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
 	server := currentServerExpectation(t)
 	session, err := (FrameClient{Endpoint: s.endpoint, Server: &server}).OpenSession(t.Context())
 	if err != nil {
@@ -476,7 +476,7 @@ func TestKeptSessionFollowsTheStatedSize(t *testing.T) {
 // Bytes an older client sends get the bytes an older receiver answers, apart
 // from the capability bits that client ignores.
 func TestOldClientBytesAreServedUnchanged(t *testing.T) {
-	s := serveLarge(t, SessionOptions{MaxRequest: MaxRequestFrame}, DefaultFrameTimeout)
+	s := serveLarge(t, SessionOptions{PlainFrames: true, MaxRequest: MaxRequestFrame}, DefaultFrameTimeout)
 	reply := digest([]byte("old"))
 	plain := rawDial(t, s.endpoint)
 	rawWrite(t, plain, words32(3), []byte("old"))
@@ -649,7 +649,7 @@ func TestOnlyAnUndispatchedRequestReadsNotSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	table := newRequestTable(32*mib, 64*mib)
-	l := Sessions(inner, SessionOptions{MaxRequest: 4 * mib, Requests: table})
+	l := Sessions(inner, SessionOptions{PlainFrames: true, MaxRequest: 4 * mib, Requests: table})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

@@ -48,7 +48,7 @@ func verifyOpenFile(f *os.File, path string, opts *Options) (Code, Proof, error)
 	return verifyOpenFileCaptured(f, path, opts, nil)
 }
 
-func verifyOpenFileCaptured(f *os.File, path string, opts *Options, publisherKey *string) (Code, Proof, error) {
+func verifyOpenFileCaptured(f *os.File, path string, opts *Options, keys *SignerKeys) (Code, Proof, error) {
 	if !localDrivePath(path) || !localDrive(path, driveType) {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
@@ -56,21 +56,21 @@ func verifyOpenFileCaptured(f *os.File, path string, opts *Options, publisherKey
 	if err != nil {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
-	return verifyHeldCaptured(windows.Handle(f.Fd()), p, opts.checkRevocation(), publisherKey)
+	return verifyHeldCaptured(windows.Handle(f.Fd()), p, opts.checkRevocation(), keys)
 }
 
 // verifyHeldFileCaptured uses the handle's final path as a native policy
 // hint and reads evidence from the handle. Under oa_identitytest the trust
 // anchor can answer Code and Proof for a listed file, as in verifyImage.
-func verifyHeldFileCaptured(f *os.File, opts *Options, publisherKey *string) (Code, Proof, error) {
-	if publisherKey != nil {
-		*publisherKey = ""
+func verifyHeldFileCaptured(f *os.File, opts *Options, keys *SignerKeys) (Code, Proof, error) {
+	if keys != nil {
+		*keys = SignerKeys{}
 	}
 	path, ok := heldFilePath(f, "")
 	if !ok {
 		return Code{}, ProofNone, errors.New("the held file could not be named")
 	}
-	code, verdict, err := verifyOpenFileCaptured(f, path, opts, publisherKey)
+	code, verdict, err := verifyOpenFileCaptured(f, path, opts, keys)
 	var injected bool
 	if err == nil {
 		if testCode, ok := identityTestTrust(windows.Handle(f.Fd())); ok {
@@ -78,8 +78,11 @@ func verifyHeldFileCaptured(f *os.File, opts *Options, publisherKey *string) (Co
 			injected = true
 		}
 	}
-	if publisherKey != nil && (err != nil || injected || !code.Trusted || code.Catalog || verdict != ProofBound) {
-		*publisherKey = ""
+	if keys != nil && (err != nil || injected || !code.Trusted || code.Catalog || verdict != ProofBound) {
+		*keys = SignerKeys{}
+	}
+	if keys != nil && injected {
+		*keys = identityTestKeys(windows.Handle(f.Fd()))
 	}
 	return code, verdict, err
 }
@@ -92,9 +95,9 @@ func verifyPathFile(path string, opts *Options) (Code, Proof, error) {
 	return verifyPathFileCaptured(path, opts, nil)
 }
 
-func verifyPathFileCaptured(path string, opts *Options, publisherKey *string) (Code, Proof, error) {
-	if publisherKey != nil {
-		*publisherKey = ""
+func verifyPathFileCaptured(path string, opts *Options, keys *SignerKeys) (Code, Proof, error) {
+	if keys != nil {
+		*keys = SignerKeys{}
 	}
 	if !localDrivePath(path) || !localDrive(path, driveType) {
 		return Code{}, ProofNone, ErrNotLocalFile
@@ -122,16 +125,16 @@ func verifyPathFileCaptured(path string, opts *Options, publisherKey *string) (C
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
 
-	code, verdict, err := verifyHeldCaptured(file, pathW, opts.checkRevocation(), publisherKey)
+	code, verdict, err := verifyHeldCaptured(file, pathW, opts.checkRevocation(), keys)
 	if err != nil {
-		if publisherKey != nil {
-			*publisherKey = ""
+		if keys != nil {
+			*keys = SignerKeys{}
 		}
 		return Code{}, ProofNone, fmt.Errorf("verification abandoned: %w", err)
 	}
 	if err := stillSameFile(file, long); err != nil {
-		if publisherKey != nil {
-			*publisherKey = ""
+		if keys != nil {
+			*keys = SignerKeys{}
 		}
 		return Code{}, ProofNone, fmt.Errorf("verification abandoned: %w", err)
 	}

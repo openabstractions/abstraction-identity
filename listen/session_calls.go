@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -51,9 +52,12 @@ var errChannelGone = errors.New("listen: channel ended")
 // channelSession is the receiver state of one channel. It belongs to a
 // session, whose binding it shares with every call.
 type channelSession struct {
-	s  *session
-	r  *bufio.Reader
-	wm sync.Mutex
+	s *session
+	// full marks a channel opened by a caller with no room for it: each
+	// call on it is answered busy, and the channel retires.
+	full atomic.Bool
+	r    *bufio.Reader
+	wm   sync.Mutex
 	// writeBy is the write deadline set on the connection, kept so a reply
 	// changes it only when its call's deadline differs.
 	writeBy time.Time
@@ -331,11 +335,16 @@ func (c *channelSession) read() {
 	}
 }
 
-// shouldRetire reports a channel the listener or its binding's age retires.
+// shouldRetire reports a channel the listener or its binding's age retires,
+// and a channel whose peer's code check could not be performed once it has
+// dispatched one call.
 func (c *channelSession) shouldRetire() bool {
+	c.mu.Lock()
+	dispatched := c.last != 0
+	c.mu.Unlock()
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
-	return c.s.retiring || c.s.expired()
+	return c.s.retiring || c.s.expired() || c.s.rebindAfterCall && dispatched
 }
 
 func (c *channelSession) isMarked() bool {
@@ -480,6 +489,8 @@ func (k *channelCall) requestValid() error {
 	}
 	return nil
 }
+
+func (k *channelCall) connectionCaller() RequestCaller { return k.c.s.connectionCaller() }
 
 func (k *channelCall) Bind() (*identity.Binding, error) {
 	if err := k.requestValid(); err != nil {

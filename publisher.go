@@ -34,6 +34,8 @@ var (
 	oidCommonName   = asn1.ObjectIdentifier{2, 5, 4, 3}
 	oidCountry      = asn1.ObjectIdentifier{2, 5, 4, 6}
 	oidSerialNumber = asn1.ObjectIdentifier{2, 5, 4, 5}
+	oidLocality     = asn1.ObjectIdentifier{2, 5, 4, 7}
+	oidState        = asn1.ObjectIdentifier{2, 5, 4, 8}
 	// oidJurisdiction is jurisdictionOfIncorporationCountryName, which an
 	// extended-validation certificate carries.
 	oidJurisdiction = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 311, 60, 2, 1, 3}
@@ -41,9 +43,11 @@ var (
 
 // leafSubject is the identifying part of an Authenticode leaf certificate's
 // subject: the organisation and common name, and the country, registration
-// number and jurisdiction that tell two companies of one name apart.
+// number and jurisdiction that tell two companies of one name apart, with the
+// state and locality a maker carries.
 type leafSubject struct {
 	organization, commonName, country, serialNumber, jurisdiction string
+	state, locality                                               string
 }
 
 // subjectSigner reads a leafSubject out of a certificate subject's DER bytes
@@ -63,7 +67,8 @@ func subjectSigner(der []byte) (leafSubject, bool) {
 		into *string
 		seen bool
 	}{{oid: oidOrganization, into: &out.organization}, {oid: oidCommonName, into: &out.commonName}, {oid: oidCountry, into: &out.country},
-		{oid: oidSerialNumber, into: &out.serialNumber}, {oid: oidJurisdiction, into: &out.jurisdiction}}
+		{oid: oidSerialNumber, into: &out.serialNumber}, {oid: oidJurisdiction, into: &out.jurisdiction},
+		{oid: oidState, into: &out.state}, {oid: oidLocality, into: &out.locality}}
 	for _, set := range name {
 		for _, attribute := range set {
 			for i := range fields {

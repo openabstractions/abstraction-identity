@@ -5,6 +5,7 @@
 // file keeps the check; a different file at a name the expectation uses fails
 // it. Runs where the native addon is built (ABSTRACTION_IPC_NODE or a source
 // build).
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {chmodSync, copyFileSync, linkSync, mkdtempSync, renameSync, rmSync} from 'node:fs';

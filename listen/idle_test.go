@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -244,7 +245,11 @@ func TestManyWaitingCallsRun(t *testing.T) {
 	replies := make(chan error, waitingCalls)
 	for range waitingCalls {
 		go func() {
+			// A request refused busy, unread, is sent again.
 			reply, err := (FrameClient{Endpoint: endpoint, noChannel: true}).ExchangeFrameContext(ctx, []byte("wait"))
+			for errors.Is(err, ErrRequestBusy) && ctx.Err() == nil {
+				reply, err = (FrameClient{Endpoint: endpoint, noChannel: true}).ExchangeFrameContext(ctx, []byte("wait"))
+			}
 			if err == nil && string(reply) != "done" {
 				err = io.ErrUnexpectedEOF
 			}
@@ -291,3 +296,21 @@ func (nopConn) Read([]byte) (int, error)         { return 0, io.EOF }
 func (nopConn) Write(p []byte) (int, error)      { return len(p), nil }
 func (nopConn) Close() error                     { return nil }
 func (nopConn) Bind() (*identity.Binding, error) { return nil, identity.ErrNoBinding }
+
+// The overrun clock starts at the caller's timeout_ms too: a handler that
+// returns long after it, with its context still open, is logged.
+func TestHandlerOverrunPastTimeoutIsLogged(t *testing.T) {
+	defer SetIOIdle(testIdle)()
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	k := &FramedCall{conn: nopConn{}, Frame: []byte(`{"version":1,"service":"abstraction.test/hang@1","method":"Wait","timeout_ms":1}`), receivedAt: time.Now(), timeoutMs: 1, hasTimeout: true}
+	k.ctx, k.cancel = context.WithCancel(context.Background())
+	defer k.cancel()
+	k.watchOverrun()
+	time.Sleep(slowHandler)
+	k.Close()
+	if line := logged.String(); !strings.Contains(line, "abstraction.test/hang@1.Wait") {
+		t.Fatalf("log %q", line)
+	}
+}

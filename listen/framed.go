@@ -14,6 +14,7 @@ import (
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/callwait"
 	api "github.com/openabstractions/abstraction-identity/go/abstraction/identity/api"
 	"github.com/openabstractions/abstraction-identity/go/peerclose"
 )
@@ -585,10 +586,15 @@ func (c FrameClient) exchange(parent context.Context, frame []byte, timed func(i
 
 // FramedCall owns the connection and binding; only ReceiveFramed constructs it.
 type FramedCall struct {
-	Frame         []byte
-	Caller        Seen
-	conn          Conn
-	binding       *identity.Binding
+	Frame   []byte
+	charged atomic.Bool
+	Caller  Seen
+	conn    Conn
+	binding *identity.Binding
+	// callerMu guards the caller named once for callerBinding.
+	callerMu      sync.Mutex
+	callerBinding *identity.Binding
+	caller        RequestCaller
 	message       *receivedMessage
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -608,8 +614,18 @@ type FramedCall struct {
 	receivedAt    time.Time
 	// ended is when ctx ended, in Unix nanoseconds, once watchOverrun runs.
 	ended atomic.Int64
+	// timeoutMs is the caller's timeout_ms, read once from the request;
+	// hasTimeout is false when it carries none.
+	timeoutMs  int64
+	hasTimeout bool
+	// overrunTimer marks the call ended at its caller's timeout_ms.
+	overrunTimer *time.Timer
+	// overrunStop stops watching the context the call ran under first.
+	overrunStop func() bool
 	// release ends this request's count in the endpoint's RequestTable.
 	release func()
+	// place is the host's place this call claimed, if the host has one.
+	place *Place
 	// need is what the endpoint requires of its caller, checked again
 	// before a request that waited is dispatched.
 	need identity.Need
@@ -684,6 +700,8 @@ func (k *FramedCall) initWait() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.waitCtx, k.waitCancel = context.WithCancel(k.ctx)
+	k.waitCtx = context.WithValue(k.waitCtx, declaredWaitKey, k)
+	k.waitCtx = context.WithValue(k.waitCtx, callwait.Key{}, callwait.Charged(k))
 	context.AfterFunc(k.waitCtx, func() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) })
 }
 
@@ -796,11 +814,12 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		k.Caller = SeenBy(message.binding, nil)
 		k.Frame = append([]byte(nil), message.frame...)
 		k.mu.Unlock()
-		if err := k.waitForPlace(parent, c, CallerOf(message.binding.Captured()), k.Frame); err != nil {
+		k.timeoutMs, k.hasTimeout = frameTimeoutMs(k.Frame)
+		if err := k.waitForPlace(parent, c, k.callerOf(message.binding), k.Frame); err != nil {
 			return fail(err)
 		}
 		if err := k.recheckAdmission(); err != nil {
-			return k.notDispatched(err)
+			return k.notDispatched(k.Frame, err)
 		}
 		k.watchOverrun()
 		select {
@@ -866,6 +885,13 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	b, err := c.Bind()
 	if err == nil {
 		k.binding = b
+		// A connection with one client names its caller once; a connection
+		// carrying messages of several callers names each by its binding.
+		if cc, ok := c.(interface{ connectionCaller() RequestCaller }); ok {
+			k.callerMu.Lock()
+			k.callerBinding, k.caller = b, cc.connectionCaller()
+			k.callerMu.Unlock()
+		}
 		if ch, ok := c.(*channelCall); ok {
 			err = ch.c.check(b, need)
 		} else {
@@ -885,7 +911,32 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	// One caller reads at most CallerShare requests at once; this one waits,
 	// unread, for its turn. The idle clock starts with its first read.
-	leave, err := requestReading.enter(ctx, CallerOf(b.Captured()))
+	caller := k.callerOf(b)
+	if ch, ok := c.(*channelCall); ok && ch.c.full.Load() {
+		//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
+		k.refuseRequest(n, ErrRequestBusy)
+		k.Close()
+		ch.c.retire()
+		return nil, ErrRequestBusy
+	}
+	unread := func() {}
+	if newConnection(c) {
+		// A connection waiting unread is charged to its caller until its
+		// read starts. A caller with no room, or with a wait waiting for
+		// room, is full: its new connection is refused busy, unread, and its
+		// caller sends it again.
+		release, ok := heldBytes.chargeNew(caller)
+		if !ok {
+			heldBytes.logFull(caller)
+			//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
+			k.refuseRequest(n, ErrRequestBusy)
+			k.Close()
+			return nil, ErrRequestBusy
+		}
+		unread = release
+	}
+	leave, err := requestReading.enter(ctx, caller)
+	unread()
 	if err != nil {
 		return fail(err)
 	}
@@ -913,6 +964,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		return fail(err)
 	}
 	k.receivedAt = time.Now()
+	k.timeoutMs, k.hasTimeout = frameTimeoutMs(frame)
 	// A session may cross its binding-age limit between the final Read and
 	// admission of the decoded frame. Refuse that request before dispatch.
 	if current, ok := c.(interface{ requestValid() error }); ok {
@@ -931,14 +983,14 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	// The host's place is taken only now: a request still arriving holds
 	// none, and CallerShare bounds one caller's reads. A full host keeps the
 	// whole request in its line.
-	if err := k.waitForPlace(parent, c, CallerOf(b.Captured()), frame); err != nil {
+	if err := k.waitForPlace(parent, c, k.callerOf(b), frame); err != nil {
 		return fail(err)
 	}
 	// A request may wait in the line past its session's binding age, its
 	// caller's need or a change of its caller's process: all are checked
 	// again before dispatch.
 	if err := k.recheckAdmission(); err != nil {
-		return k.notDispatched(err)
+		return k.notDispatched(frame, err)
 	}
 	k.Frame = frame
 	k.watchOverrun()
@@ -956,7 +1008,7 @@ func (k *FramedCall) countRequest(n, stated uint32, table *RequestTable) error {
 	if k.closed {
 		return net.ErrClosed
 	}
-	release, err := table.Take(CallerOf(k.binding.Captured()), int64(n))
+	release, err := table.Take(k.callerOf(k.binding), int64(n))
 	k.release = release
 	return err
 }
@@ -1002,7 +1054,7 @@ func (k *FramedCall) raiseCount(table *RequestTable, weight int64) error {
 	if weight <= counted {
 		return nil
 	}
-	more, err := table.take(CallerOf(k.binding.Captured()), weight-counted)
+	more, err := table.take(k.callerOf(k.binding), weight-counted)
 	if err != nil {
 		return err
 	}
@@ -1045,12 +1097,25 @@ func (k *FramedCall) recheckAdmission() error {
 	return k.ctx.Err()
 }
 
-// notDispatched answers a whole request that failed its recheck busy, so its
-// caller knows it was never dispatched and may send it again, and closes the
-// call.
-func (k *FramedCall) notDispatched(err error) (*FramedCall, error) {
-	//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
-	k.refuseRequest(0, ErrRequestBusy)
+// notDispatched answers a whole request that failed its recheck as never
+// dispatched, so its caller may send it again, and closes the call. A
+// message call is answered unavailable, detail stopping, through its reply;
+// any other is answered busy. The answer and the wait for the caller's close
+// end at the stalled-I/O limit.
+func (k *FramedCall) notDispatched(frame []byte, err error) (*FramedCall, error) {
+	if k.message != nil {
+		if reply, e := stoppingReply(frame); e == nil {
+			//unchecked: the receiver reports the refusal; a failed reply leaves the caller with a transport failure
+			k.message.reply(k.ctx, reply)
+		}
+	} else {
+		if d, ok := k.conn.(deadliner); ok {
+			//unchecked: a connection that takes no deadline is answered without one
+			d.SetDeadline(time.Now().Add(IOIdle()))
+		}
+		//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
+		k.refuseRequest(0, ErrRequestBusy)
+	}
 	k.Close()
 	return nil, err
 }
@@ -1245,4 +1310,16 @@ func (k *FramedCall) Close() error {
 		k.release = nil
 	}
 	return err
+}
+
+// callerOf is the caller of binding b, named once per call unless its
+// connection named it: naming reads the program's file identity, and a
+// binding's captured peer does not change.
+func (k *FramedCall) callerOf(b *identity.Binding) RequestCaller {
+	k.callerMu.Lock()
+	defer k.callerMu.Unlock()
+	if k.callerBinding != b || b == nil {
+		k.callerBinding, k.caller = b, CallerOf(b.Captured())
+	}
+	return k.caller
 }

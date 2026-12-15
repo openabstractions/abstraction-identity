@@ -5,6 +5,7 @@
 // their own 5 s deadline and failed before their exchange ("Error: open",
 // status timeout). Each call now runs on a thread of its own, so its deadline
 // counts from the moment it is made. Runs where the native addon is built.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {mkdtempSync, rmSync} from 'node:fs';

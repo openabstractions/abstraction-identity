@@ -18,14 +18,6 @@ var pressureIgnored atomic.Bool
 // pressureSource is true once the OS watch follows a memory pressure event.
 var pressureSource atomic.Bool
 
-// pressureReported reports whether this process admits calls by OS memory
-// pressure. Where it does not, each caller's waits without a place are
-// capped at CallerShare instead.
-func pressureReported() bool {
-	underPressure()
-	return pressureSource.Load() && !pressureIgnored.Load()
-}
-
 // IgnoreMemoryPressure makes this process admit calls by places alone. A
 // process whose memory another ledger accounts for, such as a model host
 // whose engine memory the resource service holds, calls it before serving.
@@ -47,7 +39,11 @@ func underPressure() bool {
 // free places of every line to their waiters.
 func setMemoryPressure(on bool) {
 	on = on && !pressureIgnored.Load()
-	if memoryPressure.Swap(on) == on || on {
+	if memoryPressure.Swap(on) == on {
+		return
+	}
+	heldBytes.pressure(on)
+	if on {
 		return
 	}
 	admissionLines.Range(func(a, v any) bool {

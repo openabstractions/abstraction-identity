@@ -101,7 +101,7 @@ func duringVerification(t *testing.T, during func()) {
 	t.Helper()
 	previous := winTrustCall
 	t.Cleanup(func() { winTrustCall = previous })
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		signer, verdict := previous(choice, subject, revocation)
 		during()
 		return signer, verdict
@@ -160,7 +160,7 @@ func TestVersionResourceIsTheVerifiedBytes(t *testing.T) {
 		}
 	})
 	file, pathW := openSharingWrite(t, copied)
-	code, proof, err := verifyHeld(file, pathW, false)
+	code, proof, err := verifyHeld(file, pathW, revokeNone)
 	if err == nil || proof != ProofNone || code.Description != "" {
 		t.Fatalf("a resource rewritten after verification must abandon it: description %q, %v %v", code.Description, proof, err)
 	}
@@ -267,13 +267,20 @@ func TestParseVersionInfoChoosesTheTranslatedTable(t *testing.T) {
 		node("StringFileInfo", nil, tables...),
 		node("VarFileInfo", nil, node("Translation", []byte{0x09, 0x04, 0xb0, 0x04})))
 	v, err := parseVersionInfo(translated.encode())
-	if err != nil || v != (imageVersion{"Second", "second.exe", "Second Product", "Second Console"}) {
+	if err != nil || v != (imageVersion{description: "Second", originalName: "second.exe", product: "Second Product", internalName: "Second Console"}) {
 		t.Fatalf("translated table: %+v %v", v, err)
 	}
 	untranslated := node("VS_VERSION_INFO", make([]byte, 52), node("StringFileInfo", nil, tables...))
 	v, err = parseVersionInfo(untranslated.encode())
-	if err != nil || v != (imageVersion{"Erste", "erste.exe", "", ""}) {
+	if err != nil || v != (imageVersion{description: "Erste", originalName: "erste.exe"}) {
 		t.Fatalf("first table: %+v %v", v, err)
+	}
+	// VS_FIXEDFILEINFO carries the program's own FileVersion: MS 0.9, LS 1.7.
+	fixed := make([]byte, 52)
+	copy(fixed, []byte{0xBD, 0x04, 0xEF, 0xFE, 0, 0, 1, 0, 9, 0, 0, 0, 7, 0, 1, 0})
+	v, err = parseVersionInfo(node("VS_VERSION_INFO", fixed, node("StringFileInfo", nil, tables...)).encode())
+	if err != nil || !v.hasFileVersion || v.fileVersion != (FileVersion{0, 9, 1, 7}) {
+		t.Fatalf("fixed file version: %+v %v", v, err)
 	}
 	if _, err := parseVersionInfo(node("SOMETHING_ELSE", nil).encode()); err == nil {
 		t.Fatal("a block that is not VS_VERSION_INFO must be refused")

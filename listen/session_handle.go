@@ -113,12 +113,24 @@ func (s *FrameSession) ExchangeFrameContext(parent context.Context, frame []byte
 	return s.exchangeFrameContext(parent, frame, nil)
 }
 
+// ExchangeFrameTimedContext is ExchangeFrameContext for a generated client's
+// request: on a session whose server reads timeout_ms, the frame sent is
+// timed's, built with the call's remaining milliseconds.
+func (s *FrameSession) ExchangeFrameTimedContext(parent context.Context, frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	return s.exchangeFrameContext(parent, frame, timed)
+}
+
 // ExchangeFrame runs one exchange on this exact session within its own
 // lifetime. It makes the session a generated client's transport: the
 // client's WithContext supplies a context, and its parked waits use
 // ExchangeFrameParkedContext.
 func (s *FrameSession) ExchangeFrame(frame []byte) ([]byte, error) {
-	return s.ExchangeFrameContext(context.Background(), frame)
+	return s.ExchangeFrameContext(s.lifetime, frame)
+}
+
+// ExchangeFrameTimed is ExchangeFrame for a generated client's request.
+func (s *FrameSession) ExchangeFrameTimed(frame []byte, timed func(int64) ([]byte, error)) ([]byte, error) {
+	return s.exchangeFrameContext(s.lifetime, frame, timed)
 }
 
 func (s *FrameSession) checkFrame(ctx context.Context, frame []byte) error {

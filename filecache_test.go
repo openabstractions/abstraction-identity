@@ -284,6 +284,9 @@ func TestASignedVerdictReadDuringARewriteIsNotKept(t *testing.T) {
 	verifyProgramFile = func(*os.File, string, *Options) (Code, Proof, error) {
 		verifications++
 		if verifications == 1 {
+			// The rename gives the held file a new change time once the
+			// clock has moved on since the file was stamped.
+			time.Sleep(changeTimeTick)
 			if err := os.Rename(program, program+".held"); err != nil {
 				t.Fatal(err)
 			}

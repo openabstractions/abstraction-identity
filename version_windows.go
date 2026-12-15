@@ -25,26 +25,26 @@ import (
 // not used: it reads by path, and for a file with a language resource file
 // it returns the .mui's resource (powershell.exe's reads OriginalFilename
 // PowerShell.EXE.MUI).
-func verifyHeld(file windows.Handle, pathW *uint16, revocation bool) (Code, Proof, error) {
+func verifyHeld(file windows.Handle, pathW *uint16, revocation revocationMode) (Code, Proof, error) {
 	return verifyHeldCaptured(file, pathW, revocation, nil)
 }
 
-func verifyHeldCaptured(file windows.Handle, pathW *uint16, revocation bool, publisherKey *string) (Code, Proof, error) {
+func verifyHeldCaptured(file windows.Handle, pathW *uint16, revocation revocationMode, keys *SignerKeys) (Code, Proof, error) {
 	before, beforeErr := heldVersion(file)
-	code, verdict := verifyTrustCaptured(file, pathW, revocation, publisherKey)
+	code, verdict := verifyTrustCaptured(file, pathW, revocation, keys)
 	if !code.Trusted {
 		return code, verdict, nil
 	}
 	after, afterErr := heldVersion(file)
 	if errors.Is(beforeErr, errUnreadable) || errors.Is(afterErr, errUnreadable) {
-		if publisherKey != nil {
-			*publisherKey = ""
+		if keys != nil {
+			*keys = SignerKeys{}
 		}
 		return Code{}, ProofNone, fmt.Errorf("the file's version resource could not be read: %w", errors.Join(beforeErr, afterErr))
 	}
 	if after != before || (beforeErr == nil) != (afterErr == nil) {
-		if publisherKey != nil {
-			*publisherKey = ""
+		if keys != nil {
+			*keys = SignerKeys{}
 		}
 		return Code{}, ProofNone, errors.New("the file's version resource changed during verification")
 	}

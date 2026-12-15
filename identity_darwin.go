@@ -257,6 +257,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		switch {
 		case err != nil:
 			p.Code = unknown[Code]("code", "verification could not be performed: "+err.Error())
+			p.codeUnchecked = true
 			p.note("code: %v", err)
 		case verdict < ProofPID:
 			p.recordCode(code, verdict, "")

@@ -3,10 +3,14 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeThreads writes a stand-in /proc/<pid>/task tree with one stat file per
@@ -172,4 +176,45 @@ func hookFlagsRead(t *testing.T, f func()) {
 	old := flagsRead
 	flagsRead = f
 	t.Cleanup(func() { flagsRead = old })
+}
+
+// TestRecheckThreadGoneDuringItsReadCountsAsExited: a thread that finishes
+// exiting between the open and the read of its stat file answers ESRCH. The
+// process is exiting, as when the file is already missing.
+func TestRecheckThreadGoneDuringItsReadCountsAsExited(t *testing.T) {
+	tasks := fakeThreads(t, 4242, map[string]uint64{"4242": 0x4, "4243": 0x40})
+	gone := filepath.Join(tasks, "4243", "stat")
+	t.Cleanup(func() { readStat = os.ReadFile })
+	readStat = func(name string) ([]byte, error) {
+		if name == gone {
+			return nil, &os.PathError{Op: "read", Path: name, Err: unix.ESRCH}
+		}
+		return os.ReadFile(name)
+	}
+	var order []string
+	if !exitingPeer(4242, aliveAfter(&order, true, nil)) {
+		t.Fatal("a thread that finished exiting during its read kept the process from being taken for exiting")
+	}
+}
+
+// TestThreadGoneIsWhatLinuxAnswers: the stat file of a child, opened while
+// the child runs and read after it was reaped.
+func TestThreadGoneIsWhatLinuxAnswers(t *testing.T) {
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := itoa(child.Process.Pid)
+	stat, err := os.Open("/proc/" + pid + "/task/" + pid + "/stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stat.Close()
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait() // killed on purpose
+	if _, err := io.ReadAll(stat); !threadGone(err) {
+		t.Fatalf("the stat of a reaped thread answered %v; want an error threadGone takes for its exit", err)
+	}
 }

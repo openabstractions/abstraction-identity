@@ -6,6 +6,7 @@
 // frees anything, so the process lives through every round. The probe runs
 // in a child process: a crash is its exit status, never this runner's.
 // Runs where the native addon is built.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';

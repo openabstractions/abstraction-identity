@@ -150,13 +150,13 @@ func sameFinalPath(got, want string) error {
 // unsigned without a lookup, which would hash the whole file again: about
 // 4.4 ms per MB, paid on a peer's first connection and every five minutes
 // after (ID-W2).
-func verifyTrust(file windows.Handle, pathW *uint16, revocation bool) (Code, Proof) {
+func verifyTrust(file windows.Handle, pathW *uint16, revocation revocationMode) (Code, Proof) {
 	return verifyTrustCaptured(file, pathW, revocation, nil)
 }
 
-func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation bool, publisherKey *string) (Code, Proof) {
-	if publisherKey != nil {
-		*publisherKey = ""
+func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation revocationMode, keys *SignerKeys) (Code, Proof) {
+	if keys != nil {
+		*keys = SignerKeys{}
 	}
 	fi := windows.WinTrustFileInfo{
 		Size:     uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})),
@@ -178,12 +178,16 @@ func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation bool, pu
 			return Code{Status: StatusDeveloperMachine, DevMachine: true}, ProofUnsigned
 		}
 	}
+	if err == nil && signerRevoked(SignerKeys{Publisher: signer.publisherKey, Issuer: signer.issuerKey}) {
+		return Code{Status: statusRevokedSigner}, ProofInvalid
+	}
 	if err == nil {
-		if publisherKey != nil {
-			*publisherKey = signer.publisherKey
+		if keys != nil {
+			*keys = SignerKeys{Publisher: signer.publisherKey, Issuer: signer.issuerKey}
 		}
 		return Code{Trusted: true, Status: "valid", Subject: signer.subject, Issuer: signer.issuer, Organization: signer.name.organization, CommonName: signer.name.commonName,
-			Country: signer.name.country, SerialNumber: signer.name.serialNumber, Jurisdiction: signer.name.jurisdiction}, ProofBound
+			Country: signer.name.country, SerialNumber: signer.name.serialNumber, Jurisdiction: signer.name.jurisdiction,
+			State: signer.name.state, Locality: signer.name.locality}, ProofBound
 	}
 	status, verdict := trustVerdict(err)
 	if verdict == ProofUnsigned && inWindowsDirectory(file) {
@@ -259,7 +263,7 @@ const maxCatalogs = 64
 // refused on another rung (a bad digest, an untrusted chain) is invalid with
 // the first such refusal's wording. Every catalog context and the
 // administrator context are released before it returns.
-func verifyCatalog(file windows.Handle, pathW *uint16, revocation bool) (code Code, verdict Proof, listed bool) {
+func verifyCatalog(file windows.Handle, pathW *uint16, revocation revocationMode) (code Code, verdict Proof, listed bool) {
 	admin, err := cryptCATAdminAcquireContext2(catalogHash)
 	if err != nil {
 		return Code{}, ProofUnsigned, false
@@ -310,7 +314,7 @@ func verifyCatalog(file windows.Handle, pathW *uint16, revocation bool) (code Co
 // handle must still name the catalog's path afterwards, as stillSameFile
 // requires of the member file itself. refusal is WinVerifyTrust's verdict on a
 // catalog it refused; err is a catalog that could not be read.
-func catalogMember(admin, info windows.Handle, tag *uint16, hash []byte, file windows.Handle, pathW *uint16, revocation bool) (code Code, refusal, err error) {
+func catalogMember(admin, info windows.Handle, tag *uint16, hash []byte, file windows.Handle, pathW *uint16, revocation revocationMode) (code Code, refusal, err error) {
 	var ci catalogInfo
 	if err := cryptCATCatalogInfoFromContext(info, &ci); err != nil {
 		return Code{}, nil, err
@@ -353,7 +357,7 @@ var winTrustCall = winTrust
 // winTrust is the one Authenticode policy this package applies: a
 // WinVerifyTrust call over the subject choice names (a file, or a catalog
 // member), with the trust state closed afterwards whatever the verdict.
-func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+func winTrust(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 	data := windows.WinTrustData{
 		Size:                            uint32(unsafe.Sizeof(windows.WinTrustData{})),
 		UIChoice:                        windows.WTD_UI_NONE,
@@ -373,7 +377,15 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 		ProvFlags: windows.WTD_CACHE_ONLY_URL_RETRIEVAL,
 		UIContext: windows.WTD_UICONTEXT_EXECUTE,
 	}
-	if revocation {
+	switch revocation {
+	case revokeCache:
+		// Revocation reads only what the machine's URL cache holds: a PC
+		// without a network, or behind a slow or blocking proxy, answers
+		// at once with an offline revocation status instead of waiting.
+		data.RevocationChecks = windows.WTD_REVOKE_WHOLECHAIN
+		data.ProvFlags = windows.WTD_REVOCATION_CHECK_CHAIN | windows.WTD_CACHE_ONLY_URL_RETRIEVAL
+	case revokeFetch:
+		// The fetched answer fills the URL cache for later cache-only reads.
 		data.RevocationChecks = windows.WTD_REVOKE_WHOLECHAIN
 		data.ProvFlags = windows.WTD_REVOCATION_CHECK_CHAIN
 	}
@@ -389,6 +401,10 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 		// The digest and signature verified and only the chain's root is
 		// unknown: the leaf may be a listed development key.
 		signer = acceptedTrustSigner(data.StateData)
+	} else if errors.Is(err, syscall.Errno(certERevoked)) {
+		// The chain built and a certificate in it is revoked: the leaf
+		// names the revoked signer. Only a revocation answer reads it.
+		signer = acceptedTrustSigner(data.StateData)
 	}
 
 	// Always close the trust state, whatever the verdict, or the provider
@@ -400,7 +416,10 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 
 type trustSigner struct {
 	subject, issuer, publisherKey string
-	name                          leafSubject
+	// issuerKey is the SHA-256 of the leaf's DER issuer name, read on the same
+	// terms as publisherKey.
+	issuerKey string
+	name      leafSubject
 	// leaf is the primary signer's certificate DER, held as a string so
 	// the struct stays comparable.
 	leaf string
@@ -436,8 +455,9 @@ func acceptedTrustSigner(state windows.Handle) trustSigner {
 	}
 	der := acceptedSubjectDER(cert, windows.ReadProcessMemory)
 	name, _ := subjectSigner(der)
-	return trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: publisherKeyOf(der), name: name,
-		leaf: string(acceptedCertificateDER(cert, windows.ReadProcessMemory))}
+	return namesUnderMachineRoot(trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: publisherKeyOf(der),
+		issuerKey: issuerKeyOf(acceptedIssuerDER(cert, windows.ReadProcessMemory)),
+		name:      name, leaf: string(acceptedCertificateDER(cert, windows.ReadProcessMemory))}, acceptedChainRootDER(signer))
 }
 
 // acceptedCertificateDER copies the whole certificate's DER out of the
@@ -475,9 +495,30 @@ func publisherKeyOf(der []byte) string {
 	return "authenticode-dn-sha256:" + hex.EncodeToString(hash[:])
 }
 
+// issuerKeyOf is the issuer key of a leaf's DER issuer name, "" for none.
+func issuerKeyOf(der []byte) string {
+	if len(der) == 0 {
+		return ""
+	}
+	hash := sha256.Sum256(der)
+	return "authenticode-issuer-dn-sha256:" + hex.EncodeToString(hash[:])
+}
+
+// acceptedIssuerDER copies the leaf certificate's DER issuer name out of the
+// borrowed certificate context, nil when any read fails or is unbounded.
+func acceptedIssuerDER(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error) []byte {
+	return acceptedNameDER(cert, read, func(info *windows.CertInfo) windows.CertNameBlob { return info.Issuer })
+}
+
 // acceptedSubjectDER copies the leaf certificate's DER subject out of the
 // borrowed certificate context, nil when any read fails or is unbounded.
 func acceptedSubjectDER(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error) []byte {
+	return acceptedNameDER(cert, read, func(info *windows.CertInfo) windows.CertNameBlob { return info.Subject })
+}
+
+// acceptedNameDER copies one DER name of the leaf certificate out of the
+// borrowed certificate context, nil when any read fails or is unbounded.
+func acceptedNameDER(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error, field func(*windows.CertInfo) windows.CertNameBlob) []byte {
 	copyNative := func(address uintptr, destination unsafe.Pointer, size uintptr) bool {
 		var copied uintptr
 		return address != 0 && read(windows.CurrentProcess(), address, (*byte)(destination), size, &copied) == nil && copied == size
@@ -487,11 +528,15 @@ func acceptedSubjectDER(cert *windows.CertContext, read func(windows.Handle, uin
 		return nil
 	}
 	var info windows.CertInfo
-	if !copyNative(uintptr(unsafe.Pointer(context.CertInfo)), unsafe.Pointer(&info), unsafe.Sizeof(info)) || info.Subject.Size == 0 || info.Subject.Size > 65536 {
+	if !copyNative(uintptr(unsafe.Pointer(context.CertInfo)), unsafe.Pointer(&info), unsafe.Sizeof(info)) {
 		return nil
 	}
-	der := make([]byte, info.Subject.Size)
-	if !copyNative(uintptr(unsafe.Pointer(info.Subject.Data)), unsafe.Pointer(&der[0]), uintptr(len(der))) {
+	name := field(&info)
+	if name.Size == 0 || name.Size > 65536 {
+		return nil
+	}
+	der := make([]byte, name.Size)
+	if !copyNative(uintptr(unsafe.Pointer(name.Data)), unsafe.Pointer(&der[0]), uintptr(len(der))) {
 		return nil
 	}
 	return der
@@ -549,11 +594,16 @@ func trustVerdict(err error) (string, Proof) {
 		return "signed by a revoked certificate", ProofInvalid
 	case certEChaining:
 		return "signed, but the certificate chain could not be built", ProofInvalid
-	case cryptERevocationOffline:
-		return "revocation status could not be checked", ProofInvalid
+	case cryptERevocationOffline, cryptENoRevocationCheck, certERevocationFailure:
+		return StatusRevocationUnknown, ProofInvalid
 	}
 	return "not trusted: " + err.Error(), ProofInvalid
 }
+
+// StatusRevocationUnknown is Code.Status for a signature whose revocation
+// status could not be read: no revocation source was reachable or cached.
+// The signature is neither accepted nor known revoked.
+const StatusRevocationUnknown = "revocation status could not be checked"
 
 // StatusUntrustedRoot is Code.Status for a signature whose digest and
 // signature verified while its chain ends at a root this machine does not

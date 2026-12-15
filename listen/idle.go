@@ -89,14 +89,40 @@ func (w idleWriter) Write(p []byte) (int, error) {
 // watchOverrun notes when the call's context ends, so Close can report a
 // handler that returned long after it.
 func (k *FramedCall) watchOverrun() {
-	ctx := k.ctx
-	context.AfterFunc(ctx, func() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) })
+	k.overrunStop = context.AfterFunc(k.ctx, k.markEnded)
+	// The call also ends at the caller's timeout_ms.
+	if k.hasTimeout {
+		k.overrunTimer = time.AfterFunc(time.Until(k.receivedAt.Add(time.Duration(k.timeoutMs)*time.Millisecond)), k.markEnded)
+	}
+}
+
+func (k *FramedCall) markEnded() { k.ended.CompareAndSwap(0, time.Now().UnixNano()) }
+
+// watchParkedOverrun moves the watch to a parked call's own context and
+// reply time: the context the call was read under ends when the call parks,
+// and the call itself ends with the park.
+func (k *FramedCall) watchParkedOverrun(parked context.Context, replyBy time.Time) {
+	if k.overrunStop == nil {
+		return
+	}
+	k.overrunStop()
+	if k.overrunTimer != nil {
+		k.overrunTimer.Stop()
+		k.overrunTimer = nil
+	}
+	k.overrunStop = context.AfterFunc(parked, k.markEnded)
+	if !replyBy.IsZero() {
+		k.overrunTimer = time.AfterFunc(time.Until(replyBy), k.markEnded)
+	}
 }
 
 // reportOverrun logs a handler that returned more than IOIdle after its
 // context ended: a handler that does not honour its context. The line names
 // the call's service and method and the overrun.
 func (k *FramedCall) reportOverrun() {
+	if k.overrunTimer != nil {
+		k.overrunTimer.Stop()
+	}
 	ended := k.ended.Load()
 	if ended == 0 {
 		return

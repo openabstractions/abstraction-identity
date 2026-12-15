@@ -1,3 +1,4 @@
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, rmdir, rm, stat, symlink, unlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

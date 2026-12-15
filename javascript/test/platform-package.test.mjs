@@ -3,6 +3,7 @@
 // and libraryPath() answer before anything is loaded. Each case runs in a child
 // process under a temporary package tree, because module resolution is decided
 // by where the installed copy of this package sits.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';

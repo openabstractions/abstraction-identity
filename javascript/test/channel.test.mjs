@@ -2,6 +2,7 @@
 // Runs on Windows with the built addon and Go on PATH. The receiver is the Go
 // fixture listen/testdata/channelecho, which reports the connections it
 // accepted when its standard input closes.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';

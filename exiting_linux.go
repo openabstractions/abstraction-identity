@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // pfExiting is the kernel's PF_EXITING task flag: do_exit sets it on a thread
@@ -16,6 +18,16 @@ const pfExiting = 0x4
 
 // procRoot is where the thread flags are read; tests point it at a stand-in.
 var procRoot = "/proc"
+
+// readStat reads one thread's stat file; tests replace it.
+var readStat = os.ReadFile
+
+// threadGone reports that a stat read found its thread gone. The file is
+// missing when the thread finished exiting before the open, and the read
+// answers ESRCH when it finished between the open and the read.
+func threadGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}
 
 // flagsRead runs after the thread flags are read and before the task list is
 // read again; tests use it to place a thread or to record the order.
@@ -46,7 +58,7 @@ func processExiting(pid int) (bool, error) {
 	started := make(map[string]string, len(before))
 	for _, tid := range before {
 		flags, start, err := threadStat(tasks + "/" + tid + "/stat")
-		if errors.Is(err, os.ErrNotExist) {
+		if threadGone(err) {
 			started[tid] = "" // the thread finished exiting during the reads
 			continue
 		}
@@ -69,7 +81,7 @@ func processExiting(pid int) (bool, error) {
 			return false, fmt.Errorf("thread %s of pid %d appeared while the thread flags were read", tid, pid)
 		}
 		_, again, err := threadStat(tasks + "/" + tid + "/stat")
-		if errors.Is(err, os.ErrNotExist) {
+		if threadGone(err) {
 			continue
 		}
 		if err != nil {
@@ -101,7 +113,7 @@ func taskIDs(dir string) ([]string, error) {
 // close-parens, so the fields are counted from the last close-paren: state is
 // the first after it.
 func threadStat(name string) (uint64, string, error) {
-	stat, err := os.ReadFile(name)
+	stat, err := readStat(name)
 	if err != nil {
 		return 0, "", err
 	}

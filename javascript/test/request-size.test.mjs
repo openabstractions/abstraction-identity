@@ -6,6 +6,7 @@
 // OA_IPC_OLD_ADDON names an addon built before the stated size, and
 // OA_IPC_OLD_BINDING the folder of an index.js from before it: each mixed pair
 // carries small requests.
+import './runtime-isolation.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';

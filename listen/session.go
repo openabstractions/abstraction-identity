@@ -3,6 +3,7 @@ package listen
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	framing "github.com/openabstractions/abstraction-identity/go/abstraction/ipc/framing"
 	"io"
 	"log"
@@ -68,14 +69,17 @@ type SessionOptions struct {
 	// connection is declined and serves one exchange.
 	MaxSessions int
 	// FirstRequest bounds how long a new connection may take to send its
-	// first header, and how many connections may be waiting to (twice
-	// MaxSessions).
+	// first header. Each connection waiting to send it is charged to its
+	// caller.
 	FirstRequest time.Duration
 	// Capabilities are what this listener's dispatchers read beyond the base
-	// envelope, answered to a client's session hello (IPC-S6):
-	// CapabilityTimeout when every frame it accepts goes to a generated
-	// dispatcher that reads timeout_ms, or is retimed before it is relayed.
+	// envelope, answered to a client's session hello.
+	// CapabilityTimeout is always answered unless PlainFrames is set.
 	Capabilities uint32
+	// PlainFrames marks a listener whose frames go somewhere that does not
+	// read timeout_ms, such as a relay that forwards them unchanged. Every
+	// other listener's frames go to a generated dispatcher, which reads it.
+	PlainFrames bool
 	// MaxRequest is the largest request this endpoint accepts, stated to
 	// every client that opens with a hello or a channel. It is rounded down
 	// to a power of two and bounded by MaxRequestFrame. Zero, or a size not
@@ -98,6 +102,9 @@ type SessionOptions struct {
 func Sessions(l Listener, opts SessionOptions) Listener {
 	// Advertise parking only for the native kept-session registration.
 	opts.Capabilities &^= capabilityParkedWait | capabilityRequestMask
+	if !opts.PlainFrames {
+		opts.Capabilities |= CapabilityTimeout
+	}
 	if stated := requestCapability(opts.MaxRequest); stated != 0 {
 		opts.Capabilities |= stated
 		if opts.Requests == nil {
@@ -117,6 +124,7 @@ func Sessions(l Listener, opts SessionOptions) Listener {
 		opts.FirstRequest = IOIdle()
 	}
 	s := &sessionListener{inner: l, opts: opts, calls: make(chan Conn), done: make(chan struct{}), acceptDone: make(chan struct{}), pending: map[*pendingSessionConn]struct{}{}, sessions: map[*session]struct{}{}}
+	s.unknown = fmt.Sprintf("listener:%p", s)
 	go s.acceptLoop()
 	return s
 }
@@ -128,15 +136,16 @@ type deadlineConn interface {
 }
 
 type sessionListener struct {
-	inner      Listener
-	opts       SessionOptions
+	inner Listener
+	opts  SessionOptions
+	// unknown names this listener's room for callers that cannot be named.
+	unknown    string
 	calls      chan Conn
 	done       chan struct{}
 	acceptDone chan struct{}
 	once       sync.Once
 	mu         sync.Mutex
 	err        error
-	waiting    int
 	pending    map[*pendingSessionConn]struct{}
 	sessions   map[*session]struct{}
 }
@@ -147,6 +156,9 @@ type pendingSessionConn struct {
 	mu     sync.Mutex
 	owned  bool
 	closed bool
+	// refusal is a full caller's count, held until the connection closes:
+	// it is read only to be answered busy.
+	refusal func()
 }
 
 func (p *pendingSessionConn) release() bool {
@@ -215,18 +227,12 @@ func (l *sessionListener) acceptLoop() {
 			return
 		default:
 		}
-		full := l.waiting >= 2*l.opts.MaxSessions
-		if !full {
-			l.waiting++
-			p := &pendingSessionConn{conn: c, done: make(chan struct{}), owned: true}
-			l.pending[p] = struct{}{}
-			l.mu.Unlock()
-			go l.serve(p)
-			continue
-		}
+		// A connection before its first byte is charged to its caller
+		// (prepare), so no count shared by all callers bounds them here.
+		p := &pendingSessionConn{conn: c, done: make(chan struct{}), owned: true}
+		l.pending[p] = struct{}{}
 		l.mu.Unlock()
-		//unchecked: best-effort close of a connection refused for being over the waiting cap
-		c.Close()
+		go l.serve(p)
 	}
 }
 
@@ -377,25 +383,55 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 	}()
 	c := p.conn
 	if _, ok := c.(messageReceiver); ok {
-		l.mu.Lock()
-		l.waiting--
-		l.mu.Unlock()
 		if p.release() {
 			l.deliver(c)
 		}
 		return nil, 0
 	}
+	// A connection unread before its first byte is charged to its caller
+	// until the byte arrives. A caller with no room, or with a wait waiting
+	// for room, is full: its connection is answered busy, and only its own
+	// connections are turned away.
+	// A caller that cannot be named is charged to this listener's unknown
+	// caller, so only unknown callers of this listener are turned away.
+	caller, named := acceptCaller(c)
+	if !named {
+		caller = RequestCaller{kind: "unknown", account: l.unknown}
+	}
+	unread, ok := heldBytes.chargeNew(caller)
+	if !ok {
+		heldBytes.logFull(caller)
+		// A full caller's connection is read to be answered busy where its
+		// request or channel is admitted; past CallerShare of those at
+		// once it is closed unread.
+		refusal, counted := heldBytes.chargeRefusal(caller)
+		if !counted {
+			//unchecked: best-effort close of a full caller's unread connection
+			c.Close()
+			return nil, 0
+		}
+		unread, p.refusal = func() {}, refusal
+	}
+	// A refusal count still held when prepare returns is released here; a
+	// delivered connection or a session takes it and releases it at its end.
+	defer func() {
+		if p.refusal != nil {
+			p.refusal()
+		}
+	}()
 	header, pc, ok := l.firstHeader(p)
-	l.mu.Lock()
-	l.waiting--
-	l.mu.Unlock()
+	unread()
 	if !ok {
 		return nil, 0
 	}
 	s := &session{l: l, pc: pc, done: make(chan struct{})}
+	if named {
+		s.accepted = &caller
+	}
 	l.mu.Lock()
 	admitted := len(l.sessions) < l.opts.MaxSessions
-	if !admitted {
+	// A full caller's session takes no other caller's idle session.
+	if !admitted && p.refusal == nil {
 		for other := range l.sessions {
 			if other.evict() {
 				admitted = true
@@ -433,7 +469,7 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 			prefix = plain[:]
 		}
 		if p.release() {
-			conn := &replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: prefix}
+			conn := &replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: prefix, onClose: p.takeRefusal()}
 			if prefix == nil {
 				// This client read the capabilities in the answer.
 				conn.stated = statedRequest(l.opts.Capabilities)
@@ -443,7 +479,16 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 		return nil, 0
 	}
 	p.release()
+	s.refusal = p.takeRefusal()
 	return s, header
+}
+
+// takeRefusal hands the connection's refusal count to whatever now owns
+// the connection; it is nil when the caller had room.
+func (p *pendingSessionConn) takeRefusal() func() {
+	r := p.refusal
+	p.refusal = nil
+	return r
 }
 
 // firstHeader reads a new connection's first session header. A connection that
@@ -474,7 +519,7 @@ func (l *sessionListener) firstHeader(p *pendingSessionConn) (uint32, deadlineCo
 		//unchecked: SetDeadline's only failure mode is an already-broken connection, which the delivered replayConn's own Read/Write will surface
 		pc.SetDeadline(time.Time{})
 		if p.release() {
-			l.deliver(&replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: []byte{h[0]}})
+			l.deliver(&replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: []byte{h[0]}, onClose: p.takeRefusal()})
 		}
 		return 0, nil, false
 	}
@@ -495,12 +540,24 @@ func (l *sessionListener) firstHeader(p *pendingSessionConn) (uint32, deadlineCo
 // replayConn returns bytes the listener already read before reading on.
 type replayConn struct {
 	deadlineConn
+	// onClose releases a full caller's refusal count, once.
+	onClose   func()
+	closeOnce sync.Once
 	// stated is the request size the client was told, zero when this
 	// connection answered nothing. table counts its requests.
 	stated uint32
 	table  *RequestTable
 	mu     sync.Mutex
 	prefix []byte
+}
+
+func (c *replayConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return c.deadlineConn.Close()
 }
 
 func (c *replayConn) Read(p []byte) (int, error) {
@@ -528,6 +585,9 @@ type session struct {
 	callDone     chan struct{}
 	handoffDone  chan struct{}
 	retiring     bool
+	// rebindAfterCall retires the session after its first exchange, because
+	// its peer's code check could not be performed.
+	rebindAfterCall bool
 	// fresh is a session a hello opened that has not read its first
 	// request header: admission never evicts it, as it never evicts a
 	// session busy with its first request.
@@ -535,7 +595,32 @@ type session struct {
 	done  chan struct{}
 	// channel is set when the client opened a channel (session_calls.go).
 	channel *channelSession
+	// accepted is the caller named when the connection was accepted;
+	// connectionCaller names one from the binding when it is nil.
+	accepted   *RequestCaller
+	callerOnce sync.Once
+	caller     RequestCaller
+	// refusal is a full caller's count, released when the session ends.
+	refusal func()
 }
+
+// connectionCaller is the caller every call on this connection is charged
+// to: its process is the one client of the connection, named once.
+func (s *session) connectionCaller() RequestCaller {
+	s.callerOnce.Do(func() {
+		switch {
+		// An elevated client whose token could not be read at accept is
+		// named by its binding, which knows the account.
+		case s.accepted != nil && (s.accepted.account != "" || s.binding == nil):
+			s.caller = *s.accepted
+		case s.binding != nil:
+			s.caller = CallerOf(s.binding.Captured())
+		}
+	})
+	return s.caller
+}
+
+func (c *sessionCall) connectionCaller() RequestCaller { return c.s.connectionCaller() }
 
 func (s *session) expired() bool {
 	return !s.expires.IsZero() && !time.Now().Before(s.expires)
@@ -606,6 +691,9 @@ func (s *session) run(header uint32) {
 		if s.done != nil {
 			close(s.done)
 		}
+		if s.refusal != nil {
+			s.refusal()
+		}
 	}()
 	answer := sessionAccept
 	if header == sessionHello {
@@ -638,7 +726,26 @@ func (s *session) run(header uint32) {
 		evidenceUntil = s.binding.EvidenceValidUntil()
 	}
 	s.expires = sessionDeadline(boundAt, s.l.opts.MaxAge, evidenceUntil)
+	if s.binding != nil {
+		if peer, err := s.binding.Peer(); err == nil && peer.CodeUnavailable() {
+			// A code check that could not be performed serves one exchange;
+			// the client's next call binds again on a new session.
+			s.rebindAfterCall = true
+		}
+	}
 	if header == channelOpen {
+		// An open channel is charged to its caller while it is open. On a
+		// channel whose caller had no room, each call is answered busy and
+		// the channel retires.
+		if s.binding != nil {
+			caller := s.connectionCaller()
+			if release, ok := heldBytes.chargeNew(caller); ok {
+				defer release()
+			} else {
+				heldBytes.logFull(caller)
+				s.channel.full.Store(true)
+			}
+		}
 		s.runChannel()
 		return
 	}
@@ -693,7 +800,7 @@ func (s *session) run(header uint32) {
 			return
 		}
 		s.mu.Lock()
-		if s.expired() {
+		if s.expired() || s.rebindAfterCall {
 			s.retiring = true
 		}
 		if s.retiring {
@@ -822,6 +929,9 @@ func (c *sessionCall) refuseProof(err error) error {
 	c.broken = true
 	return sendProofRefusal(c.s.pc, err)
 }
+
+// requestExpires is when the call's session binding expires.
+func (c *sessionCall) requestExpires() time.Time { return c.s.expires }
 
 func (c *sessionCall) requestValid() error {
 	if c.s.expired() {

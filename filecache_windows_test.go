@@ -152,7 +152,7 @@ func TestHeldSignatureSurvivesRename(t *testing.T) {
 	}
 	defer oldHeld.Close()
 	oldRename := error(nil)
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		if choice == windows.WTD_CHOICE_FILE {
 			oldRename = os.Rename(oldPath, filepath.Join(dir, "old-moved.exe"))
 		}
@@ -168,7 +168,7 @@ func TestHeldSignatureSurvivesRename(t *testing.T) {
 	}
 	t.Logf("old source native counterexample: held os.Open + VerifyFile rename = %v", oldRename)
 	renamed := false
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		if choice == windows.WTD_CHOICE_FILE && !renamed {
 			if err := os.Rename(path, moved); err != nil {
 				t.Fatalf("rename held signed fixture: %v", err)
@@ -204,7 +204,7 @@ func TestHeldSignatureSurvivesRename(t *testing.T) {
 	// The exported path API still refuses when its requested path changes
 	// during the real native verification, even though the held file is trusted.
 	pathMoved := false
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		if choice == windows.WTD_CHOICE_FILE && !pathMoved {
 			if err := os.Rename(path, filepath.Join(dir, "path-wrapper-held.exe")); err != nil {
 				t.Fatal(err)

@@ -26,6 +26,10 @@ type imageVersion struct {
 	// internalName is InternalName, which the image marker table reads
 	// beside OriginalFilename.
 	internalName string
+	// fileVersion is VS_FIXEDFILEINFO's dwFileVersionMS and LS as four
+	// 16-bit parts; hasFileVersion is set when the block carries it.
+	fileVersion    FileVersion
+	hasFileVersion bool
 }
 
 // Bounds of the version resource reader. A version resource is one
@@ -354,6 +358,7 @@ func parseVersionInfo(data []byte) (imageVersion, error) {
 		}
 	}
 	var version imageVersion
+	version.fileVersion, version.hasFileVersion = fixedFileVersion(root.value)
 	for _, s := range childBlocks(data, table) {
 		switch s.key {
 		case "FileDescription":
@@ -367,4 +372,14 @@ func parseVersionInfo(data []byte) (imageVersion, error) {
 		}
 	}
 	return version, nil
+}
+
+// fixedFileVersion reads dwFileVersionMS and dwFileVersionLS out of a
+// VS_FIXEDFILEINFO value, which starts with the signature 0xFEEF04BD.
+func fixedFileVersion(value []byte) (FileVersion, bool) {
+	if len(value) < 16 || binary.LittleEndian.Uint32(value) != 0xFEEF04BD {
+		return FileVersion{}, false
+	}
+	ms, ls := binary.LittleEndian.Uint32(value[8:]), binary.LittleEndian.Uint32(value[12:])
+	return FileVersion{uint16(ms >> 16), uint16(ms), uint16(ls >> 16), uint16(ls)}, true
 }

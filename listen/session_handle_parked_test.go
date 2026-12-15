@@ -36,6 +36,7 @@ func TestDedicatedParkedUsesVerifiedHelloAndChecksEncodedFrame(t *testing.T) {
 			// into parking explicitly, as the real local listener owner does.
 			server := serveSessions(t, SessionOptions{
 				Capabilities:    test.caps &^ capabilityParkedWait,
+				PlainFrames:     test.caps == 0,
 				localParkedWait: test.caps&capabilityParkedWait != 0,
 			}, Program, echo)
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)

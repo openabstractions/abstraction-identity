@@ -208,6 +208,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, image, u.SID, opts)
 		if err != nil {
 			p.Code = unknown[Code]("code", "verification could not be performed: "+err.Error())
+			p.codeUnchecked = true
 			p.note("code: %v", err)
 			break
 		}

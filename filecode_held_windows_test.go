@@ -105,7 +105,7 @@ func TestVerifyHeldFilePublisherSurvivesJunctionSwap(t *testing.T) {
 	previous := winTrustCall
 	t.Cleanup(func() { winTrustCall = previous })
 	calls := 0
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 		calls++
 		if calls != 1 || choice != windows.WTD_CHOICE_FILE || (*windows.WinTrustFileInfo)(subject).File != windows.Handle(f.Fd()) {
 			t.Fatal("verification did not use only the held handle")
@@ -141,7 +141,7 @@ func TestVerifyHeldFilePublisherClearsOnRefusalAndError(t *testing.T) {
 	t.Cleanup(func() { winTrustCall, versionSource = previousTrust, previousVersion })
 	key := "authenticode-dn-sha256:" + strings.Repeat("a", 64)
 	refused := true
-	winTrustCall = func(choice uint32, subject unsafe.Pointer, _ bool) (trustSigner, error) {
+	winTrustCall = func(choice uint32, subject unsafe.Pointer, _ revocationMode) (trustSigner, error) {
 		if choice != windows.WTD_CHOICE_FILE || (*windows.WinTrustFileInfo)(subject).File != windows.Handle(f.Fd()) {
 			t.Fatal("verification did not use the held handle")
 		}

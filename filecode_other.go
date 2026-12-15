@@ -10,9 +10,9 @@ func verifyOpenFile(*os.File, string, *Options) (Code, Proof, error) {
 	return Code{}, ProofNone, ErrUnimplemented
 }
 
-func verifyHeldFileCaptured(_ *os.File, _ *Options, publisherKey *string) (Code, Proof, error) {
-	if publisherKey != nil {
-		*publisherKey = ""
+func verifyHeldFileCaptured(_ *os.File, _ *Options, keys *SignerKeys) (Code, Proof, error) {
+	if keys != nil {
+		*keys = SignerKeys{}
 	}
 	return Code{}, ProofNone, ErrUnimplemented
 }
@@ -21,6 +21,11 @@ func verifyPathFile(string, *Options) (Code, Proof, error) {
 	return Code{}, ProofNone, ErrUnimplemented
 }
 
-func verifyPathFileCaptured(string, *Options, *string) (Code, Proof, error) {
+func verifyPathFileCaptured(string, *Options, *SignerKeys) (Code, Proof, error) {
 	return Code{}, ProofNone, ErrUnimplemented
+}
+
+// FetchHeldFileRevocation reads revocation only on Windows.
+func FetchHeldFileRevocation(*os.File) (SignerKeys, RevocationState, error) {
+	return SignerKeys{}, RevocationUnknown, ErrUnimplemented
 }

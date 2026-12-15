@@ -136,6 +136,8 @@ const (
 	certEChaining            = 0x800B010A
 	certEUntrustedTestRoot   = 0x800B010D
 	cryptERevocationOffline  = 0x80092013
+	cryptENoRevocationCheck  = 0x80092012
+	certERevocationFailure   = 0x800B010E
 	cryptENotFound           = 0x80092004
 )
 

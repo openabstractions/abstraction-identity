@@ -162,6 +162,7 @@ func pinnedProcessPeer(proc windows.Handle, pid uint32, started time.Time, trans
 		p.Code = unknown[Code]("code", "signature verification was skipped by the caller")
 	} else if code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, image, user.SID, opts); err != nil {
 		p.Code = unknown[Code]("code", "verification could not be performed: "+err.Error())
+		p.codeUnchecked = true
 	} else {
 		p.recordCode(code, verdict, "Authenticode verified the file at the peer's image path, not the image the peer is executing")
 		p.evidenceValidUntil = verifiedAt.Add(codeVerdictLifetime)

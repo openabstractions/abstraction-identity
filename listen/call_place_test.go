@@ -76,6 +76,8 @@ func TestEightyWaitsFromOneCallerRun(t *testing.T) {
 		}()
 		select {
 		case <-waiting:
+		case err := <-ended:
+			t.Fatalf("a wait ended without starting: %v", err)
 		case <-t.Context().Done():
 			t.Fatal("a wait did not start")
 		}
@@ -83,47 +85,6 @@ func TestEightyWaitsFromOneCallerRun(t *testing.T) {
 	admitted(t, admission, appB).Release()
 	close(release)
 	for range eightyWaits {
-		if err := <-ended; err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// Where the system reports no memory pressure, one caller's waits without a
-// place stop at its share, and another caller's wait still runs.
-func TestWaitsKeepTheirShareWithoutAPressureSource(t *testing.T) {
-	underPressure()
-	had := pressureSource.Swap(false)
-	defer pressureSource.Store(had)
-	share := CallerShare()
-	admission := NewCallAdmission(2)
-	release := make(chan struct{})
-	waiting := make(chan struct{})
-	ended := make(chan error, share)
-	for range share {
-		p := admitted(t, admission, appA)
-		go func() {
-			defer p.Release()
-			ended <- WaitWithoutPlace(WithPlace(t.Context(), p), func() error {
-				waiting <- struct{}{}
-				<-release
-				return nil
-			})
-		}()
-		<-waiting
-	}
-	extra := admitted(t, admission, appA)
-	if err := WaitWithoutPlace(WithPlace(t.Context(), extra), func() error { return nil }); err != ErrWaitShare {
-		t.Fatalf("a wait past the caller's share: %v", err)
-	}
-	extra.Release()
-	other := admitted(t, admission, appB)
-	if err := WaitWithoutPlace(WithPlace(t.Context(), other), func() error { return nil }); err != nil {
-		t.Fatalf("another caller's wait: %v", err)
-	}
-	other.Release()
-	close(release)
-	for range share {
 		if err := <-ended; err != nil {
 			t.Fatal(err)
 		}

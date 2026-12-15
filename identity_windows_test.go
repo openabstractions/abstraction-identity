@@ -117,7 +117,7 @@ func signedPipePeer(t *testing.T, replace bool) (*Peer, Code, bool) {
 		}
 		previous := winTrustCall
 		t.Cleanup(func() { winTrustCall = previous })
-		winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation bool) (trustSigner, error) {
+		winTrustCall = func(choice uint32, subject unsafe.Pointer, revocation revocationMode) (trustSigner, error) {
 			if choice == windows.WTD_CHOICE_FILE && !moved {
 				if err := os.Rename(program, filepath.Join(dir, "held-node.exe")); err != nil {
 					t.Fatalf("running-image rename unsupported by this owned fixture: %v", err)
@@ -580,7 +580,7 @@ func TestCodeSignatureOfASignedBinary(t *testing.T) {
 	}
 	defer windows.CloseHandle(f)
 
-	c, verdict := verifyTrust(f, p, false)
+	c, verdict := verifyTrust(f, p, revokeNone)
 	t.Logf("%s: verdict=%s trusted=%v status=%q", signed, verdict, c.Trusted, c.Status)
 	if !c.Trusted || verdict != ProofBound {
 		t.Errorf("Windows does not trust its own %s: %s %q", signed, verdict, c.Status)

@@ -4,11 +4,14 @@ package listen
 
 import (
 	"context"
+	"errors"
 	"net"
 	"syscall"
 )
 
-func writeSignalsClosedPeerPlatform(error) bool { return false }
+// macOS answers a write to a Unix socket whose peer already closed with
+// ENOTCONN where Linux answers EPIPE; a terminal refusal may be queued either way.
+func writeSignalsClosedPeerPlatform(err error) bool { return errors.Is(err, syscall.ENOTCONN) }
 
 func dialFramed(ctx context.Context, path string) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "unix", path)

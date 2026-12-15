@@ -127,7 +127,7 @@ func startOldServer(t *testing.T, serverTLS, clientTLS *tls.Config, reply func([
 	config.MinVersion = tls.VersionTLS13
 	config.NextProtos = []string{Protocol}
 	config.SessionTicketsDisabled = true
-	verifyAdmission(config, remoteTestPin(t, clientTLS))
+	verifyAdmission(config, remoteTestPin(t, clientTLS), false)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

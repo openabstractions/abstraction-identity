@@ -15,20 +15,21 @@ func execPathOf(pid int) (string, error) {
 	return p, err
 }
 
-// TestExecAfterConnectFoolsTheLookupAndTheBindingRefusesIt is the whole point
-// of bind.go, in one file, on one connection.
+// TestExecAfterConnectKeepsTheFirstCaptureAndTheBindingRefusesIt is the whole
+// point of bind.go and the process-instance record, on one connection.
 //
 // The peer connects honestly as this test binary and then replaces itself with
 // /bin/cat. Its pid does not change, its start time does not change, and
 // SO_PEERCRED still names it correctly - so every guard the pid-based path has
-// is satisfied, and it reports /bin/cat at ProofBound. A service that granted
+// is satisfied, and /proc/<pid>/exe now names /bin/cat. A service that granted
 // on "the caller is /bin/cat" would have granted to a program that was never
 // /bin/cat.
 //
-// The binding captured the image path at accept and refuses. Both halves are
-// asserted here so that the difference cannot regress quietly: if a future
-// kernel closes the hole, the first half fails and this comment is wrong.
-func TestExecAfterConnectFoolsTheLookupAndTheBindingRefusesIt(t *testing.T) {
+// The binding captured the image path at accept and refuses. A later lookup
+// of the same process instance answers the path of its first capture
+// (instances_linux.go), the test binary, so it is not fooled either. Both
+// halves are asserted here so that neither can regress quietly.
+func TestExecAfterConnectKeepsTheFirstCaptureAndTheBindingRefusesIt(t *testing.T) {
 	if ok, why := pidfdSupport(); !ok {
 		t.Skipf("this kernel cannot bind a peer at all: %s", why)
 	}
@@ -60,18 +61,18 @@ func TestExecAfterConnectFoolsTheLookupAndTheBindingRefusesIt(t *testing.T) {
 	a.release(t)
 	waitForExe(t, a.pid(), victim)
 
-	t.Run("the lookup is fooled", func(t *testing.T) {
+	t.Run("the lookup keeps the first capture", func(t *testing.T) {
 		p, err := OfConn(conn, &Options{ConnectedAt: at})
 		if err != nil {
 			t.Fatalf("OfConn: %v", err)
 		}
 		got, proof := p.Path.Get()
-		t.Logf("OfHandle says path=%q at %s", got, proof)
-		if got != victim {
-			t.Fatalf("the attack did not land: the lookup says %q, not %q", got, victim)
+		t.Logf("OfHandle says path=%q at %s; /proc names %q", got, proof, victim)
+		if !sameFile(got, self) {
+			t.Fatalf("the lookup says %q, not the first capture %q", got, self)
 		}
-		if err := p.Check(Need{Path: ProofBound}); err != nil {
-			t.Fatalf("the lookup was expected to report the wrong program at ProofBound; it reported %s: %v", proof, err)
+		if proof != ProofBound {
+			t.Fatalf("the first capture came back at %s, not %s", proof, ProofBound)
 		}
 	})
 

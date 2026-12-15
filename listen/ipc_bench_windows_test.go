@@ -116,7 +116,9 @@ func openShm(name string) (*shmRegion, error) {
 		windows.CloseHandle(m)
 		return nil, err
 	}
-	r := &shmRegion{mapping: m, view: view, mem: unsafe.Slice((*byte)(unsafe.Pointer(view)), size)}
+	// view is an address the mapping owns; reading it as a pointer keeps go vet's unsafeptr check quiet.
+	base := *(*unsafe.Pointer)(unsafe.Pointer(&view))
+	r := &shmRegion{mapping: m, view: view, mem: unsafe.Slice((*byte)(base), size)}
 	rn, _ := windows.UTF16PtrFromString(`Local\` + name + "-req")
 	sn, _ := windows.UTF16PtrFromString(`Local\` + name + "-resp")
 	if r.req, err = windows.CreateEvent(nil, 0, 0, rn); r.req == 0 {

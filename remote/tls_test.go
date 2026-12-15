@@ -668,8 +668,8 @@ func TestUnpairedLeafFailsHandshakeWithoutFrame(t *testing.T) {
 			} else {
 				serverAdmit = reject
 			}
-			verifyAdmission(server, serverAdmit)
-			verifyAdmission(client, clientAdmit)
+			verifyAdmission(server, serverAdmit, false)
+			verifyAdmission(client, clientAdmit, false)
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -813,5 +813,100 @@ func remoteTestPin(t *testing.T, config *tls.Config) func(Peer) error {
 			return ErrTrust
 		}
 		return nil
+	}
+}
+
+// pinnedLeaf is a self-signed certificate with no end date, as pairing writes.
+func pinnedLeaf(t *testing.T, name string) tls.Certificate {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "OA runtime"}, DNSNames: []string{name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func pinnedKey(t *testing.T, cert tls.Certificate) [32]byte {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+}
+
+func pinSet(keys ...[32]byte) func(Peer) error {
+	return func(p Peer) error {
+		for _, k := range keys {
+			if p.Key == k {
+				return nil
+			}
+		}
+		return ErrTrust
+	}
+}
+
+// pinnedCall serves serverCert with serverAdmit and dials it with clientCert
+// and clientAdmit, both KeyPinned. It reports the call error and whether the
+// handler ran.
+func pinnedCall(t *testing.T, serverCert, clientCert tls.Certificate, serverAdmit, clientAdmit func(Peer) error, serverName string) (error, bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	budget := 30 * time.Second
+	if deadline, ok := t.Deadline(); ok {
+		budget = time.Until(deadline) / 4
+	}
+	var handled atomic.Bool
+	address := startServer(t, Server{TLS: &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: x509.NewCertPool()}, KeyPinned: true, Admit: serverAdmit, Timeout: budget,
+		Handler: func(_ context.Context, _ Peer, frame []byte) ([]byte, error) { handled.Store(true); return frame, nil }})
+	client, err := (Dialer{TLS: &tls.Config{Certificates: []tls.Certificate{clientCert}, ServerName: serverName}, KeyPinned: true, Admit: clientAdmit, Timeout: budget, MaxFrame: 1024}).Client(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ExchangeFrameContext(ctx, []byte("q"))
+	return err, handled.Load()
+}
+
+func TestKeyPinnedRefusesWhenAdmitAdmitsNoKey(t *testing.T) {
+	server, client := pinnedLeaf(t, "oa-runtime"), pinnedLeaf(t, "oa-runtime")
+	serverKey, clientKey := pinnedKey(t, server), pinnedKey(t, client)
+	if err, handled := pinnedCall(t, server, client, pinSet(clientKey), pinSet(serverKey), "oa-runtime"); err != nil || !handled {
+		t.Fatalf("both keys pinned: %v handled=%v", err, handled)
+	}
+	if err, handled := pinnedCall(t, server, client, pinSet(), pinSet(serverKey), "oa-runtime"); err == nil || handled {
+		t.Fatalf("server with no pinned key admitted the client: %v handled=%v", err, handled)
+	}
+	if err, handled := pinnedCall(t, server, client, pinSet(clientKey), pinSet(), "oa-runtime"); err == nil || handled {
+		t.Fatalf("client with no pinned key admitted the server: %v handled=%v", err, handled)
+	}
+}
+
+func TestKeyPinnedRefusesAChainAndAWrongName(t *testing.T) {
+	client := pinnedLeaf(t, "oa-runtime")
+	clientKey := pinnedKey(t, client)
+	// A certificate issued by a CA, with its key pinned: not self-signed.
+	issued, _ := credentials(t)
+	issuedCert := issued.Certificates[0]
+	if err, handled := pinnedCall(t, issuedCert, client, pinSet(clientKey), pinSet(pinnedKey(t, issuedCert)), "runtime.test"); err == nil || handled {
+		t.Fatalf("issued certificate admitted: %v handled=%v", err, handled)
+	}
+	// A self-signed leaf sent with a second certificate behind it.
+	server := pinnedLeaf(t, "oa-runtime")
+	chained := server
+	chained.Certificate = [][]byte{server.Certificate[0], pinnedLeaf(t, "oa-runtime").Certificate[0]}
+	if err, handled := pinnedCall(t, chained, client, pinSet(clientKey), pinSet(pinnedKey(t, server)), "oa-runtime"); err == nil || handled {
+		t.Fatalf("chain of two admitted: %v handled=%v", err, handled)
+	}
+	// The pinned key under another name than the one dialed.
+	if err, handled := pinnedCall(t, server, client, pinSet(clientKey), pinSet(pinnedKey(t, server)), "other.test"); err == nil || handled {
+		t.Fatalf("wrong name admitted: %v handled=%v", err, handled)
 	}
 }

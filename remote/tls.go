@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +34,12 @@ type Dialer struct {
 	MaxFrame     uint32
 	Admit        func(Peer) error
 	AdmitContext func(context.Context, Peer) error
+	// KeyPinned admits the server by its key alone. The server presents one
+	// self-signed certificate with a valid signature, server-auth usage and the
+	// dialed ServerName, and Admit or AdmitContext decides its key; a key they do
+	// not admit is refused. The certificate's dates and issuer take no part.
+	// RootCAs is unused.
+	KeyPinned bool
 }
 
 // Client returns the ordinary shared framing client over an authenticated TLS
@@ -49,12 +56,22 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 	if _, _, err := net.SplitHostPort(address); err != nil {
 		return listen.FrameClient{}, fmt.Errorf("%w: explicit host:port required", ErrTrust)
 	}
-	if (d.Admit == nil && d.AdmitContext == nil) || config == nil || config.InsecureSkipVerify || config.ServerName == "" || config.RootCAs == nil ||
+	pinned := d.KeyPinned
+	if (d.Admit == nil && d.AdmitContext == nil) || config == nil || config.InsecureSkipVerify || config.ServerName == "" || (config.RootCAs == nil && !pinned) ||
 		(len(config.Certificates) == 0 && config.GetClientCertificate == nil) {
 		return listen.FrameClient{}, fmt.Errorf("%w: server name, roots and client credential required", ErrTrust)
 	}
 	c := config.Clone()
-	c.RootCAs = config.RootCAs.Clone()
+	if config.RootCAs != nil {
+		c.RootCAs = config.RootCAs.Clone()
+	}
+	if pinned {
+		serverName := c.ServerName
+		c.InsecureSkipVerify = true
+		c.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+			return verifyPinned(raw, x509.ExtKeyUsageServerAuth, serverName)
+		}
+	}
 	c.MinVersion = tls.VersionTLS13
 	c.NextProtos = []string{ProtocolV2, Protocol}
 	// A fresh handshake rechecks the configured certificate trust on every call.
@@ -70,10 +87,10 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 		// The TLS handshake and admission share it with the frame exchange.
 		selectedTLS := c.Clone()
 		if d.Admit != nil {
-			verifyAdmission(selectedTLS, d.Admit)
+			verifyAdmission(selectedTLS, d.Admit, pinned)
 		}
 		if d.AdmitContext != nil {
-			verifyAdmission(selectedTLS, func(peer Peer) error { return d.AdmitContext(ctx, peer) })
+			verifyAdmission(selectedTLS, func(peer Peer) error { return d.AdmitContext(ctx, peer) }, pinned)
 		}
 		raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 		if err != nil {
@@ -91,7 +108,7 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 			return nil, fmt.Errorf("%w: %w", ErrTrust, err)
 		}
 		state := conn.ConnectionState()
-		if state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol || len(state.VerifiedChains) == 0 {
+		if state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol || (len(state.VerifiedChains) == 0 && !pinned) {
 			raw.Close()
 			return nil, fmt.Errorf("%w: frame protocol or verified server chain missing", ErrTrust)
 		}
@@ -103,7 +120,8 @@ func (d Dialer) Client(address string) (listen.FrameClient, error) {
 // verifyAdmission retains ordinary TLS verification and any caller verifier.
 // The fixed callback reads the owner's current pin policy on every handshake.
 // It must be bounded and must not mutate TLS configuration or prompt the user.
-func verifyAdmission(config *tls.Config, admit func(Peer) error) {
+// With pinned set, verifyPinned checked the peer in place of a chain.
+func verifyAdmission(config *tls.Config, admit func(Peer) error, pinned bool) {
 	previous := config.VerifyConnection
 	config.VerifyConnection = func(state tls.ConnectionState) error {
 		if previous != nil {
@@ -111,7 +129,7 @@ func verifyAdmission(config *tls.Config, admit func(Peer) error) {
 				return err
 			}
 		}
-		verified, err := peer(state)
+		verified, err := peer(state, pinned)
 		if err != nil {
 			return err
 		}
@@ -159,10 +177,31 @@ type Peer struct {
 	Key         [32]byte
 }
 
-func peer(state tls.ConnectionState) (Peer, error) {
-	if (state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol) || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
+func peer(state tls.ConnectionState, pinned bool) (Peer, error) {
+	if (state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol) || (len(state.VerifiedChains) == 0 && !pinned) || len(state.PeerCertificates) == 0 || (pinned && len(state.PeerCertificates) != 1) {
 		return Peer{}, ErrTrust
 	}
 	cert := state.PeerCertificates[0]
 	return Peer{Certificate: cert, Key: sha256.Sum256(cert.RawSubjectPublicKeyInfo)}, nil
+}
+
+// verifyPinned admits exactly one self-signed certificate whose signature
+// verifies under its own key, which carries usage, and which names host when
+// host is set. Dates and issuer are not checked; admission decides the key.
+// The TLS handshake proves possession of the private key.
+func verifyPinned(raw [][]byte, usage x509.ExtKeyUsage, host string) error {
+	if len(raw) != 1 {
+		return fmt.Errorf("%w: one pinned certificate required", ErrTrust)
+	}
+	cert, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrTrust, err)
+	}
+	if cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) != nil || !slices.Contains(cert.ExtKeyUsage, usage) {
+		return fmt.Errorf("%w: pinned certificate signature or usage", ErrTrust)
+	}
+	if host != "" && cert.VerifyHostname(host) != nil {
+		return fmt.Errorf("%w: pinned certificate name", ErrTrust)
+	}
+	return nil
 }

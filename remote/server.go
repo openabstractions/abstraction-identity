@@ -39,8 +39,14 @@ type Server struct {
 	// The server clones the pool. Nil/error/cancellation refuses; fixed roots
 	// are used only when this callback is nil. TLS verification remains mandatory.
 	ClientRoots func(context.Context) (*x509.CertPool, error)
-	Timeout     time.Duration
-	MaxFrame    uint32
+	// KeyPinned admits a client by its key alone. The client presents one
+	// self-signed certificate with a valid signature and client-auth usage, and
+	// Admit or AdmitContext decides its key; a key they do not admit is refused.
+	// The certificate's dates and issuer take no part. ClientCAs and ClientRoots
+	// are unused.
+	KeyPinned bool
+	Timeout   time.Duration
+	MaxFrame  uint32
 	// MaxRequestFrame separates the request bound from MaxFrame's reply bound.
 	// Zero preserves the legacy MaxFrame bound in both directions.
 	MaxRequestFrame uint32
@@ -99,11 +105,18 @@ func (s Server) Serve(parent context.Context, listener net.Listener) error {
 	c := s.TLS.Clone()
 	c.ClientCAs = s.TLS.ClientCAs.Clone()
 	c.ClientAuth = tls.RequireAndVerifyClientCert
+	pinned := s.KeyPinned
+	if pinned {
+		c.ClientAuth = tls.RequireAnyClientCert
+		c.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+			return verifyPinned(raw, x509.ExtKeyUsageClientAuth, "")
+		}
+	}
 	c.MinVersion = tls.VersionTLS13
 	c.NextProtos = []string{ProtocolV2, Protocol}
 	c.SessionTicketsDisabled = true
 	if s.Admit != nil {
-		verifyAdmission(c, s.Admit)
+		verifyAdmission(c, s.Admit, pinned)
 	}
 	if s.Timeout == 0 {
 		s.Timeout = listen.DefaultFrameTimeout
@@ -158,10 +171,10 @@ func (s Server) serveCall(parent context.Context, raw net.Conn, config *tls.Conf
 	defer finishHandshake()
 	if s.AdmitContext != nil {
 		selected := config.Clone()
-		verifyAdmission(selected, func(peer Peer) error { return s.AdmitContext(handshake, peer) })
+		verifyAdmission(selected, func(peer Peer) error { return s.AdmitContext(handshake, peer) }, s.KeyPinned)
 		config = selected
 	}
-	if s.ClientRoots != nil {
+	if s.ClientRoots != nil && !s.KeyPinned {
 		roots, err := s.ClientRoots(handshake)
 		if err != nil || roots == nil || handshake.Err() != nil {
 			return
@@ -184,7 +197,7 @@ func (s Server) serveCall(parent context.Context, raw net.Conn, config *tls.Conf
 	if conn.SetDeadline(deadline) != nil {
 		return
 	}
-	caller, err := peer(conn.ConnectionState())
+	caller, err := peer(conn.ConnectionState(), s.KeyPinned)
 	if err != nil {
 		return
 	}

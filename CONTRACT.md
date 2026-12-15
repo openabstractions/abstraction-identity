@@ -121,6 +121,15 @@ before any application frame. Held by: `remote/subject_test.go`
 `TestRemoteSubjectRejectsMissingAndInconsistentEvidence`) and
 `remote/tls_test.go` (`TestUnpairedLeafFailsHandshakeWithoutFrame`).
 
+**Paired keys.** With `KeyPinned`, a remote peer is admitted by its leaf key
+alone: one self-signed certificate with a valid signature and the right usage,
+the dialed name for a server, and the live pin through `Admit` or
+`AdmitContext`. A certificate's dates and issuer take no part. A pairing ends
+when the person removes it, and removal is the revocation. A pairing
+certificate OpenAbstractions writes has no end date (RFC 5280 4.1.2.5). Held
+by: `remote/tls_test.go` (`TestKeyPinnedRefusesWhenAdmitAdmitsNoKey`,
+`TestKeyPinnedRefusesAChainAndAWrongName`).
+
 A `Peer` has five attributes — user, process, path, package, code — and each
 one carries a `Proof` saying how hard it would be to make it lie. There is
 no way to read a value without the proof.
@@ -2210,8 +2219,8 @@ machine's trust list holds it.** Ruling
    on Windows, each part escaped as in ID-G1, under ID-G1's items 4, 6 and 7.
    It never equals a `publisher:` subject.
 4. `PublisherOfCode` MUST check that the list still holds the entry at each
-   decision, so a removed entry ends the program's standing at its next
-   call. The list generation joins the Windows verdict cache key. A host
+   check, so a removed entry ends the program's standing at its next
+   call. The list's version is part of the Windows signature-check cache key. A host
    that watches the folder calls `DevTrustChanged` for each change and
    `SetDevTrustWatched`; while no watch reports changes, the list is read at
    every use.

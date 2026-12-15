@@ -81,3 +81,7 @@ func windowsDeveloperMode() bool {
 	value, _, err := key.GetIntegerValue("AllowDevelopmentWithoutDevLicense")
 	return err == nil && value == 1
 }
+
+// DeveloperModeOn reports the machine's Windows Developer Mode switch, the
+// switch the developer-machine rule reads.
+func DeveloperModeOn() bool { return developerMode() }

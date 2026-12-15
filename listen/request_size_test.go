@@ -449,6 +449,7 @@ func TestDeclinedChannelCarriesOneLargeExchange(t *testing.T) {
 }
 
 func TestKeptSessionFollowsTheStatedSize(t *testing.T) {
+	skipUnsignedXPC(t)
 	table := newRequestTable(3*mib, 8*mib)
 	s := serveLarge(t, SessionOptions{MaxRequest: 4 * mib, Requests: table}, DefaultFrameTimeout)
 	server := currentServerExpectation(t)

@@ -135,7 +135,9 @@ inline RuntimeProfileView current_profile_view() {
         if(!::OpenProcessToken(::GetCurrentProcess(),TOKEN_QUERY|TOKEN_IMPERSONATE,&raw))
             throw std::runtime_error("profile view: primary token unavailable");
         ProfileHandle token(raw);PWSTR path=nullptr;
-        const auto status=::SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_NO_PACKAGE_REDIRECTION,token.value,&path);
+        // KF_FLAG_NO_PACKAGE_REDIRECTION; some MinGW headers lack its name.
+        constexpr DWORD no_package_redirection=0x00010000;
+        const auto status=::SHGetKnownFolderPath(FOLDERID_LocalAppData,no_package_redirection,token.value,&path);
         if(FAILED(status)||!path){if(path)::CoTaskMemFree(path);throw std::runtime_error("profile view: known folder unavailable");}
         const std::wstring result(path);::CoTaskMemFree(path);return result;
     },[](const std::wstring& path) {

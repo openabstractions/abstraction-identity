@@ -26,6 +26,9 @@ func TestAnUnsignedRenamedPythonIsStillAnInterpreter(t *testing.T) {
 		t.Skip("no Python interpreter runs here")
 	}
 	dir := t.TempDir()
+	if runtime.GOOS == "darwin" {
+		t.Skip("the hosted macOS Python launcher carries no interpreter marker; the Mach-O marker check below uses a synthetic image")
+	}
 	if runtime.GOOS != "windows" {
 		tool := hostfixture.UnsignedCopy(t, python, dir, "tool", false)
 		requireFacts(t, "python3 copied to tool", classify(tool, identity.Code{}), false, true, identity.ForeignCodeInterpreterImage)

@@ -16,6 +16,21 @@ import (
 	"time"
 )
 
+// skipUnsignedXPC skips a test whose peer proof needs the runtime,
+// library-validation signed test binary scripts/gotest.py runs. A plain
+// `go test` binary, as a published repository's CI builds, lacks it.
+func skipUnsignedXPC(t *testing.T) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Skipf("cannot name the test binary: %v", err)
+	}
+	out, err := exec.Command("/usr/bin/codesign", "-dv", "--verbose=4", exe).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "runtime") || !strings.Contains(string(out), "library-validation") {
+		t.Skipf("XPC peer proof needs a runtime,library signed test binary (scripts/gotest.py); this one is not signed that way: %s", out)
+	}
+}
+
 // handoffFixture runs this test binary under launchd with one Mach service,
 // in role, and returns what that role wrote as its result. gotest.py signs
 // the binary with runtime and library validation (ruling 2026-12-06).
@@ -28,6 +43,7 @@ type handoffJob struct{ dir, label, role string }
 
 func startHandoffFixture(t *testing.T, role string, extra map[string]string) handoffJob {
 	t.Helper()
+	skipUnsignedXPC(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -311,6 +327,7 @@ func TestXPCHandoffFixture(t *testing.T) {
 // ID-M7: a second process handing off under a live id is refused, and the
 // runtime still reaches the real provider.
 func TestXPCHandoffFromAnotherProcessLeavesTheEntry(t *testing.T) {
+	skipUnsignedXPC(t)
 	job := startHandoffFixture(t, "runtime", nil)
 	if got := job.wait(t); got != "real provider" {
 		data, _ := os.ReadFile(filepath.Join(job.dir, "runtime.log"))
@@ -322,6 +339,7 @@ func TestXPCHandoffFromAnotherProcessLeavesTheEntry(t *testing.T) {
 // listener with user and process proven by the kernel and no program; its
 // twin signed runtime,library proves the program.
 func TestUnhardenedXPCCallerProvesUserOnly(t *testing.T) {
+	skipUnsignedXPC(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -385,6 +403,7 @@ func TestXPCHandoffAfterTheChildExitsIsRefused(t *testing.T) {
 // A call pending on a service that stops ends at once, unavailable, well
 // before its own deadline.
 func TestXPCCallEndsWhenTheServiceStops(t *testing.T) {
+	skipUnsignedXPC(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -72,6 +72,7 @@ func TestXPCPinnedServerFixture(t *testing.T) {
 // one higher is refused with ErrServerUntrusted before the server receives a
 // frame (ID-M8).
 func TestXPCPinnedServerInstance(t *testing.T) {
+	skipUnsignedXPC(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

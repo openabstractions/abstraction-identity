@@ -87,6 +87,7 @@ type identity3 struct {
 // unconfirmed client completes a call; a client confirmed to the bootstrap
 // process's instance refuses the session reply from the other pid (ID-M8).
 func TestXPCSessionReplyFromAnotherPid(t *testing.T) {
+	skipUnsignedXPC(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

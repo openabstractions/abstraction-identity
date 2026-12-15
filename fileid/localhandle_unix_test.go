@@ -20,11 +20,18 @@ func openDescriptors(t *testing.T) int {
 	if runtime.GOOS == "darwin" {
 		dir = "/dev/fd"
 	}
-	entries, err := os.ReadDir(dir)
+	// Readdirnames lists the names without stating each descriptor: macOS's
+	// /dev/fd lstat can see a descriptor the runtime closes meanwhile.
+	f, err := os.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(entries)
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(names)
 }
 
 // CAS-LOCAL-HANDLE: FromFile admits the descriptor's volume within the

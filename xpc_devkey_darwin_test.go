@@ -122,6 +122,7 @@ func devSignedCallers(t *testing.T, names ...string) (map[string]string, []byte)
 // subject and its rebuild names the same one; a rotated key for the same
 // publisher names it too; an unlisted key names no publisher.
 func TestXPCDevKeyNamesItsPublisher(t *testing.T) {
+	skipUnsignedXPC(t)
 	listed, listedDER := devSignedCallers(t, "build-1", "build-2")
 	rotated, rotatedDER := devSignedCallers(t, "rotated")
 	unlisted, _ := devSignedCallers(t, "unlisted")

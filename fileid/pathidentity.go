@@ -202,9 +202,15 @@ func resolveExisting(path string, self bool) (string, error) {
 	if path == "" {
 		return "", errors.New("identity: empty path")
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	// An absolute path is only cleaned: filepath.Abs on Windows calls
+	// GetFullPathName, which strips a trailing dot or space from a \\?\
+	// path's folder names and so names the neighbouring folder.
+	abs := path
+	if !filepath.IsAbs(path) {
+		var err error
+		if abs, err = filepath.Abs(path); err != nil {
+			return "", err
+		}
 	}
 	abs = filepath.Clean(abs)
 	existing, rest := abs, ""

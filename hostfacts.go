@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 )
@@ -228,6 +229,11 @@ func programFileNames(program string) fileNames {
 		return fileNames{}
 	}
 	code, _, err := verifyProgramFile(f, path, nil)
+	if errors.Is(err, ErrUnimplemented) {
+		// A platform that verifies no file reads no names; that holds for the stamp.
+		signedInterpreters.keep(f, stamp, fileNames{})
+		return fileNames{}
+	}
 	if err != nil {
 		return fileNames{}
 	}

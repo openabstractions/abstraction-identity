@@ -106,3 +106,21 @@ func TestPackagePathOfAnInstalledPackage(t *testing.T) {
 		t.Fatal("a package that is not installed has a folder")
 	}
 }
+
+// The package-folder check (within) does not place a program in "x." inside
+// a package folder named "x".
+func TestThePackageFolderCheckKeepsAFolderWhoseNameEndsInADot(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"x", "x."} {
+		if err := os.Mkdir(`\\?\`+filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	program := `\\?\` + filepath.Join(dir, "x.", "p.exe")
+	if err := os.WriteFile(program, []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if within(filepath.Clean(program), filepath.Join(dir, "x")) {
+		t.Fatal("a program in x. lies inside the package folder x")
+	}
+}

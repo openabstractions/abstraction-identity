@@ -97,7 +97,7 @@ func stillSameImage(proc, file windows.Handle, want string) error {
 }
 
 // stillSameFile requires the file an open handle names to be at want: the
-// kernel's final path for the handle, with its \\?\ prefix removed, and want
+// kernel's final path for the handle, spelled for an open (winpath.Verbatim), and want
 // must name one file by file identity (samePath, which is SameFile: the
 // volume serial number and file ID). A want in another case, an 8.3 alias or
 // a path through a junction or symbolic link to that file passes; a want that
@@ -107,7 +107,7 @@ func stillSameFile(file windows.Handle, want string) error {
 	if err != nil {
 		return err
 	}
-	return sameFinalPath(got, want)
+	return sameFinalPath(winpath.Verbatim(got), want)
 }
 
 // sameFinalPath is stillSameFile's comparison.

@@ -111,5 +111,7 @@ func resolveLinks(path string) (string, error) {
 	if err := localPath(final); err != nil {
 		return "", err
 	}
-	return final, nil
+	// A folder named with a trailing dot or space keeps the \\?\ spelling
+	// that names it; Win32 parsing would read its neighbour.
+	return winpath.Verbatim(final), nil
 }

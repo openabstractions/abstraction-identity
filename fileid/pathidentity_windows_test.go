@@ -54,3 +54,24 @@ func TestTheOlderFunctionsRefuseAStreamSpelling(t *testing.T) {
 		}
 	}
 }
+
+// A program in the folder "x." is not within its neighbour "x", which Win32
+// parsing would read the folder as; it is within "x." itself.
+func TestWithinKeepsAFolderWhoseNameEndsInADot(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"x", "x."} {
+		if err := os.Mkdir(`\\?\`+filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	program := `\\?\` + filepath.Join(dir, "x.", "p.exe")
+	if err := os.WriteFile(program, []byte("program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Within(program, filepath.Join(dir, "x")); ok {
+		t.Fatalf("a program in x. is within x: %v", err)
+	}
+	if ok, err := Within(program, `\\?\`+filepath.Join(dir, "x.")); !ok || err != nil {
+		t.Fatalf("a program in x. is not within x.: %v", err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/openabstractions/abstraction-identity/fileid"
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 	"golang.org/x/sys/windows"
 )
 
@@ -262,11 +263,14 @@ func processStartTime(proc windows.Handle) (time.Time, error) {
 	return time.Unix(0, creation.Nanoseconds()), nil
 }
 
+// processImagePath is the path the kernel names proc's image by, spelled so
+// a later open reads that file (winpath.Verbatim): a folder "x." keeps its
+// dot, where Win32 parsing would open the neighbouring folder "x".
 func processImagePath(proc windows.Handle) (string, error) {
 	buf := make([]uint16, windows.MAX_LONG_PATH)
 	n := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(proc, 0, &buf[0], &n); err != nil {
 		return "", err
 	}
-	return windows.UTF16ToString(buf[:n]), nil
+	return winpath.Verbatim(windows.UTF16ToString(buf[:n])), nil
 }

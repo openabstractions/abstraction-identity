@@ -913,6 +913,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	// unread, for its turn. The idle clock starts with its first read.
 	caller := k.callerOf(b)
 	if ch, ok := c.(*channelCall); ok && ch.c.full.Load() {
+		k.logBusy(caller, "channel_full")
 		//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
 		k.refuseRequest(n, ErrRequestBusy)
 		k.Close()
@@ -928,6 +929,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 		release, ok := heldBytes.chargeNew(caller)
 		if !ok {
 			heldBytes.logFull(caller)
+			k.logBusy(caller, "caller_full")
 			//unchecked: the receiver reports the refusal; a failed control write leaves the caller with a transport failure
 			k.refuseRequest(n, ErrRequestBusy)
 			k.Close()
@@ -1103,6 +1105,8 @@ func (k *FramedCall) recheckAdmission() error {
 // any other is answered busy. The answer and the wait for the caller's close
 // end at the stalled-I/O limit.
 func (k *FramedCall) notDispatched(frame []byte, err error) (*FramedCall, error) {
+	slog.Info("listen: a request failed its recheck and was not dispatched; its caller may send it again",
+		"caller", k.Caller.String(), "call", k.callID(), "cause", k.recheckCause(err), "error", err)
 	if k.message != nil {
 		if reply, e := stoppingReply(frame); e == nil {
 			//unchecked: the receiver reports the refusal; a failed reply leaves the caller with a transport failure
@@ -1118,6 +1122,43 @@ func (k *FramedCall) notDispatched(frame []byte, err error) (*FramedCall, error)
 	}
 	k.Close()
 	return nil, err
+}
+
+// The causes a failed recheck names in the receiver's log.
+const (
+	causeBindingAge    = "binding_age"
+	causeCallerChanged = "caller_changed"
+	causeContextEnded  = "context_ended"
+)
+
+// recheckCause names what failed in err, an error recheckAdmission returned:
+// the session's binding age, the call's own context, or else the caller,
+// whose process or binding no longer stands.
+func (k *FramedCall) recheckCause(err error) string {
+	switch {
+	case errors.Is(err, errSessionExpired):
+		return causeBindingAge
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return causeContextEnded
+	}
+	return causeCallerChanged
+}
+
+// callID is the call's id on its channel, 0 for a call on its own
+// connection.
+func (k *FramedCall) callID() uint32 {
+	if c, ok := k.conn.(*channelCall); ok {
+		return c.id
+	}
+	return 0
+}
+
+// logBusy writes the receiver's line for a request refused busy because the
+// caller's or all callers' request bytes are full.
+func (k *FramedCall) logBusy(caller RequestCaller, why string) {
+	callerBytes, allBytes := heldBytes.held(caller)
+	slog.Info("listen: a request was refused busy; its caller may send it again", "caller", k.Caller.String(),
+		"call", k.callID(), "cause", why, "caller_bytes", callerBytes, "all_bytes", allBytes)
 }
 
 // refuseRequest tells the caller its request of n bytes was never dispatched.

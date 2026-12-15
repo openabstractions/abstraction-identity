@@ -10,6 +10,7 @@ package identity
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -136,6 +137,10 @@ func startChildClientExit(t *testing.T, name, payload string, exit int) *exec.Cm
 func TestMain(m *testing.M) {
 	if ran, code := loopbackHelperMain(); ran {
 		os.Exit(code)
+	}
+	if os.Getenv(waitStdinEnv) != "" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
 	}
 	if name := os.Getenv(clientEnv); name != "" {
 		os.Exit(runChildClient(name, os.Getenv(clientEnv+"_PAYLOAD")))

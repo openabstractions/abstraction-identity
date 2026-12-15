@@ -453,3 +453,12 @@ var soPeerPIDFD = unix.SO_PEERPIDFD
 var peerPIDFD = func(fd int) (int, error) {
 	return unix.GetsockoptInt(fd, unix.SOL_SOCKET, soPeerPIDFD)
 }
+
+// ConnectionBindingSupported answers ErrNoBinding, with the cause, when this
+// kernel cannot bind an accepted connection to the process that connected.
+func ConnectionBindingSupported() error {
+	if ok, why := pidfdSupport(); !ok {
+		return fmt.Errorf("%w: %s", ErrNoBinding, why)
+	}
+	return nil
+}

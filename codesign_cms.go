@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -102,33 +104,48 @@ func DetachedSignedBy(content, sig, leaf []byte) bool {
 }
 
 func detachedCodeLeaf(image *os.File, name, sigPath string, now time.Time) (Code, Proof, []byte) {
-	imageStamp, _, err := fileStamp(image)
+	code, proof, leaf, err := detachedCodeRead(image, name, sigPath, now, false)
 	if err != nil {
-		return Code{Status: "the image's stamp could not be read: " + err.Error()}, ProofUnsigned, nil
+		return Code{Status: err.Error()}, ProofUnsigned, nil
+	}
+	return code, proof, leaf
+}
+
+// detachedCodeRead is detachedCodeLeaf with every read that failed as its
+// error: the image's stamp or bytes, or a signature file that exists. A
+// missing signature, a malformed or foreign one and changed bytes are
+// verdicts. The image is read through a section reader, so its file offset
+// stays where it was. With held, an image whose stamp changed during the
+// read is an error too; otherwise its verdict stands uncached.
+func detachedCodeRead(image *os.File, name, sigPath string, now time.Time, held bool) (Code, Proof, []byte, error) {
+	imageStamp, info, err := fileStamp(image)
+	if err != nil {
+		return Code{}, ProofNone, nil, fmt.Errorf("the image's stamp could not be read: %w", err)
 	}
 	sig, sigStamp, err := readSignatureFile(sigPath)
 	if os.IsNotExist(err) {
-		return Code{Status: "no signature"}, ProofUnsigned, nil
+		return Code{Status: "no signature"}, ProofUnsigned, nil, nil
 	}
 	if err != nil {
 		slog.Info("identity: detached signature unreadable", "signature", sigPath, "error", err)
-		return Code{Status: "the signature could not be read: " + err.Error()}, ProofUnsigned, nil
+		return Code{}, ProofNone, nil, fmt.Errorf("the signature could not be read: %w", err)
 	}
 	_, keysGen := DevTrustKeys()
 	anchor, anchorGen := currentReleaseSigner()
 	key := imageStamp + "#" + sigStamp + "#" + strconv.FormatUint(keysGen, 10) + "#" + strconv.FormatUint(anchorGen, 10) + "#" + name
 	if v, ok := detachedCache.get(key); ok && (v.until.IsZero() || !now.After(v.until)) {
-		return v.code, v.proof, v.leaf
+		return v.code, v.proof, v.leaf, nil
 	}
-	if _, err := image.Seek(0, io.SeekStart); err != nil {
-		return Code{Status: "the image could not be read: " + err.Error()}, ProofUnsigned, nil
-	}
+	content := io.NewSectionReader(image, 0, info.Size())
 	h := sha256.New()
 	var first [1]byte
-	n, _ := io.ReadFull(image, first[:])
+	n, err := io.ReadFull(content, first[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return Code{}, ProofNone, nil, fmt.Errorf("the image could not be read: %w", err)
+	}
 	h.Write(first[:n])
-	if _, err := io.Copy(h, image); err != nil {
-		return Code{Status: "the image could not be read: " + err.Error()}, ProofUnsigned, nil
+	if _, err := io.Copy(h, content); err != nil {
+		return Code{}, ProofNone, nil, fmt.Errorf("the image could not be read: %w", err)
 	}
 	var digest [32]byte
 	h.Sum(digest[:0])
@@ -139,10 +156,15 @@ func detachedCodeLeaf(image *os.File, name, sigPath string, now time.Time) (Code
 			until = cert.NotAfter
 		}
 	}
-	if stamp, _, err := fileStamp(image); err == nil && stamp == imageStamp {
-		detachedCache.put(key, detachedVerdict{code, proof, leaf, until})
+	stamp, _, err := fileStamp(image)
+	if err != nil || stamp != imageStamp {
+		if held {
+			return Code{}, ProofNone, nil, errors.Join(errors.New("the image changed while it was read"), err)
+		}
+		return code, proof, leaf, nil
 	}
-	return code, proof, leaf
+	detachedCache.put(key, detachedVerdict{code, proof, leaf, until})
+	return code, proof, leaf, nil
 }
 
 // detachedVerdictOf places a verified detached signature on the ladder.

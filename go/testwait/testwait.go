@@ -1,5 +1,6 @@
 // Package testwait waits in tests for an event until the test's own
-// deadline, so a loaded machine slows a test without failing it.
+// deadline, at most ten minutes, so a loaded machine slows a test without
+// failing it and an event that never comes fails it soon.
 package testwait
 
 import (
@@ -8,18 +9,22 @@ import (
 	"time"
 )
 
-// fallback bounds a wait when go test runs without -timeout.
-const fallback = 10 * time.Minute
+// longest bounds one wait, whatever -timeout the whole test binary has.
+const longest = 10 * time.Minute
 
 // Deadline is a little before the test's own deadline, leaving room for the
-// failure report: a twentieth of the time left, at least a second.
+// failure report: a twentieth of the time left, at least a second. It is
+// never more than longest ahead.
 func Deadline(t testing.TB) time.Time {
 	t.Helper()
 	deadline, ok := deadlineOf(t)
 	if !ok {
-		return time.Now().Add(fallback)
+		return time.Now().Add(longest)
 	}
 	margin := max(time.Until(deadline)/20, time.Second)
+	if most := time.Now().Add(longest); most.Before(deadline.Add(-margin)) {
+		return most
+	}
 	return deadline.Add(-margin)
 }
 

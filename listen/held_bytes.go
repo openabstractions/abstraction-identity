@@ -159,6 +159,16 @@ func (a *heldAccount) chargeRefusal(caller RequestCaller) (func(), bool) {
 }
 
 // logFull logs the first refusal for want of room since caller last had room.
+// held reports the bytes caller holds and the bytes all callers hold.
+func (a *heldAccount) held(caller RequestCaller) (callerBytes, allBytes int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, n := range a.callers {
+		allBytes += n
+	}
+	return a.callers[caller], allBytes
+}
+
 func (a *heldAccount) logFull(caller RequestCaller) {
 	a.mu.Lock()
 	first := !a.full[caller]

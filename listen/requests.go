@@ -44,9 +44,12 @@ const (
 	reasonBusy            = uint32(2)
 )
 
-// ErrRequestBusy means the receiver already holds as many large requests as it
-// allows this caller, or all callers. The call was never dispatched.
-var ErrRequestBusy = errors.New("listen: receiver holds too many request bytes")
+// ErrRequestBusy is the receiver's refusal with reason number 2: it
+// dispatched nothing, and the caller may send the request again. The
+// receiver answers it when it holds as many request bytes as it allows this
+// caller or all callers, and when a whole request fails its recheck before
+// dispatch; the receiver's log names the cause.
+var ErrRequestBusy = errors.New("listen: the receiver did not take the request; send it again")
 
 // ErrRequestRefusalProtocol is a refusal control with an unknown reason.
 var ErrRequestRefusalProtocol = errors.New("listen: malformed request refusal")

@@ -4,6 +4,7 @@ package identity
 
 import (
 	"errors"
+	"runtime"
 	"testing"
 )
 
@@ -17,6 +18,9 @@ func TestVerifyFileIsUnimplementedOffWindows(t *testing.T) {
 }
 
 func TestVerifyHeldFilePublisherIsUnimplementedOffWindows(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux verifies a held file by its detached signature")
+	}
 	code, proof, key, err := VerifyHeldFilePublisher(nil, nil)
 	if !errors.Is(err, ErrUnimplemented) || proof != ProofNone || code != (Code{}) || key != "" {
 		t.Fatalf("VerifyHeldFilePublisher = %+v %v %q %v", code, proof, key, err)

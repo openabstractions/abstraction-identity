@@ -707,6 +707,18 @@ it lists, as it does for a peer's image. Every other platform MUST return
 `ErrUnimplemented`. Asserted by
 `TestVerifyHeldFileReadsTheHeldFileAsVerifyFile`.
 
+On Linux, `VerifyHeldFile` and `VerifyHeldFileSigner` MUST check the held
+file's bytes against the detached signature `<path>.p7s`, with the ladder a
+Linux peer's image gets: a listed development certificate stands as its
+publisher, the release certificate as its subject. The path the system names
+for the handle locates the signature and nothing else; a held file that was
+deleted or has no path is an error. The caller's file offset stays where it
+was. A failed read of the image or of an existing signature, and an image
+that changes during the read, MUST be errors. No signature, a malformed or
+foreign one and changed bytes are `ProofUnsigned`. `SignerKeys` stay empty
+and revocation stays `ErrUnimplemented`. Asserted by
+`TestLinuxVerifyHeldFileReadsTheDetachedSignature`.
+
 The internal signed-interpreter reader MUST verify its originally held local
 regular file through the same native policy. Its signature-specific handle
 shares delete and excludes write sharing, allowing an updater's rename during
@@ -928,6 +940,29 @@ of a user and describable at the granularity of a program; a policy that
 needs more sits on top of an LSM policy, since the label from `SO_PEERSEC`
 is the one thing on this platform that names a program and cannot be
 forged by the program itself.
+
+**[ID-U6] A started child is bound through its pidfd.** `BindStartedProcess`
+(Go) builds on Linux with the Darwin preconditions: a caller-owned unreaped
+direct child, captured after Start and before any concurrent Wait or Release.
+It duplicates the pidfd the clone returned and reads, in this order: a
+signal-0 `pidfd_send_signal`; one `/proc/<pid>/stat` read giving a live
+process whose parent is the caller and its start ticks; `/proc/<pid>/status`,
+whose real, effective, saved and filesystem uid and gid MUST equal the
+caller's and whose `CapEff` MUST hold no capability the caller lacks; the
+device and inode of `/proc/<pid>/exe`; then the signal and the start ticks
+again, unchanged. The Binding reports `User` at `kernel`, `Process` at
+`bound` with the start ticks as `Generation`, and a zero `StartTime`. A
+process the caller did not start fails the parent check. A child without a
+pidfd from the clone returns `ErrNoBinding` naming the missing feature.
+`(*Binding).RunsFile(file)` repeats those reads and requires the device and
+inode of `/proc/<pid>/exe` to equal `fstat(file)`. A reaped process returns
+`ErrPeerGone`, and an exec into any other file returns `ErrNotProven`. An
+exec of the same file still runs that file and passes. `RunsFile` conveys no
+rights. Builds other than Linux return `ErrUnimplemented` from `RunsFile`.
+Tests: `TestLinuxStartedProcessRunsItsFile`,
+`TestLinuxStartedProcessExecToAnotherFileRefuses`,
+`TestLinuxStartedProcessReapedIsGone`,
+`TestLinuxBindRefusesAProcessThatIsNotOurChild`.
 
 ## macOS
 
@@ -2012,6 +2047,11 @@ of another type refuses. The models rule (ID-D3) shares its entry walk and
 its trusted set. On Linux and macOS it returns nil. Both refusals wrap
 `errors.ErrUnsupported` and name the folder or file; a zero handle answers
 `fileid.ErrNoFile`.
+`privatedir.CheckHeldChain(file, path)` applies the same rule on Linux to the
+held file and every folder from its folder up to `/`, climbing through `..`
+on held descriptors, with one exception for group write: a component whose
+group is this account's personal group (`privatedir.PersonalGroup`) and that
+carries no access ACL admits; elsewhere it answers `errors.ErrUnsupported`.
 
 `fileid.FromFile(ctx, f)` describes a duplicate of an open descriptor on
 every platform. On Linux and macOS, `FromFile` admits the descriptor's volume

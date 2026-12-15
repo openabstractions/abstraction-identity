@@ -98,6 +98,7 @@ func TestAnotherProgramsCallsRunPastAFullCaller(t *testing.T) {
 	}
 
 	calls("before")
+	waitNoHeldCalls(t)
 	// This program fills its room with an open channel.
 	mine := channelClient(t, s.endpoint)
 	if _, err := mine.ExchangeFrame([]byte("on the channel")); err != nil {
@@ -137,7 +138,30 @@ func TestAnotherProgramsCallsRunPastAFullCaller(t *testing.T) {
 	}
 	held = nil
 	closeChannels()
+	waitNoHeldCalls(t)
 	calls("after")
+}
+
+// waitNoHeldCalls returns once no caller holds room. The listener frees a
+// call's room when it reads the end of its connection, which is after the
+// caller closed it.
+func waitNoHeldCalls(t *testing.T) {
+	t.Helper()
+	for {
+		heldBytes.mu.Lock()
+		callers, freed := len(heldBytes.callers), heldBytes.freed
+		heldBytes.mu.Unlock()
+		if callers == 0 {
+			return
+		}
+		select {
+		case <-freed:
+		case <-t.Context().Done():
+			t.Fatalf("%d callers still hold room", callers)
+		case <-time.After(timeUntilEnd(t)):
+			t.Fatalf("%d callers still hold room", callers)
+		}
+	}
 }
 
 func timeUntilEnd(t *testing.T) time.Duration {

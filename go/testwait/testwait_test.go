@@ -23,3 +23,22 @@ func TestForReturnsTheEvent(t *testing.T) {
 		t.Fatalf("deadline %v is not before the test's own %v", got, own)
 	}
 }
+
+// A binary with a long -timeout still ends one wait after longest.
+func TestDeadlineIsBoundedForALongBinary(t *testing.T) {
+	long := binaryWithDeadline{t, time.Now().Add(longest * 12)}
+	if ahead := time.Until(Deadline(long)); ahead > longest || ahead < longest*9/10 {
+		t.Fatalf("a wait lasts %v", ahead)
+	}
+	short := binaryWithDeadline{t, time.Now().Add(longest / 10)}
+	if ahead := time.Until(Deadline(short)); ahead >= longest/10 {
+		t.Fatalf("a wait of %v outlasts the test", ahead)
+	}
+}
+
+type binaryWithDeadline struct {
+	testing.TB
+	at time.Time
+}
+
+func (b binaryWithDeadline) Deadline() (time.Time, bool) { return b.at, true }

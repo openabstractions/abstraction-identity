@@ -1252,7 +1252,11 @@ and any other thread in the second list answers `ErrNoBinding`. The answer is a 
 `ErrPeerGone`, never `ErrPeerPending`. An AF_UNIX binding pinned with
 `RetainProcess` whose process is exiting rechecks as one whose process has
 exited: it answers with its historical capture
-(RULING-2026-12-22-exiting-peer).
+(RULING-2026-12-22-exiting-peer). When the flags cannot be read because the
+process has finished exiting, the pidfd is read once more: a process it shows
+exited answers as a holder reaped during the reads, its connection closed when
+the socket table shows no holder and `ErrPeerMoved` when the socket is still
+held, and a retained pin answers with its historical capture.
 
 The scan reads only the descriptor tables it may inspect, and only each
 process's main descriptor table. A socket held beside the bound process

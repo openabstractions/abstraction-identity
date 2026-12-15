@@ -2,8 +2,41 @@
 // IPC-S10), for every language that loads this library: one connection per
 // endpoint and server expectation carries every call of this process
 // concurrently, bound once. Reads run on one reader thread that waits in the
-// kernel; each call waits on its own signal. Windows and Linux.
+// kernel; each call waits on its own signal. Channels run on Windows and Linux;
+// the plain exchange at the top serves every platform.
 #include "client_core.h"
+namespace abstraction { namespace ipc_core {
+// The rest of an exchange on a connection answered with a plain header: one
+// frame, or for one-way the server's close.
+oa_ipc_status finish_single(oa_ipc_connection* c, uint32_t max_reply, bool one_way, oa_ipc_reply** reply) {
+    if (one_way) {
+        unsigned char byte;
+        size_t n = 0;
+        const auto status = oa_ipc_read(c, &byte, 1, &n);
+        if (status == OA_IPC_OK && n == 1 && byte == 0xFF) {
+            unsigned char rest[3];
+            size_t got = 0;
+            const auto tail = read_exact(c, rest, sizeof rest, &got);
+            if (tail != OA_IPC_OK) return tail;
+            const unsigned char header[4] = {byte, rest[0], rest[1], rest[2]};
+            if (is_refusal(get_u32(header))) return read_refusal(c, get_u32(header));
+        }
+        return status == OA_IPC_DISCONNECTED ? OA_IPC_OK : status == OA_IPC_OK ? OA_IPC_IO_ERROR : status;
+    }
+    unsigned char header[4];
+    size_t got = 0;
+    auto status = read_exact(c, header, 4, &got);
+    if (status != OA_IPC_OK) return status;
+    const uint32_t length = get_u32(header);
+    if (is_refusal(length)) return read_refusal(c, length);
+    if (length > max_reply || length > kLengthMask) return OA_IPC_INVALID_ARGUMENT;
+    auto out = std::make_unique<oa_ipc_reply>();
+    out->bytes.resize(length);
+    if (length && (status = read_exact(c, out->bytes.data(), length, &got)) != OA_IPC_OK) return status;
+    *reply = out.release();
+    return OA_IPC_OK;
+}
+}}  // namespace abstraction::ipc_core
 #if defined(_WIN32) || defined(__linux__)
 #include <algorithm>
 #include <climits>
@@ -424,37 +457,6 @@ oa_ipc_status channel_call(const std::shared_ptr<Channel>& ch, const unsigned ch
 }
 
 } // namespace
-
-// The rest of an exchange on a connection answered with a plain header: one
-// frame, or for one-way the server's close.
-oa_ipc_status finish_single(oa_ipc_connection* c, uint32_t max_reply, bool one_way, oa_ipc_reply** reply) {
-    if (one_way) {
-        unsigned char byte;
-        size_t n = 0;
-        const auto status = oa_ipc_read(c, &byte, 1, &n);
-        if (status == OA_IPC_OK && n == 1 && byte == 0xFF) {
-            unsigned char rest[3];
-            size_t got = 0;
-            const auto tail = read_exact(c, rest, sizeof rest, &got);
-            if (tail != OA_IPC_OK) return tail;
-            const unsigned char header[4] = {byte, rest[0], rest[1], rest[2]};
-            if (is_refusal(get_u32(header))) return read_refusal(c, get_u32(header));
-        }
-        return status == OA_IPC_DISCONNECTED ? OA_IPC_OK : status == OA_IPC_OK ? OA_IPC_IO_ERROR : status;
-    }
-    unsigned char header[4];
-    size_t got = 0;
-    auto status = read_exact(c, header, 4, &got);
-    if (status != OA_IPC_OK) return status;
-    const uint32_t length = get_u32(header);
-    if (is_refusal(length)) return read_refusal(c, length);
-    if (length > max_reply || length > kLengthMask) return OA_IPC_INVALID_ARGUMENT;
-    auto out = std::make_unique<oa_ipc_reply>();
-    out->bytes.resize(length);
-    if (length && (status = read_exact(c, out->bytes.data(), length, &got)) != OA_IPC_OK) return status;
-    *reply = out.release();
-    return OA_IPC_OK;
-}
 
 bool served_on_channel(const std::string& path, const std::string& key, SessionClock::time_point deadline,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,

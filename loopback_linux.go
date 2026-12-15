@@ -63,6 +63,12 @@ type loopbackLinuxBinding struct {
 	// to inject a failed read.
 	table func(client, server netip.AddrPort) (tcpRow, bool, error)
 	scan  func(inode uint64, uid int) ([]int, error)
+	// image, pinned and exited read the image path and the pidfd on
+	// recheck; nil reads them through processExe, pidfdAlive and
+	// pidfdExited. Tests set them to place a read in the exit window.
+	image  func(pid int) (string, bool, error)
+	pinned func() (bool, error)
+	exited func() (bool, error)
 }
 
 func (b *loopbackLinuxBinding) socketRow() (tcpRow, bool, error) {
@@ -373,7 +379,7 @@ func (b *loopbackLinuxBinding) recheck() error {
 	if len(pids) != 1 || pids[0] != b.pid {
 		return fmt.Errorf("%w: the client socket is now held by %v; it was held by pid %d alone when the connection was accepted", ErrPeerMoved, pids, b.pid)
 	}
-	exe, _, exeErr := processExe(b.pid)
+	exe, _, exeErr := b.processImage()
 	// The scan and the image read named a number. The pidfd taken at accept
 	// still naming that number proves the number belonged to the pinned
 	// process through both reads.
@@ -397,6 +403,12 @@ func (b *loopbackLinuxBinding) recheck() error {
 		// path, before it closes the files or signals the pidfd.
 		if exitingPeer(b.pid, b.alive) {
 			return peerExited(b.pid, b.client.String())
+		}
+		// The process may have finished exiting, and been reaped, before its
+		// thread flags were read. The pidfd and the socket table then answer
+		// as they do above.
+		if answered, err := b.finishedExiting(); answered {
+			return err
 		}
 		return fmt.Errorf("%w: /proc/%d/exe could not be read to recheck %s: %v", ErrNoBinding, b.pid, b.client, exeErr)
 	}
@@ -433,7 +445,49 @@ func (b *loopbackLinuxBinding) emptyHolderRescan(row tcpRow, found bool) (closed
 	return false, nil
 }
 
-func (b *loopbackLinuxBinding) alive() (bool, error) { return pidfdAlive(b.pidfd, b.pid) }
+// finishedExiting asks the pidfd whether the pinned process has exited, and
+// then whether its number is still its own. It answers only for a process
+// that has exited: nil when no descriptor holds the socket any more, which is
+// its close, and ErrPeerMoved when the socket is still held. A failed read
+// answers ErrNoBinding. A process the pidfd shows running is left unanswered.
+func (b *loopbackLinuxBinding) finishedExiting() (bool, error) {
+	exited, err := b.exitedPin()
+	if err != nil {
+		return true, fmt.Errorf("%w: the pidfd pinning pid %d could not be polled to recheck %s: %v", ErrNoBinding, b.pid, b.client, err)
+	}
+	live, err := b.alive()
+	if err != nil {
+		return true, fmt.Errorf("%w: the pidfd pinning pid %d could not be read to recheck %s: %v", ErrNoBinding, b.pid, b.client, err)
+	}
+	if !exited && live {
+		return false, nil
+	}
+	if closed, err := b.closedSince(); closed || err != nil {
+		return true, err
+	}
+	return true, fmt.Errorf("%w: the process pinned as pid %d has exited, and the client socket is still held", ErrPeerMoved, b.pid)
+}
+
+func (b *loopbackLinuxBinding) processImage() (string, bool, error) {
+	if b.image != nil {
+		return b.image(b.pid)
+	}
+	return processExe(b.pid)
+}
+
+func (b *loopbackLinuxBinding) exitedPin() (bool, error) {
+	if b.exited != nil {
+		return b.exited()
+	}
+	return pidfdExited(b.pidfd)
+}
+
+func (b *loopbackLinuxBinding) alive() (bool, error) {
+	if b.pinned != nil {
+		return b.pinned()
+	}
+	return pidfdAlive(b.pidfd, b.pid)
+}
 
 func (b *loopbackLinuxBinding) release() error {
 	if b.pidfd < 0 {

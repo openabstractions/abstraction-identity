@@ -34,6 +34,11 @@ type linuxBinding struct {
 	exe      string
 	image    *linuxUnixImage // absent for a retained TCP loopback pin
 	retained bool
+	// exeOf and pinned read the image path and the pidfd on recheck; nil
+	// reads them through processExe and the pidfd. Tests set them to place a
+	// read in the exit window.
+	exeOf  func(pid int) (string, bool, error)
+	pinned func() (bool, error)
 }
 
 type linuxUnixImage struct {
@@ -169,7 +174,7 @@ func (b *linuxBinding) recheck() error {
 	var image linuxUnixImage
 	var pathErr error
 	if b.image == nil {
-		image.path, _, err = processExe(b.pid)
+		image.path, _, err = b.processImage()
 	} else {
 		image, err = readLinuxUnixImage(b.pid)
 		if err == nil {
@@ -199,6 +204,11 @@ func (b *linuxBinding) recheck() error {
 			}
 			return peerExited(b.pid, "a Unix socket peer")
 		}
+		// The process may have finished exiting, and been reaped, before its
+		// thread flags were read; the pidfd then reads it exited.
+		if live, err := b.alive(); err == nil && !live {
+			return b.afterExit()
+		}
 		return fmt.Errorf("%w: /proc/%d/exe could not be read while the pinned process still runs: %v", ErrNoBinding, b.pid, err)
 	}
 	if image.path != b.exe {
@@ -218,7 +228,17 @@ func (b *linuxBinding) afterExit() error {
 	return ErrPeerGone
 }
 
+func (b *linuxBinding) processImage() (string, bool, error) {
+	if b.exeOf != nil {
+		return b.exeOf(b.pid)
+	}
+	return processExe(b.pid)
+}
+
 func (b *linuxBinding) alive() (bool, error) {
+	if b.pinned != nil {
+		return b.pinned()
+	}
 	live, err := pidfdAlive(b.pidfd, b.pid)
 	if err != nil || !live || (b.retained && b.image == nil) {
 		return live, err

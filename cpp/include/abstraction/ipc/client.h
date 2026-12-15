@@ -22,7 +22,7 @@ enum { OA_IPC_OK = 0, OA_IPC_TIMEOUT = 1, OA_IPC_DISCONNECTED = 2,
        OA_IPC_IO_ERROR = 3, OA_IPC_INVALID_ARGUMENT = 4,
        OA_IPC_NO_MEMORY = 5, OA_IPC_INTERNAL_ERROR = 6, OA_IPC_CANCELLED = 7,
        OA_IPC_UNTRUSTED = 8, OA_IPC_PROOF_UNAVAILABLE = 9,
-       OA_IPC_OPEN_IO_ERROR = 10 };
+       OA_IPC_OPEN_IO_ERROR = 10, OA_IPC_TOO_LARGE = 11, OA_IPC_BUSY = 12 };
 /* ABI version 1: shared native client primitives and local bootstrap. */
 OA_IPC_API uint32_t oa_ipc_version(void);
 /* Optional ABI-1 transport support query; missing symbol means no new features.
@@ -30,7 +30,8 @@ OA_IPC_API uint32_t oa_ipc_version(void);
    library, which may otherwise interpret it as a Unix socket path. */
 enum { OA_IPC_FEATURE_XPC = 1, OA_IPC_FEATURE_RUNTIME_ACTIVATION = 2,
        OA_IPC_FEATURE_SINGLE_EXCHANGE = 4, OA_IPC_FEATURE_OPEN_FAILURE = 8,
-       OA_IPC_FEATURE_TIMED_CALL = 16, OA_IPC_FEATURE_CALLER_BUDGET = 32 };
+       OA_IPC_FEATURE_TIMED_CALL = 16, OA_IPC_FEATURE_CALLER_BUDGET = 32,
+       OA_IPC_FEATURE_LARGE_REQUEST = 64 };
 OA_IPC_API uint32_t oa_ipc_features(void);
 /* Accepted by every timeout_ms entry point. Zero still expires immediately.
    A library without FEATURE_CALLER_BUDGET reads NO_BUDGET as about 49.7 days. */
@@ -197,7 +198,19 @@ OA_IPC_API void oa_ipc_close(oa_ipc_connection*);
    their existing status. XPC never supplies this classification. Calls without
    this flag retain statuses 0..9. The confirmed payload count is unchanged. */
 enum { OA_IPC_CALL_ONE_WAY = 1, OA_IPC_CALL_SINGLE_EXCHANGE = 2,
-       OA_IPC_CALL_REPORT_OPEN_FAILURE = 4 };
+       OA_IPC_CALL_REPORT_OPEN_FAILURE = 4, OA_IPC_CALL_LARGE_REQUEST = 8 };
+/* With FEATURE_LARGE_REQUEST, LARGE_REQUEST says the caller set no maximum of
+   its own, so the endpoint's stated size bounds the request. A request over
+   1 MiB to an endpoint that states none, or over the stated size, returns
+   TOO_LARGE before the request header is written. An endpoint's own refusal
+   returns TOO_LARGE, or BUSY when it already holds as many large requests as it
+   allows; a BUSY call may be sent again. Each means the call was never
+   dispatched, and *sent is zero. The size is read from a channel's answer, so a
+   single exchange or an xpc: endpoint states none.
+   An endpoint may refuse a request of up to 1 MiB for the memory its content
+   takes; that answer is TOO_LARGE or BUSY with or without this flag.
+   Without this flag the refusals of a larger request return INVALID_ARGUMENT, and one
+   over 1 MiB still goes to an endpoint that states no size. */
 typedef struct oa_ipc_reply oa_ipc_reply;
 OA_IPC_API oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length,
     uint32_t timeout_ms, oa_ipc_cancellation*, const oa_ipc_server_expectation*,

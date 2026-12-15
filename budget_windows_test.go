@@ -31,7 +31,7 @@ func TestCodeVerificationsPerAccountAreBounded(t *testing.T) {
 		done.Add(1)
 		go func() {
 			defer done.Done()
-			if _, _, _, err := verifyProcessImageAt(proc, pid, started, image, account, nil); err != nil {
+			if _, _, _, err := verifyProcessImageAt(proc, pid, started, image, 0, account, nil); err != nil {
 				t.Errorf("verify %s for %s: %v", image, account, err)
 			}
 		}()
@@ -47,7 +47,7 @@ func TestCodeVerificationsPerAccountAreBounded(t *testing.T) {
 			t.Fatal("the account's verifications did not all start")
 		}
 	}
-	_, verdict, _, err := verifyProcessImageAt(proc, pid, started, path+".over", account, nil)
+	_, verdict, _, err := verifyProcessImageAt(proc, pid, started, path+".over", 0, account, nil)
 	if !errors.Is(err, errVerificationBudget) || verdict != ProofNone {
 		t.Fatalf("a verification over the account's bound: %v, %v; want errVerificationBudget at none", verdict, err)
 	}

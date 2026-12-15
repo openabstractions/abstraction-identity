@@ -158,6 +158,15 @@ IPC_WIRE_MAX_FRAME = 1073741823
 IPC_DEFAULT_CALL_BUDGET_MS = 5000
 
 
+IPC_REQUEST_MAX_FRAME = 67108864
+
+
+IPC_TOO_LARGE = 11
+
+
+IPC_BUSY = 12
+
+
 @dataclasses.dataclass(kw_only=True)
 class ProofRequirement:
     """Minimum proof for each native Peer attribute. Policy comparison uses the

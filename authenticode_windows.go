@@ -5,10 +5,12 @@ package identity
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -73,6 +75,24 @@ func verifyImage(proc windows.Handle, imagePath string, opts *Options) (Code, Pr
 	// Everything above happened over a span. Check that the span did not
 	// contain a swap.
 	if err := stillSameImage(proc, file, imagePath); err != nil {
+		return Code{}, ProofNone, fmt.Errorf("verification abandoned: %w", err)
+	}
+	return code, verdict, nil
+}
+
+// verifyRecordedImage verifies the image file a process-instance record
+// holds open. The handle names the file the instance runs, which Windows
+// keeps from being written while it is mapped, so no path is read again.
+func verifyRecordedImage(file windows.Handle, imagePath string, opts *Options) (Code, Proof, error) {
+	pathW, err := windows.UTF16PtrFromString(imagePath)
+	if err != nil {
+		return Code{}, ProofNone, err
+	}
+	code, verdict, err := verifyHeld(file, pathW, opts.checkRevocation())
+	if testCode, ok := identityTestTrust(file); ok {
+		code, verdict, err = testCode, ProofBound, nil
+	}
+	if err != nil {
 		return Code{}, ProofNone, fmt.Errorf("verification abandoned: %w", err)
 	}
 	return code, verdict, nil
@@ -144,6 +164,20 @@ func verifyTrustCaptured(file windows.Handle, pathW *uint16, revocation bool, pu
 		File:     file,
 	}
 	signer, err := winTrustCall(windows.WTD_CHOICE_FILE, unsafe.Pointer(&fi), revocation)
+	if err != nil && errors.Is(err, syscall.Errno(certEUntrustedRoot)) {
+		if key, ok := listedDevKey([]byte(signer.leaf), "windows", time.Now()); ok {
+			// The certificate's own names are the developer's choice, and
+			// a release signer's names would match them. The signer names
+			// come from the list entry's publisher instead.
+			name := DevPublisherSubjectPrefix + key.Publisher
+			return Code{Trusted: true, Status: "valid", Subject: name, Issuer: name, CommonName: name, DevKeyID: key.KeyID, DevPublisher: key.Publisher}, ProofBound
+		}
+		// On a developer machine an intact development signature in an
+		// administrator-owned OA install folder reads as unsigned.
+		if DeveloperMachine(file) == nil {
+			return Code{Status: StatusDeveloperMachine, DevMachine: true}, ProofUnsigned
+		}
+	}
 	if err == nil {
 		if publisherKey != nil {
 			*publisherKey = signer.publisherKey
@@ -351,6 +385,10 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 		// Copy strings while the accepted provider state owns the certificate.
 		// A missing helper/state/certificate supplies no publisher evidence.
 		signer = acceptedTrustSigner(data.StateData)
+	} else if errors.Is(err, syscall.Errno(certEUntrustedRoot)) {
+		// The digest and signature verified and only the chain's root is
+		// unknown: the leaf may be a listed development key.
+		signer = acceptedTrustSigner(data.StateData)
 	}
 
 	// Always close the trust state, whatever the verdict, or the provider
@@ -363,6 +401,9 @@ func winTrust(choice uint32, subject unsafe.Pointer, revocation bool) (trustSign
 type trustSigner struct {
 	subject, issuer, publisherKey string
 	name                          leafSubject
+	// leaf is the primary signer's certificate DER, held as a string so
+	// the struct stays comparable.
+	leaf string
 }
 
 // acceptedTrustSigner reads the primary signer (index zero, not its timestamp
@@ -395,7 +436,27 @@ func acceptedTrustSigner(state windows.Handle) trustSigner {
 	}
 	der := acceptedSubjectDER(cert, windows.ReadProcessMemory)
 	name, _ := subjectSigner(der)
-	return trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: publisherKeyOf(der), name: name}
+	return trustSigner{subject: certName(cert, 0), issuer: certName(cert, windows.CERT_NAME_ISSUER_FLAG), publisherKey: publisherKeyOf(der), name: name,
+		leaf: string(acceptedCertificateDER(cert, windows.ReadProcessMemory))}
+}
+
+// acceptedCertificateDER copies the whole certificate's DER out of the
+// borrowed certificate context, nil when any read fails or is unbounded.
+func acceptedCertificateDER(cert *windows.CertContext, read func(windows.Handle, uintptr, *byte, uintptr, *uintptr) error) []byte {
+	copyNative := func(address uintptr, destination unsafe.Pointer, size uintptr) bool {
+		var copied uintptr
+		return address != 0 && read(windows.CurrentProcess(), address, (*byte)(destination), size, &copied) == nil && copied == size
+	}
+	var context windows.CertContext
+	if cert == nil || !copyNative(uintptr(unsafe.Pointer(cert)), unsafe.Pointer(&context), unsafe.Sizeof(context)) ||
+		context.Length == 0 || context.Length > 65536 {
+		return nil
+	}
+	der := make([]byte, context.Length)
+	if !copyNative(uintptr(unsafe.Pointer(context.EncodedCert)), unsafe.Pointer(&der[0]), uintptr(len(der))) {
+		return nil
+	}
+	return der
 }
 
 // P-06 uses the full DER subject Windows accepted, rather than the display CN
@@ -481,7 +542,7 @@ func trustVerdict(err error) (string, Proof) {
 	case trustEBadDigest:
 		return "signed, but the file has been modified since it was signed", ProofInvalid
 	case certEUntrustedRoot, certEUntrustedTestRoot:
-		return "signed by a certificate chaining to a root this machine does not trust", ProofInvalid
+		return StatusUntrustedRoot, ProofInvalid
 	case certEExpired:
 		return "signed by an expired certificate", ProofInvalid
 	case certERevoked:
@@ -493,6 +554,11 @@ func trustVerdict(err error) (string, Proof) {
 	}
 	return "not trusted: " + err.Error(), ProofInvalid
 }
+
+// StatusUntrustedRoot is Code.Status for a signature whose digest and
+// signature verified while its chain ends at a root this machine does not
+// trust, as with a development key missing from the trust list.
+const StatusUntrustedRoot = "signed by a certificate chaining to a root this machine does not trust"
 
 func certName(cert *windows.CertContext, flags uint32) string {
 	n := windows.CertGetNameString(cert, windows.CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nil, nil, 0)

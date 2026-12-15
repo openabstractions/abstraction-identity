@@ -107,6 +107,12 @@ inline constexpr std::int32_t kIpcWireMaxFrame = 1073741823;
 
 inline constexpr std::int32_t kIpcDefaultCallBudgetMs = 5000;
 
+inline constexpr std::int32_t kIpcRequestMaxFrame = 67108864;
+
+inline constexpr std::int32_t kIpcTooLarge = 11;
+
+inline constexpr std::int32_t kIpcBusy = 12;
+
 // Minimum proof for each native Peer attribute. Policy comparison uses the
 // declared native order. A serialized requirement or proof name never supplies
 // caller identity; native bindings derive values from the accepted connection.

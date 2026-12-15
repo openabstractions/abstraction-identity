@@ -3,6 +3,7 @@
 """abstraction.ipc.constants: generated contract types, vocabularies and service clients."""
 
 from ._codec import (
+    IPC_BUSY,
     IPC_CANCELLED,
     IPC_CLIENT_MAX_FRAME,
     IPC_DEFAULT_CALL_BUDGET_MS,
@@ -14,13 +15,16 @@ from ._codec import (
     IPC_NO_MEMORY,
     IPC_OK,
     IPC_PROOF_UNAVAILABLE,
+    IPC_REQUEST_MAX_FRAME,
     IPC_TIMEOUT,
+    IPC_TOO_LARGE,
     IPC_UNTRUSTED,
     IPC_WIRE_MAX_FRAME,
     Refusal,
 )
 
 __all__ = [
+    "IPC_BUSY",
     "IPC_CANCELLED",
     "IPC_CLIENT_MAX_FRAME",
     "IPC_DEFAULT_CALL_BUDGET_MS",
@@ -32,7 +36,9 @@ __all__ = [
     "IPC_NO_MEMORY",
     "IPC_OK",
     "IPC_PROOF_UNAVAILABLE",
+    "IPC_REQUEST_MAX_FRAME",
     "IPC_TIMEOUT",
+    "IPC_TOO_LARGE",
     "IPC_UNTRUSTED",
     "IPC_WIRE_MAX_FRAME",
     "Refusal",

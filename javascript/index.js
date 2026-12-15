@@ -6,11 +6,12 @@ import {addonFile, platformFile, platformIdentity, platformLibrary, platformPack
 import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 // OpenIoError is the optional ABI-1 native open-phase extension (feature 8).
 const require = createRequire(import.meta.url);
-const featureTimedCall = 16;
+const featureTimedCall = 16, featureLargeRequest = 64;
 export const Status = Object.freeze({Ok:ipc.ipcOk, Timeout:ipc.ipcTimeout, Disconnected:ipc.ipcDisconnected,
   IoError:ipc.ipcIoError, InvalidArgument:ipc.ipcInvalidArgument, NoMemory:ipc.ipcNoMemory,
   InternalError:ipc.ipcInternalError, Cancelled:ipc.ipcCancelled, Untrusted:ipc.ipcUntrusted,
-  ProofUnavailable:ipc.ipcProofUnavailable, OpenIoError:10});
+  ProofUnavailable:ipc.ipcProofUnavailable, OpenIoError:10,
+  TooLarge:ipc.ipcTooLarge, Busy:ipc.ipcBusy});
 /** The development addon a source build installs beside this file. */
 const developmentAddon = './native/oa_ipc_node.node';
 /**
@@ -36,9 +37,31 @@ function native() {
   if (!installed) installed = require(addonPath());
   return installed;
 }
+export const FrameErrorCode = Object.freeze({FrameTooLarge:'frame_too_large', RequestBusy:'request_busy'});
+// The next three functions are shared with bun.js and are no public interface.
+/** The typed code of a size refusal, which says the call was never dispatched; '' for another status. */
+export function refusalCode(status) {
+  return status===Status.TooLarge?FrameErrorCode.FrameTooLarge:status===Status.Busy?FrameErrorCode.RequestBusy:'';
+}
+/**
+ * The largest frame a binding takes before it reads the endpoint's answer. At
+ * the default maxFrame the caller set no maximum, and a request over it may be
+ * as large as the endpoint states.
+ */
+export function requestBound(maxFrame, length) {
+  return maxFrame===ipc.ipcDefaultMaxFrame&&length>maxFrame?ipc.ipcRequestMaxFrame:maxFrame;
+}
+/** Throws the refusal of a frame the binding itself does not take. */
+export function checkFrame(frame, maxFrame) {
+  if (!(frame instanceof Uint8Array)) throw new FrameError(Status.InvalidArgument,'frame must be bounded Uint8Array');
+  if (frame.byteLength<=requestBound(maxFrame,frame.byteLength)) return;
+  const status=maxFrame===ipc.ipcDefaultMaxFrame?Status.TooLarge:Status.InvalidArgument;
+  throw new FrameError(status,'frame must be bounded Uint8Array',0,FrameErrorCode.FrameTooLarge);
+}
 export class FrameError extends Error {
-  constructor(status, message, transferred=0) {
+  constructor(status, message, transferred=0, code='') {
     super(message); this.status=status; this.transferred=transferred;
+    if (code) this.code=code;
   }
 }
 /** Runs one native wait under an absolute deadline and an optional AbortSignal. */
@@ -62,7 +85,7 @@ async function waiting(deadline, cancellation, invoke) {
     return await invoke(api,signal,Math.min(0xffffffff,Math.max(0,Math.floor(deadline-performance.now()))));
   } catch (error) {
     const status=stopped==='timeout'&&error.status===Status.Cancelled?Status.Timeout:error.status;
-    throw new FrameError(status??Status.InternalError,error.message,error.transferred??0);
+    throw new FrameError(status??Status.InternalError,error.message,error.transferred??0,(error instanceof FrameError&&error.code)||refusalCode(status));
   } finally { clearTimeout(timer);cancellation?.removeEventListener('abort',abort); }
 }
 export function runtimeEndpoint() { return native().runtimeEndpoint(); }
@@ -144,19 +167,23 @@ export class FrameTransport {
     return new FrameTransport(this.endpoint,{...this,deadline,cancellation});
   }
   #call(frame, reply, timedHead, timedTail) {
-    if (!(frame instanceof Uint8Array)||frame.byteLength>this.maxFrame)
-      return Promise.reject(new FrameError(Status.InvalidArgument,'frame must be bounded Uint8Array'));
+    try { checkFrame(frame,this.maxFrame); } catch (error) { return Promise.reject(error); }
+    const bound=requestBound(this.maxFrame,frame.byteLength), large=bound!==this.maxFrame;
     return waiting(this.deadline??performance.now()+this.timeout,this.cancellation,
       (api,signal,ms)=>{
         if(!this.sessions&&!this.endpoint.startsWith('xpc:')&&
             (typeof api.features!=='function'||!(api.features()&4)))
           throw new FrameError(Status.ProofUnavailable,'native single exchange unavailable');
+        if(large&&(typeof api.features!=='function'||!(api.features()&featureLargeRequest)))
+          throw new FrameError(Status.TooLarge,'request too large for this native addon');
+        // An addon without the feature takes no argument for it.
+        const size=large?[true]:[];
         if(reply&&this.sessions&&!this.endpoint.startsWith('xpc:')&&
             timedHead instanceof Uint8Array&&timedTail instanceof Uint8Array&&
-            timedHead.byteLength+10+timedTail.byteLength<=this.maxFrame&&
+            timedHead.byteLength+10+timedTail.byteLength<=bound&&
             typeof api.callTimed==='function'&&typeof api.features==='function'&&(api.features()&featureTimedCall))
-          return api.callTimed(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,timedHead,timedTail);
-        return api.call(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions);
+          return api.callTimed(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,timedHead,timedTail,...size);
+        return api.call(this.endpoint,frame,ms,signal,this.maxFrame,reply,this.server,this.sessions,...size);
       });
   }
   exchangeFrame(frame) { return this.#call(frame,true); }

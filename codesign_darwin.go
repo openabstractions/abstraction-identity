@@ -79,8 +79,10 @@ static OSStatus ai_verify(const void *token, int tokenlen, const char *requireme
                           char *subject, int subjectlen,
                           char *issuer, int issuerlen,
                           char *path, int pathlen,
+                          unsigned char *leaf, int leafcap, int *leaflen,
                           char *status, int statuslen) {
 	ident[0] = team[0] = subject[0] = issuer[0] = path[0] = status[0] = '\0';
+	*leaflen = 0;
 	*stage = ai_stageGuest;
 
 	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)token, (CFIndex)tokenlen);
@@ -147,8 +149,17 @@ static OSStatus ai_verify(const void *token, int tokenlen, const char *requireme
 
 		CFArrayRef certs = (CFArrayRef)CFDictionaryGetValue(info, kSecCodeInfoCertificates);
 		if (certs != NULL && CFArrayGetCount(certs) > 0) {
-			SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(certs, 0);
-			CFStringRef s = SecCertificateCopySubjectSummary(leaf);
+			SecCertificateRef leafcert = (SecCertificateRef)CFArrayGetValueAtIndex(certs, 0);
+			CFDataRef der = SecCertificateCopyData(leafcert);
+			if (der != NULL) {
+				CFIndex n = CFDataGetLength(der);
+				if (n > 0 && n <= leafcap) {
+					memcpy(leaf, CFDataGetBytePtr(der), (size_t)n);
+					*leaflen = (int)n;
+				}
+				CFRelease(der);
+			}
+			CFStringRef s = SecCertificateCopySubjectSummary(leafcert);
 			ai_cfstring(s, subject, subjectlen);
 			if (s != NULL) {
 				CFRelease(s);
@@ -184,6 +195,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"time"
 	"unsafe"
 )
 
@@ -206,6 +218,8 @@ func verifyAuditToken(token auditToken, opts *Options) (Code, Proof, string, str
 		path    [1024]C.char
 		status  [512]C.char
 		stage   C.int
+		leaf    [65536]C.uchar
+		leafLen C.int
 	)
 
 	var req *C.char
@@ -222,6 +236,7 @@ func verifyAuditToken(token auditToken, opts *Options) (Code, Proof, string, str
 		&subject[0], C.int(len(subject)),
 		&issuer[0], C.int(len(issuer)),
 		&path[0], C.int(len(path)),
+		&leaf[0], C.int(len(leaf)), &leafLen,
 		&status[0], C.int(len(status)),
 	)
 
@@ -246,6 +261,16 @@ func verifyAuditToken(token auditToken, opts *Options) (Code, Proof, string, str
 		// and none of them may carry an identifier or a path out of this
 		// function.
 		return code, verdictOf(st), "", "", nil
+	}
+	if code.TeamID == "" && leafLen > 0 {
+		der := C.GoBytes(unsafe.Pointer(&leaf[0]), leafLen)
+		if key, ok := listedDevKey(der, "darwin", time.Now()); ok {
+			// The certificate's own names are the developer's choice, and
+			// a release signer's names would match them. The signer names
+			// come from the list entry's publisher instead.
+			name := DevPublisherSubjectPrefix + key.Publisher
+			code = Code{Trusted: true, Status: "valid", Subject: name, Issuer: name, CommonName: name, DevKeyID: key.KeyID, DevPublisher: key.Publisher}
+		}
 	}
 	if code.Subject == "" && code.TeamID != "" {
 		// Platform binaries validate against the system's own anchor and

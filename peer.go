@@ -76,6 +76,37 @@ type Peer struct {
 	// object (bindBoxJob, ruling 40's second addendum). A Windows peer in a
 	// box's container without it reports no Box.
 	boxJob bool
+	// image is the process-instance record's image file, where a record
+	// holds the peer's process.
+	image recordedImage
+}
+
+// recordedImage reads the image file a process-instance record names.
+type recordedImage interface {
+	digest() (string, int64, bool)
+	fileKey() (string, bool)
+}
+
+// ImageFileKey is the file identity, in FileKey's form, of the image file
+// the peer's process was first captured running. ok is false where no
+// process-instance record holds the peer's process or the record keeps no
+// file identity.
+func (p *Peer) ImageFileKey() (string, bool) {
+	if p == nil || p.image == nil {
+		return "", false
+	}
+	return p.image.fileKey()
+}
+
+// ImageDigest is the SHA-256, in lower-case hex, and size of the image file
+// the peer's process was first captured running, read by file identity and
+// kept for the life of the process. ok is false where no process-instance
+// record holds the peer's process or the file can no longer be read.
+func (p *Peer) ImageDigest() (digest string, size int64, ok bool) {
+	if p == nil || p.image == nil {
+		return "", 0, false
+	}
+	return p.image.digest()
 }
 
 // User is a security principal. Which fields are populated depends on the
@@ -285,6 +316,16 @@ type Code struct {
 	// and the identifier is Product: the team id was issued by Apple, not
 	// written by the signer. False elsewhere.
 	TeamAnchored bool
+
+	// DevKeyID is the key id of the development trust list entry whose key
+	// signed the image, and DevPublisher the publisher that entry
+	// names. Both are empty for every other signature. Code with DevKeyID set
+	// is Trusted only while the entry stays on the list.
+	DevKeyID     string
+	DevPublisher string
+	// DevMachine reports an intact development signature that
+	// DeveloperMachine admitted; the image reads as unsigned.
+	DevMachine bool
 
 	// TeamID is the Apple Developer team identifier out of the validated
 	// signature on macOS, and empty elsewhere.

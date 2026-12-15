@@ -125,6 +125,8 @@ func TestXPCHandoffFixture(t *testing.T) {
 	}
 	write := func(name, value string) { os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600) }
 	switch role {
+	case "devpublisher":
+		devPublisherFixture(t, service, dir, write)
 	case "provider", "impostor":
 		listener, err := OpenXPCHandoffListener(ctx, service, os.Getenv("OA_HANDOFF_ID"), 1<<16)
 		if role == "impostor" {

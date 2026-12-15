@@ -2175,7 +2175,53 @@ leaf[subject.OU] = "<team>"` with a Developer ID or Mac App Store leaf
 (`PublisherRequirement`; a development certificate does not), checked with
 `SecCodeCheckValidity` on `SecCodeCreateWithXPCMessage`'s code. A team id
 or identifier outside the grammar the requirement quotes names no
-publisher. A peer over a Unix socket stays at `pid` and names none.
+publisher. A peer over a Unix socket stays at `pid` and names none. A code
+that meets no such requirement names a development publisher only through
+ID-G3.
+
+**[ID-G3] A development key names a `dev-publisher:` subject while the
+machine's trust list holds it.** Ruling
+`decisions/RULING-2026-12-16-rights-image-standing-v2.md` and
+`decisions/RULING-2026-12-16-dev-trust-format.md`.
+
+1. The development trust list is the folder `DevTrustFolder()`:
+   `%ProgramData%\OpenAbstractions\dev-trust` on Windows,
+   `/Library/Application Support/OpenAbstractions/dev-trust` on macOS and
+   `/etc/openabstractions/dev-trust` on Linux. It holds one `<key-id>.json`
+   entry per key; the key id is the lowercase hex SHA-256 of the
+   certificate DER on Windows and macOS. `ReadDevTrust` MUST read the folder
+   only when `trustedpath.CheckFolderWithin` passes with `MachineOwners`,
+   and each entry only when `trustedpath.CheckFile` passes; a folder or
+   entry another account can change is ignored with one log line. An entry
+   with an unknown field, over 16 KiB, of another platform, whose name is
+   not its key id, or whose publisher is outside `[A-Za-z0-9 ._:-]` of 1..128
+   characters is refused.
+2. On Windows, when `WinVerifyTrust` verified the embedded signature and
+   refused only its root (`CERT_E_UNTRUSTEDROOT`), the Code MUST carry
+   `DevKeyID` and `DevPublisher` at `bound` only when the primary signer's
+   leaf certificate is a listed entry, is within its validity now and has
+   code-signing usage. On macOS, an XPC peer's Code MUST carry them at
+   `bound` only when the exact message's code satisfies
+   `identifier "<identifier>" and certificate leaf = H"<SHA-1 of the entry's certificate>"`
+   (`DevKeyRequirement`) for such an entry. Its Subject, Issuer and
+   CommonName are `dev-publisher:<publisher>`, taken from the entry; the
+   certificate's own names are the developer's choice and name nothing.
+3. The subject is `dev-publisher:<publisher>/<product>` with `;<OriginalFilename>`
+   on Windows, each part escaped as in ID-G1, under ID-G1's items 4, 6 and 7.
+   It never equals a `publisher:` subject.
+4. `PublisherOfCode` MUST check that the list still holds the entry at each
+   decision, so a removed entry ends the program's standing at its next
+   call. The list generation joins the Windows verdict cache key. A host
+   that watches the folder calls `DevTrustChanged` for each change and
+   `SetDevTrustWatched`; while no watch reports changes, the list is read at
+   every use.
+5. Linux examines no signature: no Linux program names a development
+   publisher.
+
+Held by: `devtrust_test.go`, `devtrust_watch_test.go`,
+`devtrust_sign_windows_test.go` (`TestListedDevKeySignsADevPublisher` over
+a copy of a Windows program signed with a test key),
+`devtrust_sign_darwin_test.go` (`TestDevKeyRequirementMatchesTheSigningKey`).
 
 ## [Limits](https://openabstractions.github.io/reference.html#concept-identity.proof-limits), side by side
 

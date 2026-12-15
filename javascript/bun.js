@@ -1,6 +1,6 @@
 import {createRequire} from 'node:module';
 import {isAbsolute} from 'node:path';
-import {FrameError, Status} from './index.js';
+import {checkFrame, FrameError, refusalCode, requestBound, Status} from './index.js';
 import * as ipc from './js/abstraction/ipc/constants/index.mjs';
 import {platformFile, platformIdentity, platformLibrary, platformPackage} from './platform.js';
 
@@ -115,7 +115,7 @@ async function bounded(deadline, cancellation, request) {
     });
     if (result.status !== Status.Ok) {
       const status = stopped === 'timeout' && result.status === Status.Cancelled ? Status.Timeout : result.status;
-      throw new FrameError(status, result.message || 'native operation failed', result.sent ?? 0);
+      throw new FrameError(status, result.message || 'native operation failed', result.sent ?? 0, refusalCode(status));
     }
     return result;
   } finally {
@@ -224,14 +224,13 @@ export class BunFrameTransport {
   }
 
   async #call(frame, reply, timedHead, timedTail) {
-    if (!(frame instanceof Uint8Array) || frame.byteLength > this.maxFrame) {
-      throw new FrameError(Status.InvalidArgument, 'frame must be bounded Uint8Array');
-    }
+    checkFrame(frame, this.maxFrame);
+    const bound = requestBound(this.maxFrame, frame.byteLength);
     const deadline = this.deadline ?? performance.now() + this.timeout;
-    const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, reply, sessions:this.sessions};
+    const request = {op: 'call', endpoint: this.endpoint, server: this.server, frame, maxFrame: this.maxFrame, bound, reply, sessions:this.sessions};
     if (reply && this.sessions && !this.endpoint.startsWith('xpc:') &&
         timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
-        timedHead.byteLength + 10 + timedTail.byteLength <= this.maxFrame) {
+        timedHead.byteLength + 10 + timedTail.byteLength <= bound) {
       // Copy only the supplied spans, independently of their caller-owned buffers.
       request.timedHead = new Uint8Array(timedHead);
       request.timedTail = new Uint8Array(timedTail);

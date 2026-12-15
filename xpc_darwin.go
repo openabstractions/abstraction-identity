@@ -488,6 +488,29 @@ func BindXPCRequest(request *XPCRequest) (*Binding, error) {
 				"the exact message's code satisfies "+requirement)
 		}
 	}
+	// A program a listed development key signed names that key's
+	// publisher: the exact message's code meets the requirement naming the
+	// key's certificate.
+	if !peer.Code.Known() {
+		keys, _ := DevTrustKeys()
+		for _, key := range keys {
+			requirement, ok := DevKeyRequirement(key, identifier, time.Now())
+			if !ok {
+				continue
+			}
+			text := C.CString(requirement)
+			var status C.int32_t
+			checked := C.oa_xpc_request_check_requirement(native, text, &status)
+			C.free(unsafe.Pointer(text))
+			runtime.KeepAlive(request)
+			if checked == C.OA_XPC_OK && status == 0 {
+				name := DevPublisherSubjectPrefix + key.Publisher
+				peer.Code = attr("code", Code{Subject: name, Issuer: name, CommonName: name, Product: identifier, DevKeyID: key.KeyID, DevPublisher: key.Publisher, Trusted: true, Status: "valid"}, ProofBound,
+					"the exact message's code satisfies "+requirement)
+				break
+			}
+		}
+	}
 	return &Binding{peer: peer, boundAt: time.Now(), inner: &bindingState{inner: &xpcBinder{request: request}}}, nil
 }
 

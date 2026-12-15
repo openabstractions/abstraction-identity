@@ -266,9 +266,10 @@ func (c *channelSession) read() {
 		if c.isMarked() {
 			// Nothing of this request is dispatched; the marker names the
 			// last call that was, and the client repeats this one.
-			if _, err := io.CopyN(io.Discard, c.r, int64(length)); err != nil {
+			if err := c.discard(length); err != nil {
 				return
 			}
+			readBy = time.Time{}
 			continue
 		}
 		select {
@@ -318,9 +319,13 @@ func (c *channelSession) read() {
 				return
 			}
 			if left > 0 {
-				if _, err := io.CopyN(io.Discard, c.r, int64(left)); err != nil {
+				if err := c.discard(left); err != nil {
 					return
 				}
+			}
+			if length > DefaultMaxFrame {
+				// The call's own deadline bounded this read.
+				readBy = time.Time{}
 			}
 		}
 	}
@@ -494,11 +499,12 @@ func (k *channelCall) SetDeadline(t time.Time) error {
 	}
 	k.deadline = t
 	waiting := k.reading
+	err := k.streamDeadline(t)
 	k.mu.Unlock()
 	if waiting {
 		k.wake()
 	}
-	return nil
+	return err
 }
 
 // abort ends a cancelled call's I/O. The channel and the call's slot stay
@@ -510,6 +516,8 @@ func (k *channelCall) abort() {
 		return
 	}
 	k.aborted = true
+	//unchecked: best-effort interrupt of a blocked body read; a failure means the connection is already broken
+	k.streamDeadline(time.Now())
 	k.mu.Unlock()
 	k.wake()
 }

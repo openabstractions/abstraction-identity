@@ -194,6 +194,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         target_compile_features(ipc_session_client PRIVATE cxx_std_17)
         target_compile_definitions(ipc_session_client PRIVATE ABSTRACTION_IPC_TEST_HOOKS ABSTRACTION_IPC_DETAIL_LINK_TIMED)
         target_link_libraries(ipc_session_client PRIVATE abstraction_ipc_session_test Threads::Threads)
+        # Requests over 1 MiB against the Go listener, on the platforms whose
+        # client opens channels. Go serves both endpoints.
+        find_program(GO_EXECUTABLE go)
+        if(GO_EXECUTABLE AND NOT APPLE)
+            add_executable(ipc_request_size test/request_size/main.cpp)
+            target_compile_features(ipc_request_size PRIVATE cxx_std_17)
+            target_link_libraries(ipc_request_size PRIVATE abstraction::ipc Threads::Threads)
+            add_test(NAME RequestSize COMMAND ${CMAKE_COMMAND} -DGO=${GO_EXECUTABLE}
+                -DMODULE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.. -DCLIENT=$<TARGET_FILE:ipc_request_size>
+                -DFIXTURE=${CMAKE_BINARY_DIR}/requestsize${CMAKE_EXECUTABLE_SUFFIX}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/test/request_size/run.cmake)
+            set_tests_properties(RequestSize PROPERTIES TIMEOUT 300)
+        endif()
         add_executable(ipc_server_guard_order test/server_guard_order/main.cpp)
         target_compile_features(ipc_server_guard_order PRIVATE cxx_std_17)
         target_compile_definitions(ipc_server_guard_order PRIVATE ABSTRACTION_IPC_TEST_HOOKS NOMINMAX WIN32_LEAN_AND_MEAN)

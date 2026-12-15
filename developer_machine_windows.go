@@ -1,32 +1,83 @@
 package identity
 
-import "golang.org/x/sys/windows/registry"
+import (
+	"errors"
+	"strings"
 
-// The Developer Mode value, and the machine policy that sets it: when the
-// policy holds a value, Windows follows the policy and Settings locks the
-// switch, so the policy decides.
-const (
-	developerPolicyKey = `SOFTWARE\Policies\Microsoft\Windows\Appx`
-	developerUnlockKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`
-	developerValue     = "AllowDevelopmentWithoutDevLicense"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	"github.com/openabstractions/abstraction-identity/go/trustedpath"
 )
 
-// machineValue reads a DWORD in HKLM's 64-bit view; ok is false when it is
-// absent or unreadable. Tests replace it.
-var machineValue = func(key, name string) (uint64, bool) {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE|registry.WOW64_64KEY)
-	if err != nil {
-		return 0, false
+// ErrDeveloperModeOff is a developer-machine admission refused because
+// Windows Developer Mode is off.
+var ErrDeveloperModeOff = errors.New("Windows Developer Mode is off; development builds start only with Developer Mode on")
+
+// StatusDeveloperMachine is Code.Status for an intact development signature
+// under an untrusted root that DeveloperMachine admitted. Such an image reads
+// as unsigned: its certificate names no publisher.
+const StatusDeveloperMachine = "development signature on a developer machine, read as unsigned"
+
+// developerMode and machineOwnedFile are the machine facts the
+// developer-machine rule reads. Tests replace them.
+var (
+	developerMode    = windowsDeveloperMode
+	machineOwnedFile = func(path string) error {
+		return trustedpath.CheckExecutable(path, trustedpath.MachineOwners())
 	}
-	defer k.Close()
-	v, _, err := k.GetIntegerValue(name)
-	return v, err == nil
+)
+
+// DeveloperMachine reports nil when the held image at file may be read as an
+// unsigned image although it carries an intact development signature whose
+// root this machine does not trust: Windows Developer Mode is on, the file's
+// final path, read from the handle, lies inside OA's per-machine install
+// folder, and that file and every folder above it are owned and changed only
+// by SYSTEM, Administrators and TrustedInstaller.
+func DeveloperMachine(file windows.Handle) error {
+	if !developerMode() {
+		return ErrDeveloperModeOff
+	}
+	path, err := handlePath(file)
+	if err != nil {
+		return err
+	}
+	folder := installFolder()
+	if folder == "" || !insideFolder(path, folder) {
+		return errors.New("it lies outside OpenAbstractions' install folder; development builds start only from there")
+	}
+	if err := machineOwnedFile(path); err != nil {
+		return errors.New("it sits in a folder other users can change (" + err.Error() + "); development builds start only from an administrator-owned folder")
+	}
+	return nil
 }
 
-func developerMachine() bool {
-	if v, ok := machineValue(developerPolicyKey, developerValue); ok {
-		return v == 1
+func insideFolder(path, folder string) bool {
+	inside, err := Within(path, folder)
+	return err == nil && inside
+}
+
+func handlePath(file windows.Handle) (string, error) {
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(file, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if int(n) < len(buf) {
+			return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
+		}
+		buf = make([]uint16, n)
 	}
-	v, ok := machineValue(developerUnlockKey, developerValue)
-	return ok && v == 1
+}
+
+// windowsDeveloperMode reads the machine's Developer Mode switch.
+func windowsDeveloperMode() bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	value, _, err := key.GetIntegerValue("AllowDevelopmentWithoutDevLicense")
+	return err == nil && value == 1
 }

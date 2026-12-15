@@ -20,6 +20,8 @@ constexpr uint32_t kClientMaxFrame = static_cast<uint32_t>(constants::kIpcClient
 constexpr uint32_t kWireMaxFrame = static_cast<uint32_t>(constants::kIpcWireMaxFrame);
 // The receiver's fallback framing budget.
 constexpr uint32_t kDefaultCallBudgetMs = static_cast<uint32_t>(constants::kIpcDefaultCallBudgetMs);
+// The largest request an endpoint may state that it accepts.
+constexpr uint32_t kMaxRequestFrame = static_cast<uint32_t>(constants::kIpcRequestMaxFrame);
 constexpr uint32_t kProofRefusalHeader = 0xFFFFFFFE;
 
 class FrameError : public std::runtime_error {
@@ -113,6 +115,7 @@ inline const char* status_name(Status status) {
     static constexpr const char* names[] = {
         "ok", "timeout", "disconnected", "io_error", "invalid_argument", "no_memory",
         "internal_error", "cancelled", "untrusted", "proof_unavailable", "open_io_error",
+        "too_large", "busy",
     };
     const auto index = static_cast<uint32_t>(status);
     return index < sizeof names / sizeof names[0] ? names[index] : "unknown";
@@ -185,6 +188,9 @@ inline ServerExpectation select_runtime(Deadline deadline, const CancellationTok
 // EOF completion of write_frame is not an application success acknowledgement.
 class FrameTransport {
 public:
+    // max_frame bounds requests and replies. At zero or kDefaultMaxFrame the
+    // caller has set no maximum: replies keep kDefaultMaxFrame, and a request
+    // may be as large as the endpoint states.
     // A configured zero leaves the call unbudgeted.
     explicit FrameTransport(std::string endpoint, uint32_t timeout_ms = 0,
                             uint32_t max_frame = kDefaultMaxFrame)
@@ -255,8 +261,17 @@ private:
     }
     // Nothing is sent: the refusal is the transport's pre-send assertion.
     void check_size(size_t size) const {
+        if (limit_ == kDefaultMaxFrame) {
+            if (size > request_limit(size))
+                throw detail::PreSendFrameError("request too large", Status::TooLarge);
+            return;
+        }
         if (size > limit_ || size > kWireMaxFrame)
             throw detail::PreSendFrameError("frame too large", Status::InvalidArgument);
+    }
+    // The bound this client applies before it reads the endpoint's answer.
+    uint32_t request_limit(size_t size) const {
+        return limit_ == kDefaultMaxFrame && size > kDefaultMaxFrame ? kMaxRequestFrame : limit_;
     }
     std::string endpoint_;
     uint32_t timeout_, limit_;
@@ -277,6 +292,9 @@ private:
         const bool single = !sessions_ && !xpc;
         if (single && !(features & OA_IPC_FEATURE_SINGLE_EXCHANGE))
             throw FrameError("native single-exchange transport unavailable", Status::ProofUnavailable);
+        const bool large = limit_ == kDefaultMaxFrame && frame.size() > kDefaultMaxFrame;
+        if (large && !(features & OA_IPC_FEATURE_LARGE_REQUEST))
+            throw detail::PreSendFrameError("request too large for this native library", Status::TooLarge);
         const bool report_open = !xpc && (features & OA_IPC_FEATURE_OPEN_FAILURE) != 0;
         const auto ms = detail::abi_budget(deadline);
         if (ms == 0) throw FrameError("call deadline expired", Status::Timeout);
@@ -290,7 +308,8 @@ private:
         oa_ipc_reply* raw = nullptr;
         size_t sent = 0;
         const auto flags = (one_way ? OA_IPC_CALL_ONE_WAY : 0) | (single ? OA_IPC_CALL_SINGLE_EXCHANGE : 0) |
-            (report_open ? OA_IPC_CALL_REPORT_OPEN_FAILURE : 0);
+            (report_open ? OA_IPC_CALL_REPORT_OPEN_FAILURE : 0) |
+            (large ? OA_IPC_CALL_LARGE_REQUEST : 0);
         const auto* server = server_ ? &expected : nullptr;
         const auto status = static_cast<Status>(retime_budget && retime && !one_way && !single && !xpc && functions.timed &&
                 (features & OA_IPC_FEATURE_TIMED_CALL)
@@ -301,6 +320,11 @@ private:
         std::unique_ptr<oa_ipc_reply, decltype(&oa_ipc_reply_release)> reply(raw, oa_ipc_reply_release);
         if (status != Status::Ok) {
             if (status == Status::InvalidArgument) throw FrameError("frame too large", status);
+            if (status == Status::TooLarge)
+                throw detail::PreSendFrameError("request too large for " + endpoint_, status);
+            if (status == Status::Busy)
+                throw detail::PreSendFrameError(endpoint_ + " holds too many large requests (busy); the request was not "
+                    "dispatched and may be sent again", status);
             if (status == Status::ProofUnavailable)
                 throw FrameError("frame proof unavailable: receiver caller-proof refusal or local proof facility unavailable", status);
             if (!frame.empty() && report_open && status==Status::OpenIoError)
@@ -327,7 +351,7 @@ struct GeneratedFrameCall {
             std::size_t limit;
             // Each frame stays at its own address across repeated callbacks.
             std::forward_list<std::string> frames;
-        } retiming{build, frame, transport.limit_, {}};
+        } retiming{build, frame, transport.request_limit(frame.size()), {}};
         const auto retime = [](void* context, uint32_t remaining_ms,
                 const void** frame, size_t* length) noexcept -> oa_ipc_status {
             auto& self = *static_cast<Retiming*>(context);

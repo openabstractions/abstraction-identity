@@ -310,6 +310,12 @@ const IPCWireMaxFrame int32 = 1073741823
 
 const IPCDefaultCallBudgetMs int32 = 5000
 
+const IPCRequestMaxFrame int32 = 67108864
+
+const IPCTooLarge int32 = 11
+
+const IPCBusy int32 = 12
+
 // Minimum proof for each native Peer attribute. Policy comparison uses the
 // declared native order. A serialized requirement or proof name never supplies
 // caller identity; native bindings derive values from the accepted connection.

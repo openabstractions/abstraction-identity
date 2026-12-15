@@ -117,6 +117,9 @@ func (c FrameClient) messageFrameCall(ctx context.Context, frame []byte, oneWay 
 	if service == "" && !handoff {
 		return nil, strings.HasPrefix(c.Endpoint, "xpc:"), nil
 	}
+	if uint64(len(frame)) > uint64(frameLimit(c.MaxFrame)) {
+		return nil, true, errRequestTooLarge
+	}
 	if c.Server == nil {
 		return nil, true, ErrServerUntrusted
 	}

@@ -955,7 +955,7 @@ int main(int argc, char** argv) {
             0, &oversized_reply, &oversized_sent) != OA_IPC_INVALID_ARGUMENT || oversized_reply || oversized_sent)
         return 1;
     if (oa_ipc_session_call("x", 1, 100, nullptr, nullptr, &byte, 1, 1,
-            8, &oversized_reply, &oversized_sent) != OA_IPC_INVALID_ARGUMENT || oversized_reply || oversized_sent)
+            16, &oversized_reply, &oversized_sent) != OA_IPC_INVALID_ARGUMENT || oversized_reply || oversized_sent)
         return 1;
     return run_case(TestCase::ordinary) && run_case(TestCase::write_error) &&
         run_case(TestCase::fresh_refusal) && run_case(TestCase::pooled_refusal) &&

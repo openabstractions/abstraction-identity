@@ -13,16 +13,30 @@ export declare const Status: Readonly<{
   ProofUnavailable: 9;
   /** Native opt-in proof that initial stream open failed before any protocol write. */
   OpenIoError: 10;
+  /** The request is larger than the endpoint accepts. The call was never dispatched. */
+  TooLarge: 11;
+  /** The endpoint holds as many large requests as it allows. The call was never dispatched and may be sent again. */
+  Busy: 12;
 }>;
 export type Status = (typeof Status)[keyof typeof Status];
 
 /** The addon file this connector loads, resolved before any native load. */
 export declare function addonPath(): string;
 
+export declare const FrameErrorCode: Readonly<{
+  /** The frame is over the binding's maximum or the endpoint's stated size. The call was never dispatched. */
+  FrameTooLarge: 'frame_too_large';
+  /** The endpoint holds as many large requests as it allows. The call was never dispatched and may be sent again. */
+  RequestBusy: 'request_busy';
+}>;
+export type FrameErrorCode = (typeof FrameErrorCode)[keyof typeof FrameErrorCode];
+
 export declare class FrameError extends Error {
-  constructor(status: Status, message: string, transferred?: number);
+  constructor(status: Status, message: string, transferred?: number, code?: string);
   status: Status;
   transferred: number;
+  /** Typed refusal code, present for a size refusal. */
+  code?: FrameErrorCode | string;
 }
 
 export interface ServerExpectation {
@@ -35,6 +49,7 @@ export interface FrameOptions {
   timeout?: number;
   deadline?: number | null;
   cancellation?: AbortSignal | null;
+  /** Bounds requests and replies. At the default, 1 MiB, a request may be as large as the endpoint states. */
   maxFrame?: number;
   server?: ServerExpectation | null;
   /** Place calls on the endpoint's one channel (the default; FRAMING.md "Channels"); false opens a connection per call. */

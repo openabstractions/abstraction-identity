@@ -144,7 +144,7 @@ func readUint32(r io.Reader) (uint32, int, error) {
 	return binary.BigEndian.Uint32(b[:]), n, nil
 }
 
-// refusalAfterWriteError recognizes only a complete terminal proof refusal.
+// refusalAfterWriteError recognizes only a complete terminal refusal.
 // A receiver may check the request header, send that refusal, and close before
 // the client finishes writing the body. On an opening-header write failure,
 // the receiver may have sent its session answer before the refusal. Other
@@ -160,13 +160,11 @@ func refusalAfterWriteError(ctx context.Context, conn io.Reader, writeErr error,
 	if opening && (header == sessionAccept || header == sessionDecline || header == sessionUnsupported) {
 		header, _, err = readUint32(conn)
 	}
-	if err != nil || header != proofRefusalHeader {
+	if err != nil {
 		return writeErr
 	}
-	refusal := readProofRefusal(conn)
-	var proof *ProofRefusal
-	if errors.As(refusal, &proof) {
-		return proof
+	if refusal, ok := readRefusal(header, conn); ok && completeRefusal(refusal) {
+		return refusal
 	}
 	return writeErr
 }
@@ -394,8 +392,7 @@ func (c FrameClient) sessionCall(ctx context.Context, frame []byte, limit uint32
 			finish()
 			continue
 		}
-		if header == proofRefusalHeader {
-			refusal := readProofRefusal(conn)
+		if refusal, ok := readRefusal(header, conn); ok {
 			finish()
 			return nil, refusal
 		}

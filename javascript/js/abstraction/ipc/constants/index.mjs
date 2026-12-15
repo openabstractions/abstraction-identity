@@ -3,6 +3,7 @@
 // abstraction.ipc.constants: generated contract types, vocabularies and service clients.
 export {
   Refusal,
+  ipcBusy,
   ipcCancelled,
   ipcClientMaxFrame,
   ipcDefaultCallBudgetMs,
@@ -14,7 +15,9 @@ export {
   ipcNoMemory,
   ipcOk,
   ipcProofUnavailable,
+  ipcRequestMaxFrame,
   ipcTimeout,
+  ipcTooLarge,
   ipcUntrusted,
   ipcWireMaxFrame,
 } from "./internal.mjs";

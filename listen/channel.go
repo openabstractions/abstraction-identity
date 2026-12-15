@@ -45,6 +45,9 @@ type channelRegistry struct {
 type channelOpening struct {
 	ready chan struct{}
 	err   error
+	// declined is set when the endpoint knows channels and had none free: a
+	// request that needs its stated size opens its own connection.
+	declined bool
 }
 
 var channels = &channelRegistry{open: map[string]*clientChannel{}, opening: map[string]*channelOpening{}, older: map[string]time.Time{}}
@@ -118,15 +121,20 @@ func (c FrameClient) channels(length int) bool {
 // is open. errNoChannel sends the call to the older forms.
 func (c FrameClient) channelCall(ctx context.Context, frame []byte, limit uint32, oneWay bool, timed func(int64) ([]byte, error)) ([]byte, error) {
 	key := c.poolKey()
+	asks := uint64(len(frame)) > uint64(limit)
 	for attempt := 0; attempt < sessionAttempts; attempt++ {
-		ch, plain, err := c.channel(ctx, key)
+		ch, plain, err := c.channel(ctx, key, asks)
 		if err != nil {
 			return nil, err
 		}
 		if plain != nil {
 			return c.plainOnChannel(ctx, plain, frame, limit, oneWay, timed)
 		}
-		send, err := timedFrame(ctx, frame, timed, ch.capabilities, limit)
+		request := c.requestLimit(ch.capabilities)
+		if uint64(len(frame)) > uint64(request) {
+			return nil, errRequestTooLarge
+		}
+		send, err := timedFrame(ctx, frame, timed, ch.capabilities, timedLimit(frame, request, ch.capabilities))
 		if err != nil {
 			return nil, err
 		}
@@ -146,7 +154,11 @@ func (c FrameClient) channelCall(ctx context.Context, frame []byte, limit uint32
 // receiver declined the channel.
 func (c FrameClient) plainOnChannel(ctx context.Context, conn *serverConn, frame []byte, limit uint32, oneWay bool, timed func(int64) ([]byte, error)) ([]byte, error) {
 	defer conn.Close()
-	send, err := timedFrame(ctx, frame, timed, conn.capabilities, limit)
+	request := c.requestLimit(conn.capabilities)
+	if uint64(len(frame)) > uint64(request) {
+		return nil, errRequestTooLarge
+	}
+	send, err := timedFrame(ctx, frame, timed, conn.capabilities, timedLimit(frame, request, conn.capabilities))
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +167,7 @@ func (c FrameClient) plainOnChannel(ctx context.Context, conn *serverConn, frame
 		return nil, err
 	}
 	defer stop()
-	if err := writeFrame(conn, send, limit); err != nil {
+	if err := writeFrame(conn, send, request); err != nil {
 		return nil, refusalAfterWriteError(ctx, conn, err, false)
 	}
 	if oneWay {
@@ -166,8 +178,9 @@ func (c FrameClient) plainOnChannel(ctx context.Context, conn *serverConn, frame
 
 // channel returns the endpoint's open channel, opening one when there is
 // none. Concurrent first calls wait for one opening. A declined opening
-// returns its connection for the opener's one plain exchange.
-func (c FrameClient) channel(ctx context.Context, key string) (*clientChannel, *serverConn, error) {
+// returns its connection for the opener's one plain exchange. asks is a
+// request over the caller's own maximum, which needs an endpoint's answer.
+func (c FrameClient) channel(ctx context.Context, key string, asks bool) (*clientChannel, *serverConn, error) {
 	for {
 		channels.mu.Lock()
 		if ch := channels.open[key]; ch != nil {
@@ -178,7 +191,7 @@ func (c FrameClient) channel(ctx context.Context, key string) (*clientChannel, *
 			channels.mu.Unlock()
 			select {
 			case <-op.ready:
-				if op.err != nil {
+				if op.err != nil && !(asks && op.declined) {
 					// The opener's failure is its own; this call decides
 					// by the endpoint's answer or opens again.
 					if errors.Is(op.err, errNoChannel) {
@@ -202,7 +215,7 @@ func (c FrameClient) channel(ctx context.Context, key string) (*clientChannel, *
 		channels.mu.Unlock()
 		op.err = err
 		if plain != nil {
-			op.err = errNoChannel
+			op.err, op.declined = errNoChannel, true
 		}
 		close(op.ready)
 		if ch != nil {
@@ -450,6 +463,14 @@ func (ch *clientChannel) read() {
 			refusal := readProofRefusal(ch.r)
 			var proof *ProofRefusal
 			if !errors.As(refusal, &proof) {
+				ch.end(refusal)
+				return
+			}
+			ch.deliver(id, callResult{err: refusal})
+			continue
+		case word == callRefused:
+			refusal := readRequestRefusal(ch.r)
+			if !completeRefusal(refusal) {
 				ch.end(refusal)
 				return
 			}

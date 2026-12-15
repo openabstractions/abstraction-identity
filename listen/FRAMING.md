@@ -21,6 +21,8 @@ The client sends `0xBFFFFFFE` alone; a channel receiver answers `0xA0000000` wit
 
 `Sessions(listener, SessionOptions)` serves channels: each call arrives from `Accept` as its own `Conn`, and `ReceiveFramed`, `Reply`, `WaitContext` and `Close` serve it unchanged. `ReceiveFramed` checks the need against the channel's binding for every call; a refusal ends that call only. A client cancel ends the call's `WaitContext`, and its `Reply` reports the caller closed. A handler's `Close` without a reply sends the ended control, which the client reads as a lost reply. The channel retires at its idle limit, its binding's age or evidence expiry, or to admit another; calls above the marker's id repeat on a new channel. A receiver that predates channels refuses the opening word as oversized; the client then uses the older forms with it for 30 seconds.
 
+`SessionOptions.MaxRequest` states a request size above 1 MiB in the capability answer, and `SessionOptions.Requests` is the `RequestTable` that counts those requests against the caller (`IPC-F2`). `FramedCall.KeepRequest` hands the count to an operation that keeps the content past `Close`. `FramedCall.Weigh` raises the count to the memory the request's decoding takes, or refuses the call; a service calls it before it decodes. A client sends up to the stated size unless its `MaxFrame` is set, and reads a refusal as `ErrFrameTooLarge` or `ErrRequestBusy`. XPC endpoints state no size and keep 1 MiB.
+
 When the listener closes, each open channel closes its connection at once. Calls still in flight on that channel fail with a closed connection, and the endpoint admits no new dials. The binding and its slot stay held until each dispatched call closes.
 
 On Windows, every pipe end `listen` returns (`Accept`, `Dial`, `HandedPipe`) writes through its own overlapped operation while reads stay on Go's poller: Go's `os.File` keeps one offset for both directions of a pipe. One goroutine may read while another writes, as `net.Conn` promises; `TestPipeEndsReadWhileTheyWrite` checks it. An idle channel waits in the kernel and wakes nothing.
@@ -50,6 +52,9 @@ Clients require all six bytes and validate both tokens before reporting caller-p
 
 `ExchangeFrame` sends a request and reads exactly one response frame, then closes its connection. `FramedCall.Reply` sends exactly one response and waits for the client to close, draining Windows writes without an extra acknowledgement byte. The provider must then close the call. A repeated Reply call returns the first result and never emits a second response. Additional request/response frames are unsupported. Trailing bytes received while waiting for EOF are an error; clients do not promise to inspect bytes beyond the first complete exchange response.
 
+Every Go call reports `ErrRequestNotSent` beside `ErrFrameTooLarge` or
+`ErrRequestBusy` when the request itself was refused; `ErrFrameTooLarge` alone
+is a reply over the caller's maximum (`IPC-D4`).
 Go calls through an explicit custom `FrameClient.Dialer` classify delivery
 failures through `errors.Is`: `ErrRequestNotSent` proves failure before any
 application-frame write attempt; `ErrRequestUncertain` means a write was

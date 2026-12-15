@@ -109,6 +109,12 @@ export const ipcWireMaxFrame = 1073741823;
 
 export const ipcDefaultCallBudgetMs = 5000;
 
+export const ipcRequestMaxFrame = 67108864;
+
+export const ipcTooLarge = 11;
+
+export const ipcBusy = 12;
+
 // A BOM inside a JSON string is data, not a stream signature.
 const DEC = new TextDecoder("utf-8", {ignoreBOM: true});
 const DEPTH_LIMIT = 64;

@@ -5,12 +5,13 @@ import (
 	"time"
 )
 
-// WithDefaults fills the unset frame size and snapshots independently supplied
+// WithDefaults fills the unset frame size, which then bounds replies while the
+// endpoint's answer bounds requests, and snapshots independently supplied
 // server expectations. The duration parameter is retained for compatibility.
 // Callers set an explicit budget with Timeout or a call context.
 func (c FrameClient) WithDefaults(_ time.Duration, maxFrame uint32) FrameClient {
 	if c.MaxFrame == 0 {
-		c.MaxFrame = maxFrame
+		c.MaxFrame, c.defaultMax = maxFrame, maxFrame
 	}
 	if c.Server != nil {
 		server := *c.Server

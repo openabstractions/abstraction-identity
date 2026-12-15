@@ -236,7 +236,7 @@ func TestExistingServerConnectionVerifierRejectsBeforeFrame(t *testing.T) {
 	var verified, frames, pins atomic.Int32
 	refusal := errors.New("existing server connection verifier")
 	server.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || state.NegotiatedProtocol != Protocol {
+		if len(state.VerifiedChains) == 0 || state.NegotiatedProtocol != ProtocolV2 && state.NegotiatedProtocol != Protocol {
 			t.Error("ordinary TLS verification missing")
 		}
 		verified.Add(1)

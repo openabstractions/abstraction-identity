@@ -39,7 +39,7 @@ func countVerifications(t *testing.T, stub func(windows.Handle, string, *Options
 	var count atomic.Int32
 	clearVerdicts()
 	previous := verifyFile
-	verifyFile = func(proc windows.Handle, path string, opts *Options) (Code, Proof, error) {
+	verifyFile = func(proc, _ windows.Handle, path string, opts *Options) (Code, Proof, error) {
 		count.Add(1)
 		return stub(proc, path, opts)
 	}
@@ -145,7 +145,8 @@ func TestBindingRetainsCachedVerdictDeadline(t *testing.T) {
 	if _, _, err := verifyProcessImage(proc, uint32(child.Process.Pid), started, path, nil); err != nil {
 		t.Fatal(err)
 	}
-	key := codeVerdictKey{pid: uint32(child.Process.Pid), started: started.UnixNano(), image: path}
+	_, devTrust := DevTrustKeys()
+	key := codeVerdictKey{pid: uint32(child.Process.Pid), started: started.UnixNano(), image: path, devTrust: devTrust, developerMode: developerMode()}
 	codeVerdicts.Lock()
 	entry := codeVerdicts.entries[key]
 	if entry == nil {
@@ -215,7 +216,7 @@ func TestCodeVerdictRefreshAheadKeepsOriginalBindingDeadline(t *testing.T) {
 	}
 	// Refresh failure cannot return the old still-unexpired verdict.
 	now = now.Add(codeVerdictLifetime - codeVerdictRefreshAhead)
-	verifyFile = func(windows.Handle, string, *Options) (Code, Proof, error) {
+	verifyFile = func(windows.Handle, windows.Handle, string, *Options) (Code, Proof, error) {
 		return Code{}, ProofNone, errors.New("refresh refused")
 	}
 	failed, err := Bind(Handle(server), &Options{ConnectedAt: connected})
@@ -427,5 +428,33 @@ func TestSignedPeerIsVerifiedOncePerProcess(t *testing.T) {
 	t.Logf("later bindings: %v", later)
 	if slowest := later[len(later)-1]; slowest > laterBindBound {
 		t.Fatalf("a later binding took %v, above %v", slowest, laterBindBound)
+	}
+}
+
+// A Developer Mode change decides the image afresh.
+func TestCodeVerdictFollowsDeveloperMode(t *testing.T) {
+	mode := developerMode
+	t.Cleanup(func() { developerMode = mode })
+	count := countVerifications(t, func(windows.Handle, string, *Options) (Code, Proof, error) {
+		return Code{Status: "stub", Trusted: true}, ProofBound, nil
+	})
+	proc, pid, started := selfInstance(t)
+	exe := mustExe(t)
+	on := true
+	developerMode = func() bool { return on }
+	for i, want := range []int32{1, 1, 2, 2, 3} {
+		if i == 2 {
+			on = false
+		}
+		if i == 4 {
+			on = true
+			clearVerdicts()
+		}
+		if _, _, err := verifyProcessImage(proc, pid, started, exe, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := count.Load(); got != want {
+			t.Fatalf("step %d: %d verifications, want %d", i, got, want)
+		}
 	}
 }

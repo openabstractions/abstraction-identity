@@ -8,6 +8,8 @@ export declare class Refusal extends Error {
   offset: number;
 }
 
+export declare const ipcBusy: number;
+
 export declare const ipcCancelled: number;
 
 export declare const ipcClientMaxFrame: number;
@@ -30,7 +32,11 @@ export declare const ipcOk: number;
 
 export declare const ipcProofUnavailable: number;
 
+export declare const ipcRequestMaxFrame: number;
+
 export declare const ipcTimeout: number;
+
+export declare const ipcTooLarge: number;
 
 export declare const ipcUntrusted: number;
 

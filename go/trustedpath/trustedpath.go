@@ -21,6 +21,9 @@ type Owners struct {
 	// SIDs are the trusted principals' security identifiers in string form
 	// (S-1-5-18). MachineOwners fills them.
 	SIDs []string
+	// UIDs are the trusted principals' user IDs on Linux and macOS.
+	// MachineOwners fills them with root's.
+	UIDs []uint32
 	// Account trusts the account of the calling process as well: a folder
 	// OA keeps for itself.
 	Account bool
@@ -33,9 +36,10 @@ const (
 	trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 )
 
-// MachineOwners trusts SYSTEM, Administrators and TrustedInstaller: the owners of
+// MachineOwners trusts SYSTEM, Administrators and TrustedInstaller, and root
+// on Linux and macOS: the owners of
 // files a machine-wide installer or service writes. Set Account on the
 // result to trust the calling account as well.
 func MachineOwners() Owners {
-	return Owners{SIDs: []string{system, administrators, trustedInstaller}}
+	return Owners{SIDs: []string{system, administrators, trustedInstaller}, UIDs: []uint32{0}}
 }

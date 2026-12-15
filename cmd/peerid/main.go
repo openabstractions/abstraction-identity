@@ -46,7 +46,11 @@ func main() {
 	if mode := os.Getenv(roleEnv); mode != "" {
 		os.Exit(runRole(mode))
 	}
+	devTrust := flag.String("dev-trust", "", "development trust list folder used to judge development-signed peers")
 	flag.Parse()
+	if *devTrust != "" {
+		identity.SetDevTrustFolder(*devTrust)
+	}
 
 	l := identity.Ceiling()
 	fmt.Printf("peerid  %s/%s\n\n", l.Platform, l.Transport)

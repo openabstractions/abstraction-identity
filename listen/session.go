@@ -75,7 +75,16 @@ type SessionOptions struct {
 	// envelope, answered to a client's session hello (IPC-S6):
 	// CapabilityTimeout when every frame it accepts goes to a generated
 	// dispatcher that reads timeout_ms, or is retimed before it is relayed.
-	Capabilities    uint32
+	Capabilities uint32
+	// MaxRequest is the largest request this endpoint accepts, stated to
+	// every client that opens with a hello or a channel. It is rounded down
+	// to a power of two and bounded by MaxRequestFrame. Zero, or a size not
+	// above DefaultMaxFrame, states nothing: requests keep the receiver's
+	// own maximum.
+	MaxRequest uint32
+	// Requests counts requests above DefaultMaxFrame. Endpoints of one
+	// process pass the same table. Nil gives this listener its own.
+	Requests        *RequestTable
 	localParkedWait bool
 }
 
@@ -88,7 +97,13 @@ type SessionOptions struct {
 // other protocol) is returned once, unchanged, with that byte replayed.
 func Sessions(l Listener, opts SessionOptions) Listener {
 	// Advertise parking only for the native kept-session registration.
-	opts.Capabilities &^= capabilityParkedWait
+	opts.Capabilities &^= capabilityParkedWait | capabilityRequestMask
+	if stated := requestCapability(opts.MaxRequest); stated != 0 {
+		opts.Capabilities |= stated
+		if opts.Requests == nil {
+			opts.Requests = NewRequestTable()
+		}
+	}
 	if opts.Idle <= 0 {
 		opts.Idle = DefaultSessionIdle
 	}
@@ -418,7 +433,12 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 			prefix = plain[:]
 		}
 		if p.release() {
-			l.deliver(&replayConn{deadlineConn: pc, prefix: prefix})
+			conn := &replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: prefix}
+			if prefix == nil {
+				// This client read the capabilities in the answer.
+				conn.stated = statedRequest(l.opts.Capabilities)
+			}
+			l.deliver(conn)
 		}
 		return nil, 0
 	}
@@ -454,7 +474,7 @@ func (l *sessionListener) firstHeader(p *pendingSessionConn) (uint32, deadlineCo
 		//unchecked: SetDeadline's only failure mode is an already-broken connection, which the delivered replayConn's own Read/Write will surface
 		pc.SetDeadline(time.Time{})
 		if p.release() {
-			l.deliver(&replayConn{deadlineConn: pc, prefix: []byte{h[0]}})
+			l.deliver(&replayConn{deadlineConn: pc, table: l.opts.Requests, prefix: []byte{h[0]}})
 		}
 		return 0, nil, false
 	}
@@ -475,6 +495,10 @@ func (l *sessionListener) firstHeader(p *pendingSessionConn) (uint32, deadlineCo
 // replayConn returns bytes the listener already read before reading on.
 type replayConn struct {
 	deadlineConn
+	// stated is the request size the client was told, zero when this
+	// connection answered nothing. table counts its requests.
+	stated uint32
+	table  *RequestTable
 	mu     sync.Mutex
 	prefix []byte
 }

@@ -83,6 +83,11 @@ Native asynchronous work copies outbound bytes, owns its connection and shares
 the cancellation lifetime through completion. Frames default to 1 MiB and can
 be configured up to 2 MiB, and at most 32 addon calls may be queued/in
 flight. Native handles are never exposed.
+At the default `maxFrame`, a request may be larger than 1 MiB when the endpoint
+states a size that holds it. A request that is too large fails with
+`Status.TooLarge` and the code `frame_too_large`; one the endpoint has no room for
+now fails with `Status.Busy` and the code `request_busy`, and may be sent again.
+Both say the call was never dispatched. A `maxFrame` you set bounds the request.
 Errors retain C ABI status and confirmed transfer count; an aborted write may
 have delivered more bytes than the confirmed prefix. One-way EOF acknowledges
 transport completion and supplies no durability receipt.

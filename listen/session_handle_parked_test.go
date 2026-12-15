@@ -87,7 +87,7 @@ func parkedDedicatedFixture(t *testing.T, timeout time.Duration) (*FrameSession,
 	client, peer := net.Pipe()
 	session := &FrameSession{
 		conn:    &serverConn{Conn: client, ctx: t.Context(), capabilities: CapabilityTimeout | capabilityParkedWait},
-		timeout: timeout, limit: DefaultMaxFrame, stop: func() bool { return true },
+		timeout: timeout, limit: DefaultMaxFrame, request: DefaultMaxFrame, stop: func() bool { return true },
 		calls: make(chan struct{}, 1),
 	}
 	t.Cleanup(func() {

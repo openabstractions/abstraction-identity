@@ -172,13 +172,23 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 
 	// 6. Everything from here is read through the pinned handle: bound to
 	// the right process, but still only the operating system's bookkeeping.
+	// A process already captured keeps the path and image file of its first
+	// capture (instances_windows.go).
 	imagePath, err := processImagePath(proc)
+	var image windows.Handle
 	if err != nil {
 		p.Path = unknown[string]("path", "QueryFullProcessImageName failed: "+err.Error())
 		p.note("path: %v", err)
 	} else {
+		if first, held, record, ok := firstImage(proc, pid, started.UnixNano(), imagePath); ok {
+			p.image = record
+			imagePath, image = first, held
+			if image != 0 {
+				defer closeRecordHandle(image)
+			}
+		}
 		p.Path = attr("path", imagePath, ProofBound,
-			"read through a process handle that cannot be a recycled pid; a path is not an identity - see CONTRACT.md")
+			"read through a process handle that cannot be a recycled pid, as first captured for this process; a path is not an identity - see CONTRACT.md")
 	}
 
 	// 7. Package identity, where there is one. This is the only Windows
@@ -195,7 +205,7 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		p.Code = unknown[Code]("code", "there is no image path to verify")
 	default:
 		u, _ := p.User.Get()
-		code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, u.SID, opts)
+		code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, image, u.SID, opts)
 		if err != nil {
 			p.Code = unknown[Code]("code", "verification could not be performed: "+err.Error())
 			p.note("code: %v", err)

@@ -45,7 +45,7 @@ async function startServer(program, endpoint) {
 }
 
 function call(endpoint, program) {
-  return new Transport(endpoint, {timeout: 2000, server: {...principal(), program}})
+  return new Transport(endpoint, {timeout: 2000, sessions: false, server: {...principal(), program}})
     .exchangeFrame(new TextEncoder().encode('private'));
 }
 

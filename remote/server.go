@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"sync"
 	"time"
 
+	framing "github.com/openabstractions/abstraction-identity/go/abstraction/ipc/framing"
 	"github.com/openabstractions/abstraction-identity/listen"
 )
 
@@ -52,6 +55,21 @@ type Server struct {
 	PeerBurst             int
 }
 
+// requestCapabilityWord states the largest request an endpoint accepts in the
+// capability word an oa-framed/2 server writes: bits 8 to 12 hold N for
+// requests up to 2^N bytes. A bound of 1 MiB or less states nothing.
+func requestCapabilityWord(max uint32) uint32 {
+	if max <= listen.DefaultMaxFrame {
+		return 0
+	}
+	max = min(max, listen.MaxRequestFrame)
+	n := uint32(bits.Len32(max) - 1)
+	if uint32(1)<<n <= listen.DefaultMaxFrame {
+		return 0
+	}
+	return n << uint32(framing.CapabilityRequestShift)
+}
+
 // Validate checks configuration without opening a listener or evaluating a peer.
 // The live Admit policy is evaluated again during each TLS handshake.
 func (s Server) Validate() error {
@@ -82,7 +100,7 @@ func (s Server) Serve(parent context.Context, listener net.Listener) error {
 	c.ClientCAs = s.TLS.ClientCAs.Clone()
 	c.ClientAuth = tls.RequireAndVerifyClientCert
 	c.MinVersion = tls.VersionTLS13
-	c.NextProtos = []string{Protocol}
+	c.NextProtos = []string{ProtocolV2, Protocol}
 	c.SessionTicketsDisabled = true
 	if s.Admit != nil {
 		verifyAdmission(c, s.Admit)
@@ -178,6 +196,13 @@ func (s Server) serveCall(parent context.Context, raw net.Conn, config *tls.Conf
 	requestLimit := s.MaxRequestFrame
 	if requestLimit == 0 {
 		requestLimit = s.MaxFrame
+	}
+	if conn.ConnectionState().NegotiatedProtocol == ProtocolV2 {
+		var word [4]byte
+		binary.BigEndian.PutUint32(word[:], requestCapabilityWord(requestLimit))
+		if _, err := conn.Write(word[:]); err != nil {
+			return
+		}
 	}
 	frame, err := listen.ReadFrameFrom(conn, requestLimit)
 	if err != nil {

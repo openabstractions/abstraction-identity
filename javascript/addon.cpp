@@ -42,7 +42,9 @@ struct Work {
   Token signal;
   Clock::time_point deadline;
   size_t limit=0,transferred=0;
-  bool reply=false,sessions=false;
+  // The caller set no maximum: limit bounds the reply, and the endpoint's
+  // stated size the request.
+  bool reply=false,sessions=false,large=false;
   int status=OA_IPC_OK;
   const char* stage="open";
 };
@@ -227,7 +229,7 @@ void execute(napi_env,void* p){
         w.principal.data(),w.principal.size(),w.program.data(),w.program.size()};
       oa_ipc_reply* answer=nullptr;
       w.stage="exchange";
-      const auto flags=(w.reply?0:OA_IPC_CALL_ONE_WAY)|(single?OA_IPC_CALL_SINGLE_EXCHANGE:0)|(report_open?OA_IPC_CALL_REPORT_OPEN_FAILURE:0);
+      const auto flags=(w.reply?0:OA_IPC_CALL_ONE_WAY)|(single?OA_IPC_CALL_SINGLE_EXCHANGE:0)|(report_open?OA_IPC_CALL_REPORT_OPEN_FAILURE:0)|(w.large?OA_IPC_CALL_LARGE_REQUEST:0);
       const auto signal=w.signal?w.signal->value:nullptr;
       const auto server=w.principal_kind?&expected:nullptr;
 #ifdef ABSTRACTION_IPC_DETAIL_LINK_TIMED
@@ -243,6 +245,8 @@ void execute(napi_env,void* p){
       std::unique_ptr<oa_ipc_reply,decltype(&oa_ipc_reply_release)> owned(answer,oa_ipc_reply_release);
       if(w.status==OA_IPC_OK&&w.reply){size_t n=0;const auto* data=oa_ipc_reply_data(answer,&n);if(n)w.response.assign(data,data+n);}
       if(w.status==OA_IPC_INVALID_ARGUMENT)w.stage="frame_limit";
+      if(w.status==OA_IPC_TOO_LARGE)w.stage="request too large";
+      if(w.status==OA_IPC_BUSY)w.stage="busy";
       return;
     }
   }catch(const std::bad_alloc&){w.status=OA_IPC_NO_MEMORY;}catch(...){w.status=OA_IPC_INTERNAL_ERROR;}
@@ -272,9 +276,13 @@ napi_value call_impl(napi_env env,napi_callback_info info,bool timed){
   bool counted=false;
   std::unique_ptr<Work> w;
   try{
-    size_t n=timed?10:8;napi_value args[10];checked(napi_get_cb_info(env,info,&n,args,nullptr,nullptr));
-    if(timed?n!=10:n<6||n>8)throw napi_invalid_arg;
-    w=std::make_unique<Work>();size_t length=0;
+    // The optional last argument is true for a request with no caller maximum.
+    const size_t named=timed?10:8;
+    size_t n=named+1;napi_value args[11];checked(napi_get_cb_info(env,info,&n,args,nullptr,nullptr));
+    if(timed?n<10||n>11:n<6||n>9)throw napi_invalid_arg;
+    w=std::make_unique<Work>();
+    if(n>named)checked(napi_get_value_bool(env,args[named],&w->large));
+    const size_t request_bound=w->large?static_cast<size_t>(abstraction::ipc::constants::kIpcRequestMaxFrame):0;size_t length=0;
     checked(napi_get_value_string_utf8(env,args[0],nullptr,0,&length));
     if(length==0||length>4096)throw napi_invalid_arg;
     std::vector<char> endpoint(length+1);checked(napi_get_value_string_utf8(env,args[0],endpoint.data(),endpoint.size(),&length));
@@ -283,7 +291,7 @@ napi_value call_impl(napi_env env,napi_callback_info info,bool timed){
     checked(napi_get_typedarray_info(env,args[1],&kind,&bytes,&data,&arraybuffer,&offset));
     if(kind!=napi_uint8_array&&kind!=napi_uint8_clamped_array)throw napi_invalid_arg;
     double timeout,limit;checked(napi_get_value_double(env,args[2],&timeout));checked(napi_get_value_double(env,args[4],&limit));
-    if(!std::isfinite(timeout)||timeout<0||timeout>UINT32_MAX||!std::isfinite(limit)||limit<1||limit>frame_bound||std::floor(limit)!=limit||bytes>limit)throw napi_invalid_arg;
+    if(!std::isfinite(timeout)||timeout<0||timeout>UINT32_MAX||!std::isfinite(limit)||limit<1||limit>frame_bound||std::floor(limit)!=limit||bytes>(w->large?request_bound:limit))throw napi_invalid_arg;
     w->deadline=Clock::now()+std::chrono::milliseconds(static_cast<uint32_t>(timeout));w->limit=static_cast<size_t>(limit);
     napi_valuetype type;checked(napi_typeof(env,args[3],&type));if(type!=napi_null&&type!=napi_undefined)w->signal=token(env,args[3]);
     checked(napi_get_value_bool(env,args[5],&w->reply));
@@ -314,7 +322,8 @@ napi_value call_impl(napi_env env,napi_callback_info info,bool timed){
       size_t head_size=0,tail_size=0;
       const auto* head=span(args[8],head_size);
       const auto* tail=span(args[9],tail_size);
-      if(w->limit>=10&&head_size<=w->limit-10&&tail_size<=w->limit-10-head_size){
+      const size_t bound=w->large?request_bound:w->limit;
+      if(bound>=10&&head_size<=bound-10&&tail_size<=bound-10-head_size){
         if(head_size)w->timed_head.assign(head,head+head_size);
         if(tail_size)w->timed_tail.assign(tail,tail+tail_size);
         w->timed=true;

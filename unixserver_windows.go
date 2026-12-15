@@ -148,11 +148,19 @@ func pinnedProcessPeer(proc windows.Handle, pid uint32, started time.Time, trans
 	if err != nil {
 		return nil, fmt.Errorf("%w: QueryFullProcessImageName: %v", ErrNoBinding, err)
 	}
+	var image windows.Handle
+	if first, held, record, ok := firstImage(proc, pid, started.UnixNano(), imagePath); ok {
+		p.image = record
+		imagePath, image = first, held
+		if image != 0 {
+			defer closeRecordHandle(image)
+		}
+	}
 	p.Path = attr("path", imagePath, ProofBound, "read through the pinned process handle; a path is not an identity - see CONTRACT.md")
 	p.Package = packageOf(proc, "an MSIX package full name read through the pinned process handle")
 	if opts.skipCodeSignature() {
 		p.Code = unknown[Code]("code", "signature verification was skipped by the caller")
-	} else if code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, user.SID, opts); err != nil {
+	} else if code, verdict, verifiedAt, err := verifyProcessImageAt(proc, pid, started, imagePath, image, user.SID, opts); err != nil {
 		p.Code = unknown[Code]("code", "verification could not be performed: "+err.Error())
 	} else {
 		p.recordCode(code, verdict, "Authenticode verified the file at the peer's image path, not the image the peer is executing")

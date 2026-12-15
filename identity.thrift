@@ -92,3 +92,9 @@ const i32 ipc_client_max_frame = 2097152
 const i32 ipc_wire_max_frame = 1073741823
 // IPC-D1: the budget of a call that names none, in milliseconds.
 const i32 ipc_default_call_budget_ms = 5000
+// The largest request an endpoint states in its capability answer.
+const i32 ipc_request_max_frame = 67108864
+// The receiver refused the request before dispatch: it is over the stated size,
+// or the receiver already holds as many request bytes as it allows.
+const i32 ipc_too_large = 11
+const i32 ipc_busy = 12

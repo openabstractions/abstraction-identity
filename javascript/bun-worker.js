@@ -3,6 +3,7 @@ import {dlopen, JSCallback, ptr, read, toArrayBuffer} from 'bun:ffi';
 const OK = 0, INTERNAL_ERROR = 6, PROOF_UNAVAILABLE = 9, FEATURE_XPC = 1, FEATURE_SINGLE_EXCHANGE = 4, CALL_SINGLE_EXCHANGE = 2;
 const FEATURE_OPEN_FAILURE = 8, CALL_REPORT_OPEN_FAILURE = 4;
 const TIMEOUT = 1, FEATURE_TIMED_CALL = 16;
+const TOO_LARGE = 11, FEATURE_LARGE_REQUEST = 64, CALL_LARGE_REQUEST = 8;
 const EXPECTATION_SIZE = 48;
 const utf8 = new TextDecoder('utf-8', {fatal: true});
 
@@ -57,6 +58,11 @@ function call(request) {
           message: 'XPC endpoints require a server identity expectation and a library with XPC support'};
       }
     }
+    // The caller set no maximum, so the endpoint's stated size bounds the request.
+    const bound = request.bound ?? request.maxFrame;
+    const large = bound !== request.maxFrame;
+    if (large && !(capabilities & FEATURE_LARGE_REQUEST))
+      return {status: TOO_LARGE, sent: 0, message: 'request too large for this native library'};
     library = dlopen(request.library, {
       oa_ipc_session_call: {args: ['ptr', 'u64', 'u32', 'ptr', 'ptr', 'ptr', 'u64', 'u32', 'u32', 'ptr', 'ptr'], returns: 'i32'},
       oa_ipc_reply_data: {args: ['ptr', 'ptr'], returns: 'ptr'},
@@ -68,11 +74,12 @@ function call(request) {
     const reply = new BigUint64Array(1);
     const sent = new BigUint64Array(1);
     const flags = (request.reply ? 0 : 1) | (single ? CALL_SINGLE_EXCHANGE : 0) |
-      (!xpc && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0);
+      (!xpc && (capabilities & FEATURE_OPEN_FAILURE) ? CALL_REPORT_OPEN_FAILURE : 0) |
+      (large ? CALL_LARGE_REQUEST : 0);
     const {timedHead, timedTail} = request;
     if (request.reply && request.sessions && !xpc && (capabilities & FEATURE_TIMED_CALL) &&
         timedHead instanceof Uint8Array && timedTail instanceof Uint8Array &&
-        timedHead.byteLength + 10 + timedTail.byteLength <= request.maxFrame) {
+        timedHead.byteLength + 10 + timedTail.byteLength <= bound) {
       try {
         timedLibrary = dlopen(request.library, {oa_ipc_session_call_timed: {
           args: ['ptr', 'u64', 'u32', 'ptr', 'ptr', 'ptr', 'u64', 'u32', 'u32', 'function', 'ptr', 'ptr', 'ptr'], returns: 'i32',

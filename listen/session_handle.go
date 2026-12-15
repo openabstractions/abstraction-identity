@@ -17,6 +17,7 @@ type FrameSession struct {
 	lifetime context.Context
 	timeout  time.Duration
 	limit    uint32
+	request  uint32
 	stop     func() bool
 	calls    chan struct{}
 }
@@ -72,7 +73,7 @@ func (c FrameClient) OpenSession(ctx context.Context) (*FrameSession, error) {
 	}
 	//unchecked: best-effort close after the session owner cancels.
 	end := context.AfterFunc(ctx, func() { conn.closeFrom(ctx) })
-	return &FrameSession{conn: conn, lifetime: ctx, timeout: c.Timeout, limit: frameLimit(c.MaxFrame), stop: end, calls: make(chan struct{}, 1)}, nil
+	return &FrameSession{conn: conn, lifetime: ctx, timeout: c.Timeout, limit: frameLimit(c.MaxFrame), request: c.requestLimit(conn.capabilities), stop: end, calls: make(chan struct{}, 1)}, nil
 }
 
 // RetainParkedServerProcess takes an independent pin from this verified
@@ -124,8 +125,8 @@ func (s *FrameSession) checkFrame(ctx context.Context, frame []byte) error {
 	if err := checkOutgoing(ctx, frame); err != nil {
 		return err
 	}
-	if uint64(len(frame)) > uint64(s.limit) || uint64(len(frame)) >= uint64(lengthMask) {
-		return ErrFrameTooLarge
+	if uint64(len(frame)) > uint64(s.request) || uint64(len(frame)) >= uint64(lengthMask) {
+		return errRequestTooLarge
 	}
 	return nil
 }
@@ -142,7 +143,7 @@ func (s *FrameSession) exchangeFrameContext(parent context.Context, frame []byte
 	defer s.endCall()
 	if timed != nil {
 		var err error
-		frame, err = timedFrame(ctx, frame, timed, s.conn.capabilities, s.limit)
+		frame, err = timedFrame(ctx, frame, timed, s.conn.capabilities, timedLimit(frame, s.request, s.conn.capabilities))
 		if err != nil {
 			return nil, err
 		}
@@ -194,11 +195,12 @@ func sessionContextError(ctx context.Context) error {
 func (s *FrameSession) readReply(reader io.Reader) ([]byte, bool, error) {
 	header, _, err := readUint32(reader)
 	if err == nil {
+		refusal, refused := readRefusal(header, reader)
 		switch {
 		case header == sessionClosing:
 			err = net.ErrClosed
-		case header == proofRefusalHeader:
-			err = readProofRefusal(reader)
+		case refused:
+			err = refusal
 		case header&oneWayFlag != 0:
 			err = ErrSessionProtocol
 		}

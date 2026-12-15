@@ -97,7 +97,7 @@ oa_ipc_status oa_ipc_activate_runtime(const oa_ipc_server_expectation* expected,
 uint32_t oa_ipc_version(void) { return 1; }
 uint32_t oa_ipc_features(void) {
     constexpr uint32_t shared = OA_IPC_FEATURE_SINGLE_EXCHANGE | OA_IPC_FEATURE_OPEN_FAILURE |
-        OA_IPC_FEATURE_TIMED_CALL | OA_IPC_FEATURE_CALLER_BUDGET;
+        OA_IPC_FEATURE_TIMED_CALL | OA_IPC_FEATURE_CALLER_BUDGET | OA_IPC_FEATURE_LARGE_REQUEST;
 #if defined(_WIN32)||defined(__linux__)
     return shared | OA_IPC_FEATURE_RUNTIME_ACTIVATION;
 #else
@@ -364,6 +364,54 @@ oa_ipc_status read_proof_refusal(oa_ipc_connection* c) {
         return OA_IPC_IO_ERROR;
     return OA_IPC_PROOF_UNAVAILABLE;
 }
+oa_ipc_status request_refusal(uint32_t reason) {
+    return reason == 1 ? OA_IPC_TOO_LARGE : reason == 2 ? OA_IPC_BUSY : OA_IPC_IO_ERROR;
+}
+oa_ipc_status read_refusal(oa_ipc_connection* c, uint32_t header) {
+    if (header == kProofRefusal) return read_proof_refusal(c);
+    unsigned char reason[4];
+    size_t got = 0;
+    const auto status = read_exact(c, reason, sizeof reason, &got);
+    return status == OA_IPC_OK ? request_refusal(get_u32(reason)) : status;
+}
+uint32_t stated_request(uint32_t capabilities) {
+    const uint32_t n = (capabilities & uint32_t(words::kCapabilityRequestMask)) >> uint32_t(words::kCapabilityRequestShift);
+    if (n == 0) return 0;
+    return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(uint64_t(1) << n, kDefaultRequest), kMaxChannelFrame - 1));
+}
+bool request_fits(uint32_t capabilities, size_t length, bool large) {
+    const auto stated = stated_request(capabilities);
+    return length <= kDefaultRequest || (stated ? length <= stated : !large);
+}
+bool retimed_fits(uint32_t capabilities, size_t original, size_t rebuilt) {
+    const auto stated = stated_request(capabilities);
+    return !stated || rebuilt <= (original <= kDefaultRequest ? kDefaultRequest : stated);
+}
+// Places a request over 1 MiB on the endpoint's channel, whose answer states
+// the size. False leaves the call to the forms that predate channels, which
+// carry it only for a caller with its own maximum.
+bool served_large(const std::string& path, const std::string& key, SessionClock::time_point deadline,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const unsigned char* frame, size_t length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_retime_fn retime, void* context, oa_ipc_reply** reply, size_t* sent, oa_ipc_status* status) {
+    const bool large = (flags & OA_IPC_CALL_LARGE_REQUEST) != 0;
+#if defined(_WIN32) || defined(__linux__)
+    if (!(flags & OA_IPC_CALL_SINGLE_EXCHANGE) && path.compare(0, 4, "xpc:") != 0 &&
+        served_on_channel(path, key, deadline, cancellation, expectation, frame, length, max_reply,
+            (flags & OA_IPC_CALL_ONE_WAY) != 0, retime, context,
+            (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, large, reply, sent, status)) {
+        if (*status == OA_IPC_TOO_LARGE || *status == OA_IPC_BUSY) {
+            // The call was never dispatched.
+            *sent = 0;
+            if (!large) *status = OA_IPC_INVALID_ARGUMENT;
+        }
+        return true;
+    }
+#endif
+    if (!large) return false;
+    *status = OA_IPC_TOO_LARGE;
+    return true;
+}
 // A receiver may refuse immediately after its request header and close before
 // the client finishes writing the body. The caller exclusively owns c (including
 // a connection removed from the pool). Inspect only the six-byte terminal
@@ -409,36 +457,6 @@ oa_ipc_status open_for(const std::string& endpoint, SessionClock::time_point dea
 #endif
     return open_stream(endpoint, deadline, cancellation, expectation, out);
 }
-// The rest of an exchange on a connection answered with a plain header: one
-// frame, or for one-way the server's close.
-oa_ipc_status finish_single(oa_ipc_connection* c, uint32_t max_reply, bool one_way, oa_ipc_reply** reply) {
-    if (one_way) {
-        unsigned char byte;
-        size_t n = 0;
-        const auto status = oa_ipc_read(c, &byte, 1, &n);
-        if (status == OA_IPC_OK && n == 1 && byte == 0xFF) {
-            unsigned char rest[3];
-            size_t got = 0;
-            const auto tail = read_exact(c, rest, sizeof rest, &got);
-            if (tail != OA_IPC_OK) return tail;
-            const unsigned char header[4] = {byte, rest[0], rest[1], rest[2]};
-            if (get_u32(header) == kProofRefusal) return read_proof_refusal(c);
-        }
-        return status == OA_IPC_DISCONNECTED ? OA_IPC_OK : status == OA_IPC_OK ? OA_IPC_IO_ERROR : status;
-    }
-    unsigned char header[4];
-    size_t got = 0;
-    auto status = read_exact(c, header, 4, &got);
-    if (status != OA_IPC_OK) return status;
-    const uint32_t length = get_u32(header);
-    if (length == kProofRefusal) return read_proof_refusal(c);
-    if (length > max_reply || length > kLengthMask) return OA_IPC_INVALID_ARGUMENT;
-    auto out = std::make_unique<oa_ipc_reply>();
-    out->bytes.resize(length);
-    if (length && (status = read_exact(c, out->bytes.data(), length, &got)) != OA_IPC_OK) return status;
-    *reply = out.release();
-    return OA_IPC_OK;
-}
 oa_ipc_status write_request(oa_ipc_connection* c, uint32_t flags, const void* frame,
     size_t length, size_t* sent) {
     std::vector<unsigned char> request(4 + length);
@@ -464,6 +482,8 @@ oa_ipc_status single_call(const std::string& endpoint, SessionClock::time_point 
 
 oa_ipc_status write_budgeted_request(oa_ipc_connection* c, uint32_t flags, const void* frame, size_t length,
     SessionClock::time_point deadline, oa_ipc_retime_fn retime, void* context, size_t* sent) {
+    const void* original = frame;
+    const size_t original_length = length;
     if (deadline != abstraction::local_stream::no_deadline && (c->capabilities & kCapabilityTimeout)) {
         if (!c->stream.check_budget()) return status(c);
         const auto verified = checked_status(c);
@@ -471,6 +491,7 @@ oa_ipc_status write_budgeted_request(oa_ipc_connection* c, uint32_t flags, const
         const auto rebuilt = retime(context, remaining_ms(deadline), &frame, &length);
         if (rebuilt != OA_IPC_OK) return rebuilt;
         if ((!frame && length) || length >= kLengthMask) return OA_IPC_INVALID_ARGUMENT;
+        if (!retimed_fits(c->capabilities, original_length, length)) { frame = original; length = original_length; }
     }
     return write_request(c, flags, frame, length, sent);
 }
@@ -538,15 +559,22 @@ oa_ipc_status xpc_call(const std::string& endpoint, SessionClock::time_point dea
 }}  // namespace abstraction::ipc_core
 using namespace abstraction::ipc_core;
 
-extern "C" {
-oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t timeout_ms,
+namespace {
+// A receiver that refuses a request for its size dispatched none of it, so a
+// call that wrote the request still reports zero bytes.
+oa_ipc_status undispatched(oa_ipc_status status, size_t* sent) {
+    if (status == OA_IPC_TOO_LARGE || status == OA_IPC_BUSY) *sent = 0;
+    return status;
+}
+oa_ipc_status session_call(const char* endpoint, size_t length, uint32_t timeout_ms,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const void* frame_bytes, size_t frame_length, uint32_t max_reply, uint32_t flags,
     oa_ipc_reply** reply, size_t* sent) {
     if (reply) *reply = nullptr;
     if (sent) *sent = 0;
     if (!endpoint || !length || !reply || !sent || (!frame_bytes && frame_length) || frame_length > kLengthMask ||
-        (flags & ~uint32_t(OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE | OA_IPC_CALL_REPORT_OPEN_FAILURE)) ||
+        (flags & ~uint32_t(OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE | OA_IPC_CALL_REPORT_OPEN_FAILURE |
+            OA_IPC_CALL_LARGE_REQUEST)) ||
         (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
         return OA_IPC_INVALID_ARGUMENT;
     const auto deadline = call_deadline(timeout_ms);
@@ -556,6 +584,11 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
         const auto* frame = static_cast<const unsigned char*>(frame_bytes);
         const bool one_way = (flags & OA_IPC_CALL_ONE_WAY) != 0;
         bool initial_open = (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0;
+        const auto key = pool_key(path, expectation);
+        oa_ipc_status large_status = OA_IPC_OK;
+        if (frame_length > kDefaultRequest && served_large(path, key, deadline, cancellation, expectation, frame,
+                frame_length, max_reply, flags, nullptr, nullptr, reply, sent, &large_status))
+            return large_status;
         if (path.compare(0, 4, "xpc:") == 0) {
 #ifdef __APPLE__
             return xpc_call(path, deadline, cancellation, expectation, frame,
@@ -566,13 +599,12 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
         }
         if (flags & OA_IPC_CALL_SINGLE_EXCHANGE)
             return single_call(path, deadline, cancellation, expectation, frame, frame_length, max_reply, one_way, reply, sent, initial_open);
-        const auto key = pool_key(path, expectation);
 #if defined(_WIN32) || defined(__linux__)
         {
             oa_ipc_status served = OA_IPC_OK;
             if (!is_single(key, SessionClock::now()) &&
                 served_on_channel(path, key, deadline, cancellation, expectation, frame, frame_length, max_reply,
-                    one_way, nullptr, nullptr, initial_open, reply, sent, &served))
+                    one_way, nullptr, nullptr, initial_open, false, reply, sent, &served))
                 return served;
         }
 #endif
@@ -608,7 +640,7 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
                     return status;
                 }
                 const uint32_t answer = get_u32(header);
-                if (answer == kProofRefusal) return read_proof_refusal(c.c);
+                if (is_refusal(answer)) return read_refusal(c.c, answer);
                 if (answer == kSessionClosing) continue;
                 if (answer == kSessionDecline || answer == kSessionUnsupported) {
                     if (answer == kSessionUnsupported) mark_single(key);
@@ -631,7 +663,7 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
             }
             if ((status = read_exact(c.c, header, 4, &got)) != OA_IPC_OK) return status;
             const uint32_t answer = get_u32(header);
-            if (answer == kProofRefusal) return read_proof_refusal(c.c);
+            if (is_refusal(answer)) return read_refusal(c.c, answer);
             if (answer == kSessionClosing) { *sent = 0; continue; }
             if (answer & kOneWayFlag) return OA_IPC_IO_ERROR;
             const uint32_t reply_length = answer & kLengthMask;
@@ -652,18 +684,18 @@ oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t 
     } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
       catch (...) { return OA_IPC_INTERNAL_ERROR; }
 }
-oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uint32_t timeout_ms,
+oa_ipc_status session_call_timed(const char* endpoint, size_t length, uint32_t timeout_ms,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
     oa_ipc_retime_fn retime, void* retime_context, oa_ipc_reply** reply, size_t* sent) {
     if (!retime || (flags & (OA_IPC_CALL_ONE_WAY | OA_IPC_CALL_SINGLE_EXCHANGE)) || frame_length >= kLengthMask ||
         (endpoint && length >= 4 && std::memcmp(endpoint, "xpc:", 4) == 0))
-        return oa_ipc_session_call(endpoint, length, timeout_ms, cancellation, expectation,
+        return session_call(endpoint, length, timeout_ms, cancellation, expectation,
             frame, frame_length, max_reply, flags, reply, sent);
     if (reply) *reply = nullptr;
     if (sent) *sent = 0;
     if (!endpoint || !length || !reply || !sent || (!frame && frame_length) ||
-        (flags & ~uint32_t(OA_IPC_CALL_REPORT_OPEN_FAILURE)) ||
+        (flags & ~uint32_t(OA_IPC_CALL_REPORT_OPEN_FAILURE | OA_IPC_CALL_LARGE_REQUEST)) ||
         (expectation && !abstraction::ipc_internal::ServerGuard::valid_input(expectation)))
         return OA_IPC_INVALID_ARGUMENT;
     const auto deadline = call_deadline(timeout_ms);
@@ -672,12 +704,16 @@ oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uin
         if (path.find('\0') != std::string::npos) return OA_IPC_INVALID_ARGUMENT;
         const auto key = pool_key(path, expectation);
         const auto original = static_cast<const unsigned char*>(frame);
+        oa_ipc_status large_status = OA_IPC_OK;
+        if (frame_length > kDefaultRequest && served_large(path, key, deadline, cancellation, expectation, original,
+                frame_length, max_reply, flags, retime, retime_context, reply, sent, &large_status))
+            return large_status;
 #if defined(_WIN32) || defined(__linux__)
         {
             oa_ipc_status served = OA_IPC_OK;
             if (!is_single(key, SessionClock::now()) &&
                 served_on_channel(path, key, deadline, cancellation, expectation, original, frame_length, max_reply,
-                    false, retime, retime_context, (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, reply, sent, &served))
+                    false, retime, retime_context, (flags & OA_IPC_CALL_REPORT_OPEN_FAILURE) != 0, false, reply, sent, &served))
                 return served;
         }
 #endif
@@ -724,7 +760,7 @@ oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uin
                     return single_call(path, deadline, cancellation, expectation, original, frame_length,
                         max_reply, false, reply, sent);
                 }
-                if (answer == kProofRefusal) return read_proof_refusal(c.c);
+                if (is_refusal(answer)) return read_refusal(c.c, answer);
                 if (answer == kSessionClosing) continue;
                 if (hello) {
                     const auto tag = answer & kHelloTags;
@@ -755,7 +791,7 @@ oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uin
             }
             if ((status = read_exact(c.c, header, 4, &got)) != OA_IPC_OK) return status;
             const auto answer = get_u32(header);
-            if (answer == kProofRefusal) return read_proof_refusal(c.c);
+            if (is_refusal(answer)) return read_refusal(c.c, answer);
             if (answer == kSessionClosing) { *sent = 0; continue; }
             if (answer & kOneWayFlag) return OA_IPC_IO_ERROR;
             const auto reply_length = answer & kLengthMask;
@@ -773,6 +809,23 @@ oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uin
         return OA_IPC_IO_ERROR;
     } catch (const std::bad_alloc&) { return OA_IPC_NO_MEMORY; }
       catch (...) { return OA_IPC_INTERNAL_ERROR; }
+}
+}  // namespace
+
+extern "C" {
+oa_ipc_status oa_ipc_session_call(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_reply** reply, size_t* sent) {
+    return undispatched(session_call(endpoint, length, timeout_ms, cancellation, expectation,
+        frame, frame_length, max_reply, flags, reply, sent), sent);
+}
+oa_ipc_status oa_ipc_session_call_timed(const char* endpoint, size_t length, uint32_t timeout_ms,
+    oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
+    const void* frame, size_t frame_length, uint32_t max_reply, uint32_t flags,
+    oa_ipc_retime_fn retime, void* retime_context, oa_ipc_reply** reply, size_t* sent) {
+    return undispatched(session_call_timed(endpoint, length, timeout_ms, cancellation, expectation,
+        frame, frame_length, max_reply, flags, retime, retime_context, reply, sent), sent);
 }
 
 const unsigned char* oa_ipc_reply_data(const oa_ipc_reply* r, size_t* length) {

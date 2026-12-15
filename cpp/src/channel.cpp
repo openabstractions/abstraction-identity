@@ -14,7 +14,7 @@
 #include <utility>
 namespace abstraction { namespace ipc_core {
 namespace {
-constexpr uint32_t kMaxChannelFrame = kControlFloor & kLengthMask, kLastCallId = kControlFloor;
+constexpr uint32_t kLastCallId = kControlFloor;
 constexpr size_t kChannelInline = size_t(64) << 10;
 constexpr auto kOlderMemory = std::chrono::seconds(30);
 
@@ -236,6 +236,15 @@ void channel_reader(std::shared_ptr<Channel> ch) {
             if (auto call = take_call(*ch, id)) finish_call(*call, OA_IPC_PROOF_UNAVAILABLE);
             continue;
         }
+        if (word == kCallRefused) {
+            // The receiver discards the body; the channel continues.
+            unsigned char reason[4];
+            if ((status = channel_read(*ch, reason, sizeof reason)) != OA_IPC_OK) { end_channel(ch, status); return; }
+            const auto refused = request_refusal(get_u32(reason));
+            if (refused == OA_IPC_IO_ERROR) { end_channel(ch, refused); return; }
+            if (auto call = take_call(*ch, id)) finish_call(*call, refused);
+            continue;
+        }
         if (!(word & kSessionFlag) || (word & kOneWayFlag)) { end_channel(ch, OA_IPC_IO_ERROR); return; }
         const uint32_t length = word & kLengthMask;
         auto call = take_call(*ch, id);
@@ -271,7 +280,7 @@ enum class ChannelOpened { channel, older, served };
 ChannelOpened open_channel(const std::string& path, const std::string& key, SessionClock::time_point deadline,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const unsigned char* frame, size_t frame_length, uint32_t max_reply, bool one_way,
-    oa_ipc_retime_fn retime, void* retime_context, bool initial_open,
+    oa_ipc_retime_fn retime, void* retime_context, bool initial_open, bool large,
     std::shared_ptr<Channel>* out, oa_ipc_reply** reply, size_t* sent, oa_ipc_status* served) {
     Owned c;
     auto status = open_for(path, deadline, cancellation, expectation, &c.c);
@@ -309,6 +318,10 @@ ChannelOpened open_channel(const std::string& path, const std::string& key, Sess
     if (tag == kHelloDecline || tag == kHelloSingle) {
         // One plain exchange on this connection.
         if (tag == kHelloSingle) mark_single(key);
+        if (!request_fits(c.c->capabilities, frame_length, large)) {
+            *served = OA_IPC_TOO_LARGE;
+            return ChannelOpened::served;
+        }
         if (retime && !one_way)
             status = write_budgeted_request(c.c, 0, frame, frame_length, deadline, retime, retime_context, sent);
         else
@@ -328,14 +341,16 @@ ChannelOpened open_channel(const std::string& path, const std::string& key, Sess
 // and repeats on a new channel.
 oa_ipc_status channel_call(const std::shared_ptr<Channel>& ch, const unsigned char* frame, size_t frame_length,
     uint32_t max_reply, bool one_way, SessionClock::time_point deadline, oa_ipc_cancellation* cancellation,
-    oa_ipc_retime_fn retime, void* retime_context, oa_ipc_reply** reply, size_t* sent, bool* undispatched) {
+    oa_ipc_retime_fn retime, void* retime_context, bool large, oa_ipc_reply** reply, size_t* sent, bool* undispatched) {
     *undispatched = false;
+    if (!request_fits(ch->capabilities, frame_length, large)) return OA_IPC_TOO_LARGE;
     const void* body = frame;
     size_t length = frame_length;
     if (retime && deadline != abstraction::local_stream::no_deadline && (ch->capabilities & kCapabilityTimeout)) {
         const auto rebuilt = retime(retime_context, remaining_ms(deadline), &body, &length);
         if (rebuilt != OA_IPC_OK) return rebuilt;
         if ((!body && length) || length >= kMaxChannelFrame) return OA_IPC_INVALID_ARGUMENT;
+        if (!retimed_fits(ch->capabilities, frame_length, length)) { body = frame; length = frame_length; }
     }
     const auto budget = deadline == abstraction::local_stream::no_deadline ? SessionClock::duration::zero() :
         deadline - SessionClock::now();
@@ -410,10 +425,41 @@ oa_ipc_status channel_call(const std::shared_ptr<Channel>& ch, const unsigned ch
 
 } // namespace
 
+// The rest of an exchange on a connection answered with a plain header: one
+// frame, or for one-way the server's close.
+oa_ipc_status finish_single(oa_ipc_connection* c, uint32_t max_reply, bool one_way, oa_ipc_reply** reply) {
+    if (one_way) {
+        unsigned char byte;
+        size_t n = 0;
+        const auto status = oa_ipc_read(c, &byte, 1, &n);
+        if (status == OA_IPC_OK && n == 1 && byte == 0xFF) {
+            unsigned char rest[3];
+            size_t got = 0;
+            const auto tail = read_exact(c, rest, sizeof rest, &got);
+            if (tail != OA_IPC_OK) return tail;
+            const unsigned char header[4] = {byte, rest[0], rest[1], rest[2]};
+            if (is_refusal(get_u32(header))) return read_refusal(c, get_u32(header));
+        }
+        return status == OA_IPC_DISCONNECTED ? OA_IPC_OK : status == OA_IPC_OK ? OA_IPC_IO_ERROR : status;
+    }
+    unsigned char header[4];
+    size_t got = 0;
+    auto status = read_exact(c, header, 4, &got);
+    if (status != OA_IPC_OK) return status;
+    const uint32_t length = get_u32(header);
+    if (is_refusal(length)) return read_refusal(c, length);
+    if (length > max_reply || length > kLengthMask) return OA_IPC_INVALID_ARGUMENT;
+    auto out = std::make_unique<oa_ipc_reply>();
+    out->bytes.resize(length);
+    if (length && (status = read_exact(c, out->bytes.data(), length, &got)) != OA_IPC_OK) return status;
+    *reply = out.release();
+    return OA_IPC_OK;
+}
+
 bool served_on_channel(const std::string& path, const std::string& key, SessionClock::time_point deadline,
     oa_ipc_cancellation* cancellation, const oa_ipc_server_expectation* expectation,
     const unsigned char* frame, size_t frame_length, uint32_t max_reply, bool one_way,
-    oa_ipc_retime_fn retime, void* retime_context, bool initial_open,
+    oa_ipc_retime_fn retime, void* retime_context, bool initial_open, bool large,
     oa_ipc_reply** reply, size_t* sent, oa_ipc_status* status) {
 #ifdef ABSTRACTION_IPC_TEST_HOOKS
     // The session test build speaks the sequential forms its peers expect.
@@ -450,7 +496,7 @@ bool served_on_channel(const std::string& path, const std::string& key, SessionC
             if (!ch) {
                 if (endpoint_is_older(key)) return false;
                 const auto opened = open_channel(path, key, deadline, cancellation, expectation, frame, frame_length,
-                    max_reply, one_way, retime, retime_context, initial_open, &ch, reply, sent, status);
+                    max_reply, one_way, retime, retime_context, initial_open, large, &ch, reply, sent, status);
                 if (opened == ChannelOpened::older) return false;
                 if (opened == ChannelOpened::served) return true;
                 std::lock_guard<std::mutex> lock(r.mu);
@@ -460,7 +506,7 @@ bool served_on_channel(const std::string& path, const std::string& key, SessionC
         }
         bool undispatched = false;
         *status = channel_call(ch, frame, frame_length, max_reply, one_way, deadline, cancellation,
-            retime, retime_context, reply, sent, &undispatched);
+            retime, retime_context, large, reply, sent, &undispatched);
         if (!undispatched) return true;
     }
     *status = OA_IPC_IO_ERROR;

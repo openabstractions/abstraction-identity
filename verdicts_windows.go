@@ -48,6 +48,11 @@ type codeVerdictKey struct {
 	started    int64
 	image      string
 	revocation bool
+	// devTrust is the development trust list generation the verdict was
+	// reached under; a changed list decides afresh.
+	devTrust uint64
+	// developerMode is the Developer Mode switch the verdict was reached under.
+	developerMode bool
 }
 
 type codeVerdict struct {
@@ -65,8 +70,15 @@ type codeVerification struct {
 	err     error
 }
 
-// verifyFile is verifyImage; tests count verifications through it.
-var verifyFile = verifyImage
+// verifyFile verifies a process's image: the record's file when image is
+// nonzero, the file at imagePath otherwise. Tests count verifications
+// through it.
+var verifyFile = func(proc, image windows.Handle, imagePath string, opts *Options) (Code, Proof, error) {
+	if image != 0 {
+		return verifyRecordedImage(image, imagePath, opts)
+	}
+	return verifyImage(proc, imagePath, opts)
+}
 
 var codeVerdictNow = time.Now
 
@@ -114,15 +126,18 @@ func takeVerificationSlot(account string) (release func(), err error) {
 // already reached for this process instance at this image path. It counts
 // against the slots of the empty account, which tests use.
 func verifyProcessImage(proc windows.Handle, pid uint32, started time.Time, imagePath string, opts *Options) (code Code, verdict Proof, err error) {
-	code, verdict, _, err = verifyProcessImageAt(proc, pid, started, imagePath, "", opts)
+	code, verdict, _, err = verifyProcessImageAt(proc, pid, started, imagePath, 0, "", opts)
 	return code, verdict, err
 }
 
 // verifyProcessImageAt also returns when the verdict was verified. A binding
 // reusing this evidence must preserve that original time, not restart its age.
-// A verification it starts takes one of account's slots (ID-V1).
-func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, imagePath, account string, opts *Options) (code Code, verdict Proof, at time.Time, err error) {
-	key := codeVerdictKey{pid: pid, started: started.UnixNano(), image: imagePath, revocation: opts.checkRevocation()}
+// A verification it starts takes one of account's slots. A nonzero
+// image is the process-instance record's handle to the file the instance
+// was first captured running, and the verification reads that file.
+func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, imagePath string, image windows.Handle, account string, opts *Options) (code Code, verdict Proof, at time.Time, err error) {
+	_, devTrust := DevTrustKeys()
+	key := codeVerdictKey{pid: pid, started: started.UnixNano(), image: imagePath, revocation: opts.checkRevocation(), devTrust: devTrust, developerMode: developerMode()}
 	codeVerdicts.Lock()
 	if entry, ok := codeVerdicts.entries[key]; ok {
 		now := codeVerdictNow()
@@ -158,7 +173,7 @@ func verifyProcessImageAt(proc windows.Handle, pid uint32, started time.Time, im
 		return Code{}, ProofNone, time.Time{}, err
 	}
 	defer release()
-	code, verdict, err = verifyFile(proc, imagePath, opts)
+	code, verdict, err = verifyFile(proc, image, imagePath, opts)
 	if err == nil {
 		at = codeVerdictNow()
 		keepVerdict(key, proc, code, verdict, at)

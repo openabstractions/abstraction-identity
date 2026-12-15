@@ -87,6 +87,14 @@ retain statuses 0..9 and the same payload counts. C++ uses the affirmative
 runtime may activate once only on that marker. A library without feature 8 can
 still exchange frames, but supplies no inferred activation permission.
 
+`OA_IPC_FEATURE_LARGE_REQUEST=64` permits `OA_IPC_CALL_LARGE_REQUEST=8`, for a
+caller that set no maximum of its own. A request over 1 MiB then goes to an
+endpoint that states a size holding it. Any other one returns
+`OA_IPC_TOO_LARGE=11`, and an endpoint that holds as many large requests as it
+allows returns `OA_IPC_BUSY=12`. Both say the call was never dispatched, with
+zero bytes counted. `FrameTransport` sets the flag for a request over 1 MiB when
+its `max_frame` is the default. Calls without the flag keep status 4.
+
 The optional ABI-1 `oa_ipc_current_principal` query returns this process's
 primary-token SID on Windows or effective uid on POSIX. It reuses the native
 process identity owner and supplies no connection, peer trust or authority.
@@ -97,7 +105,7 @@ Older libraries may lack the export; bindings report `PROOF_UNAVAILABLE` and
 perform no language-specific OS or shell lookup. `CurrentPrincipal` is the
 local native fixture for the query and its buffer rules.
 
-Open establishes one monotonic deadline from `timeout_ms`; connection setup and all later reads/writes consume that same budget. This is a bounded connection/transaction lifetime, not a persistent connection with a new timeout per call. Zero timeout expires immediately. Read returns at least one byte or a status; EOF is disconnected. Write attempts all bytes and reports confirmed completed bytes. Cancellation can leave an additional indeterminate prefix at the peer: never resend an entire message after a failed write. No message boundaries or delivery acknowledgement are implied. Frames default to 1 MiB (`kDefaultMaxFrame`) and `max_frame` can raise that up to 2 MiB.
+Open establishes one monotonic deadline from `timeout_ms`; connection setup and all later reads/writes consume that same budget. This is a bounded connection/transaction lifetime, not a persistent connection with a new timeout per call. Zero timeout expires immediately. Read returns at least one byte or a status; EOF is disconnected. Write attempts all bytes and reports confirmed completed bytes. Cancellation can leave an additional indeterminate prefix at the peer: never resend an entire message after a failed write. No message boundaries or delivery acknowledgement are implied. At the default `max_frame`, replies are bounded at 1 MiB and a request may be as large as the endpoint states. Frames default to 1 MiB (`kDefaultMaxFrame`) and `max_frame` can raise that up to 2 MiB.
 
 Windows requires a nonempty ASCII `\\.\pipe\name` endpoint. POSIX uses filesystem Unix-socket path bytes subject to the platform length limit. Embedded NUL is invalid argument; unsupported endpoint spelling and connection errors currently map to I/O error. No endpoint path is unlinked by the client. Windows retains SECURITY_IDENTIFICATION and drains cancelled overlapped operations; POSIX suppresses SIGPIPE without changing the process-wide signal disposition.
 

@@ -14,6 +14,17 @@ import (
 // publisher:<publisher>/<product>.
 const PublisherSubjectPrefix = "publisher:"
 
+// DevPublisherSubjectPrefix begins a development publisher subject:
+// the program a development key on the machine's trust list signed, as
+// dev-publisher:<publisher>/<product>. It never equals a release subject.
+const DevPublisherSubjectPrefix = "dev-publisher:"
+
+// IsPublisherSubject reports a subject spelled as a release or a
+// development publisher subject.
+func IsPublisherSubject(s string) bool {
+	return strings.HasPrefix(s, PublisherSubjectPrefix) || strings.HasPrefix(s, DevPublisherSubjectPrefix)
+}
+
 // MaxPublisherPart bounds each part of a publisher subject in bytes, before
 // escaping: the organisation, the common name, the team id and the product.
 const MaxPublisherPart = 256
@@ -175,6 +186,9 @@ type Publisher struct {
 	SerialNumber string
 	Jurisdiction string
 	Team         string
+	// Dev is the publisher a development trust list entry names.
+	// When it is set, no signer attribute and no team is.
+	Dev string
 	// Product is the signed ProductName on Windows and the bundle id on
 	// macOS. OriginalName is the signed OriginalFilename on Windows, which
 	// tells a publisher's programs of one product apart, and empty on macOS.
@@ -195,6 +209,15 @@ func (p Publisher) Subject() (string, bool) {
 	}
 	esc := escapePublisherPart
 	switch {
+	case p.Dev != "":
+		if !publisherPart(p.Dev) || p.Team != "" || p.CommonName != "" || p.Organization != "" || p.Country != "" || p.SerialNumber != "" || p.Jurisdiction != "" || !optionalPart(p.OriginalName) {
+			return "", false
+		}
+		subject := DevPublisherSubjectPrefix + esc(p.Dev) + "/" + esc(p.Product)
+		if p.OriginalName != "" {
+			subject += ";" + esc(p.OriginalName)
+		}
+		return subject, true
 	case p.Team != "" && p.CommonName == "" && p.Organization == "" && p.Country == "" && p.SerialNumber == "" && p.Jurisdiction == "" && p.OriginalName == "":
 		if !validTeamID(p.Team) || !validBundleID(p.Product) {
 			return "", false
@@ -214,6 +237,9 @@ func (p Publisher) Subject() (string, bool) {
 // ParsePublisherSubject reads a publisher subject. It accepts exactly the
 // spellings Publisher.Subject gives.
 func ParsePublisherSubject(s string) (Publisher, bool) {
+	if rest, ok := strings.CutPrefix(s, DevPublisherSubjectPrefix); ok {
+		return parseDevPublisherSubject(s, rest)
+	}
 	rest, ok := strings.CutPrefix(s, PublisherSubjectPrefix)
 	if !ok {
 		return Publisher{}, false
@@ -246,6 +272,36 @@ func ParsePublisherSubject(s string) (Publisher, bool) {
 	return p, true
 }
 
+// parseDevPublisherSubject reads the part of a development publisher
+// subject after its prefix: <publisher>/<product>, and on Windows
+// ;<OriginalFilename> after the product.
+func parseDevPublisherSubject(s, rest string) (Publisher, bool) {
+	dev, product, ok := strings.Cut(rest, "/")
+	if !ok {
+		return Publisher{}, false
+	}
+	products := strings.Split(product, ";")
+	if len(products) > 2 {
+		return Publisher{}, false
+	}
+	parts := make([]string, 0, 3)
+	for _, part := range append([]string{dev}, products...) {
+		v, ok := unescapePublisherPart(part)
+		if !ok {
+			return Publisher{}, false
+		}
+		parts = append(parts, v)
+	}
+	p := Publisher{Dev: parts[0], Product: parts[1]}
+	if len(parts) == 3 {
+		p.OriginalName = parts[2]
+	}
+	if again, ok := p.Subject(); !ok || again != s {
+		return Publisher{}, false
+	}
+	return p, true
+}
+
 // ValidPublisherSubject reports a publisher subject in its one spelling.
 func ValidPublisherSubject(s string) bool {
 	_, ok := ParsePublisherSubject(s)
@@ -256,6 +312,8 @@ func ValidPublisherSubject(s string) bool {
 // the common name, else the team id.
 func (p Publisher) Name() string {
 	switch {
+	case p.Dev != "":
+		return p.Dev + " (development)"
 	case p.Organization != "":
 		return p.Organization
 	case p.CommonName != "":
@@ -277,6 +335,12 @@ func PublisherOfCode(code Code, proof Proof) (Publisher, bool) {
 	}
 	var p Publisher
 	switch {
+	case code.DevPublisher != "":
+		// A development key stands only while its entry is on the list.
+		if !devKeyListed(code.DevKeyID, code.DevPublisher) {
+			return Publisher{}, false
+		}
+		p = Publisher{Dev: code.DevPublisher, Product: code.Product, OriginalName: code.OriginalName}
 	case code.TeamAnchored:
 		p = Publisher{Team: code.TeamID, Product: code.Product}
 	case code.CommonName != "":

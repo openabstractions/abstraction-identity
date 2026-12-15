@@ -165,6 +165,12 @@ func runChildClient(name, payload string) int {
 		fmt.Fprintf(os.Stderr, "child: write: %v\n", err)
 		return 1
 	}
+	if second := os.Getenv(clientEnv + "_SECOND"); second != "" {
+		os.Unsetenv(clientEnv + "_SECOND")
+		if code := runChildClient(second, payload); code != 0 {
+			return code
+		}
+	}
 	if victim := os.Getenv(driftEnv); victim != "" {
 		if err := driftToSignedProgram(h, victim); err != nil {
 			fmt.Fprintf(os.Stderr, "child: drift: %v\n", err)

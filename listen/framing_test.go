@@ -21,9 +21,11 @@ func TestFramingWordsMatchTheirDefinition(t *testing.T) {
 		"hello_tags": framing.HelloTags, "hello_answered": framing.HelloAnswered, "hello_accept": framing.HelloAccept,
 		"hello_decline": framing.HelloDecline, "hello_single": framing.HelloSingle,
 		"hello_capabilities": framing.HelloCapabilities, "capability_timeout": framing.CapabilityTimeout, "capability_parked_wait": framing.CapabilityParkedWait,
+		"capability_request_shift": framing.CapabilityRequestShift, "capability_request_mask": framing.CapabilityRequestMask,
 		"channel_open": framing.ChannelOpen, "control_floor": framing.ControlFloor,
 		"control_closing": framing.ControlClosing, "control_proof_refusal": framing.ControlProofRefusal,
 		"control_call_cancel": framing.ControlCallCancel, "control_call_ended": framing.ControlCallEnded,
+		"control_call_refused":    framing.ControlCallRefused,
 		"channel_calls_in_flight": framing.ChannelCallsInFlight,
 	}
 	contract := words(t, privateInput(t, "..", "..", "abstraction-ipc", "CONTRACT.md"), `(?m)^\| `+"`"+`([a-z_]+)`+"`"+` \| `+"`"+`(0x[0-9A-F]{8}|\d+)`+"`"+` \|$`, nil)

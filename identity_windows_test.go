@@ -33,15 +33,16 @@ func TestSignedPipePeerReportsNativeSigner(t *testing.T) {
 	t.Logf("kernel-bound pipe client: resource=%q publisher=%q issuer=%q", code.OriginalName, code.Subject, code.Issuer)
 }
 
-func TestSignedPipePeerRefusesImageReplacement(t *testing.T) {
-	peer, _, moved := signedPipePeer(t, true)
-	if !moved || peer.Code.Known() {
-		t.Fatalf("peer image replacement supplied code evidence: moved=%v code=%v", moved, peer.Code)
+// A file put at the image path during verification lends the peer nothing:
+// the process-instance record reads the file the process was captured
+// running, by its file ID, and reports that file's signer.
+func TestSignedPipePeerReadsTheCapturedImageAfterReplacement(t *testing.T) {
+	peer, want, moved := signedPipePeer(t, true)
+	code, err := peer.Code.AtLeast(ProofBound)
+	if !moved || err != nil || code.Subject != want.Subject || code.Issuer != want.Issuer {
+		t.Fatalf("replaced image path: moved=%v code=%+v want=%+v error=%v", moved, code, want, err)
 	}
-	if _, err := peer.Code.AtLeast(ProofBound); err == nil {
-		t.Fatal("peer image replacement satisfied bound code policy")
-	}
-	t.Logf("kernel process retained; changed image-path signature refused: %v", peer.Code)
+	t.Logf("kernel process retained; the captured image's signer stands: %v", peer.Code)
 }
 
 // signedPipePeer exercises the actual Bind receiver with a copied signed Node

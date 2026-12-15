@@ -4,6 +4,7 @@
 
 from ._codec import (
     Container,
+    IPC_BUSY,
     IPC_CANCELLED,
     IPC_CLIENT_MAX_FRAME,
     IPC_DEFAULT_CALL_BUDGET_MS,
@@ -15,7 +16,9 @@ from ._codec import (
     IPC_NO_MEMORY,
     IPC_OK,
     IPC_PROOF_UNAVAILABLE,
+    IPC_REQUEST_MAX_FRAME,
     IPC_TIMEOUT,
+    IPC_TOO_LARGE,
     IPC_UNTRUSTED,
     IPC_WIRE_MAX_FRAME,
     NATIVE_BINDING_TYPES,
@@ -32,6 +35,7 @@ from ._codec import (
 
 __all__ = [
     "Container",
+    "IPC_BUSY",
     "IPC_CANCELLED",
     "IPC_CLIENT_MAX_FRAME",
     "IPC_DEFAULT_CALL_BUDGET_MS",
@@ -43,7 +47,9 @@ __all__ = [
     "IPC_NO_MEMORY",
     "IPC_OK",
     "IPC_PROOF_UNAVAILABLE",
+    "IPC_REQUEST_MAX_FRAME",
     "IPC_TIMEOUT",
+    "IPC_TOO_LARGE",
     "IPC_UNTRUSTED",
     "IPC_WIRE_MAX_FRAME",
     "NATIVE_BINDING_TYPES",

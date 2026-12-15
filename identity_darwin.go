@@ -275,6 +275,13 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 
 	// 5. The path. Prefer the one the Security framework resolved from the
 	// code object it verified; fall back to the kernel's exec record.
+	// A process already captured keeps the path of its first capture
+	// (instances_darwin.go).
+	if signedPath != "" {
+		if first, ok := firstImage(pid, int(gen), signedPath); ok {
+			signedPath = first
+		}
+	}
 	switch {
 	case signedPath != "":
 		p.Path = attr("path", signedPath, ProofPID,
@@ -284,6 +291,9 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 		if err != nil {
 			p.Path = unknown[string]("path", "the executable path could not be read (kern.procargs2: "+err.Error()+")")
 		} else {
+			if first, ok := firstImage(pid, int(gen), path); ok {
+				path = first
+			}
 			p.Path = attr("path", path, ProofPID,
 				"the path the kernel recorded at exec; a path is a name, not an identity - see CONTRACT.md; "+whySocketBinding)
 		}

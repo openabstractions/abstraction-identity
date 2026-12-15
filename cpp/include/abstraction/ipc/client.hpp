@@ -28,14 +28,15 @@ enum class Status { Ok = OA_IPC_OK, Timeout = OA_IPC_TIMEOUT,
     InvalidArgument = OA_IPC_INVALID_ARGUMENT, NoMemory = OA_IPC_NO_MEMORY,
     InternalError = OA_IPC_INTERNAL_ERROR, Cancelled = OA_IPC_CANCELLED,
     Untrusted = OA_IPC_UNTRUSTED, ProofUnavailable = OA_IPC_PROOF_UNAVAILABLE,
-    OpenIoError = OA_IPC_OPEN_IO_ERROR };
+    OpenIoError = OA_IPC_OPEN_IO_ERROR, TooLarge = OA_IPC_TOO_LARGE, Busy = OA_IPC_BUSY };
 // client.h states the C ABI in C, which has no generated binding; every C++
 // build holds it to the definition.
 static_assert(OA_IPC_OK == constants::kIpcOk && OA_IPC_TIMEOUT == constants::kIpcTimeout &&
     OA_IPC_DISCONNECTED == constants::kIpcDisconnected && OA_IPC_IO_ERROR == constants::kIpcIoError &&
     OA_IPC_INVALID_ARGUMENT == constants::kIpcInvalidArgument && OA_IPC_NO_MEMORY == constants::kIpcNoMemory &&
     OA_IPC_INTERNAL_ERROR == constants::kIpcInternalError && OA_IPC_CANCELLED == constants::kIpcCancelled &&
-    OA_IPC_UNTRUSTED == constants::kIpcUntrusted && OA_IPC_PROOF_UNAVAILABLE == constants::kIpcProofUnavailable,
+    OA_IPC_UNTRUSTED == constants::kIpcUntrusted && OA_IPC_PROOF_UNAVAILABLE == constants::kIpcProofUnavailable &&
+    OA_IPC_TOO_LARGE == constants::kIpcTooLarge && OA_IPC_BUSY == constants::kIpcBusy,
     "abstraction/ipc/client.h disagrees with identity.thrift's ipc status codes");
 
 // Independent installation/caller evidence. Values are owned by the copy.

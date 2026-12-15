@@ -306,7 +306,17 @@ func ofHandle(h Handle, opts *Options) (*Peer, error) {
 	// 7. The image path. /proc/<pid>/exe is a link the kernel maintains, so
 	// its content is not the peer's to choose - but the file it points at is.
 	// A path is a name; see CONTRACT.md before writing a rule against one.
-	switch link, deleted, err := processExe(read); {
+	link, deleted, err := processExe(read)
+	// A process already captured keeps the path of its first capture
+	// (instances_linux.go). Only a pidfd-pinned process is recorded.
+	if bound && err == nil {
+		if started, startErr := processStartTime(read); startErr == nil {
+			if first, record, ok := firstImage(pidfd, pid, started.UnixNano(), link); ok {
+				link, deleted, p.image = first, false, record
+			}
+		}
+	}
+	switch {
 	case err != nil:
 		p.Path = unknown[string]("path", "/proc/"+itoa(pid)+"/exe could not be read: "+err.Error())
 		p.note("path: %v", err)

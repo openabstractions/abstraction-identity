@@ -29,7 +29,7 @@ endforeach()
 configure_file(cmake/abstraction_fileid.pc.in abstraction_fileid.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/abstraction_fileid.pc
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
-set(abstraction_ipc_sources src/client.cpp)
+set(abstraction_ipc_sources src/client.cpp src/channel.cpp)
 if(APPLE)
     list(APPEND abstraction_ipc_sources ../xpc_native_darwin.c)
     set_source_files_properties(../xpc_native_darwin.c PROPERTIES COMPILE_OPTIONS "-fblocks")

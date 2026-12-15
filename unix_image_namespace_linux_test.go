@@ -50,6 +50,11 @@ func TestLinuxUnixImageNamespaceHelper(t *testing.T) {
 	}
 	if mode == "continue" {
 		conn, err := net.Dial("unix", os.Getenv(unixNamespacePath))
+		if errors.Is(err, syscall.EACCES) {
+			// A host security module can refuse a namespaced peer's connect.
+			writeUnixNamespaceMarker(t, unixNamespaceDenied)
+			return
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +189,7 @@ func TestLinuxUnixBindChecksImageIdentityAcrossMountNamespaces(t *testing.T) {
 				t.Fatalf("waiting for the disposable mount namespace peer: %v", err)
 			}
 			if ready[0] == unixNamespaceDenied {
-				t.Skip("the isolated mount namespace denies a fixture-local bind mount")
+				t.Skip("the host denies the isolated namespace a fixture-local bind mount or connect")
 			}
 			if ready[0] != unixNamespaceReadiness {
 				t.Fatalf("unexpected namespace fixture marker %#x", ready[0])

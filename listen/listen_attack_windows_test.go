@@ -45,6 +45,9 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(runAttacker(name, os.Getenv(attackMode)))
 	}
+	if mode := os.Getenv(ipcBenchEnv); mode != "" {
+		os.Exit(runIPCBenchChild(mode))
+	}
 	if name := os.Getenv(serverEnv); name != "" {
 		os.Exit(runServer(name))
 	}

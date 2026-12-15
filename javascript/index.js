@@ -112,11 +112,13 @@ export class NativeConnector {
 }
 export class FrameTransport {
   /**
-   * sessions keeps verified connections for later calls in the shared library's
-   * pool (FRAMING.md "Sessions"); ask only where the server answers or closes an
-   * oversized header.
+   * With sessions (the default) the shared library places every call of this
+   * process to the endpoint on one channel, opened at the first call and bound
+   * once (FRAMING.md "Channels"), and uses its session pool for a receiver that
+   * predates channels. sessions:false opens a connection per call, for a peer
+   * that neither answers nor closes an oversized header.
    */
-  constructor(endpoint, {timeout=ipc.ipcDefaultCallBudgetMs, deadline=null, cancellation=null, maxFrame=ipc.ipcDefaultMaxFrame, server=null, sessions=false}={}) {
+  constructor(endpoint, {timeout=ipc.ipcDefaultCallBudgetMs, deadline=null, cancellation=null, maxFrame=ipc.ipcDefaultMaxFrame, server=null, sessions=true}={}) {
     if (typeof endpoint!=='string'||!endpoint||endpoint.includes('\0') ||
         !Number.isFinite(timeout)||timeout<0||timeout>0xffffffff ||
         (deadline!==null&&!Number.isFinite(deadline)) ||

@@ -89,7 +89,7 @@ int main(){try{
     }
     // The unmodified transport and a new token retain normal operation.
     for(bool token:{false,true}){
-        FrameTransport ordinary(fixture_start(),2000);
+        auto ordinary=FrameTransport(fixture_start(),2000).with_sessions(false);
         auto preCancelled=ordinary.with_cancellation(cancelled.token());
         try{preCancelled.exchange_frame("abc");require(false,"cancelled copy reached peer");}
         catch(const FrameError& e){require(e.status==Status::Cancelled,"cancelled copy status");}

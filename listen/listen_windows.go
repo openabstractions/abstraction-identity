@@ -329,7 +329,7 @@ func (l *pipeListener) connected(a *armedAccept) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pipeConn{File: file, h: adopted, at: at}, nil
+	return channelIO(&pipeConn{File: file, h: adopted, at: at}), nil
 }
 
 // readmit rewrites the pipe's door to admit containers beside this account.

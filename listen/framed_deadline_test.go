@@ -57,7 +57,7 @@ func TestFrameClientCallerBudgetVectors(t *testing.T) {
 	}, callerBudgetFixtureLimit)
 	for _, vector := range vectors {
 		t.Run(vector.Name, func(t *testing.T) {
-			client := FrameClient{Endpoint: s.endpoint, Sessions: true, Timeout: time.Duration(vector.ConfiguredMS) * time.Millisecond}
+			client := FrameClient{Endpoint: s.endpoint, Sessions: true, noChannel: true, Timeout: time.Duration(vector.ConfiguredMS) * time.Millisecond}
 			ctx, stop := context.WithCancel(t.Context())
 			defer stop()
 			guard := time.AfterFunc(callerBudgetFixtureLimit, stop)

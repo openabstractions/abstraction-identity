@@ -107,6 +107,9 @@ func dialAs(t *testing.T, l net.Listener, token windows.Token) (net.Conn, time.T
 // still names the account. The same image at medium integrity is bound to its
 // program as before.
 func TestLowIntegrityLoopbackPeerIsProvenToItsUserOnly(t *testing.T) {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("an elevated test process starts its copies at high integrity; this test needs a medium-integrity runner")
+	}
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

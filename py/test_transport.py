@@ -308,7 +308,7 @@ class TransportTests(unittest.TestCase):
             def _reply_release(self, h): self.closes += 1
         native = Partial()
         with self.assertRaises(FrameError) as caught:
-            FrameTransport(native, "endpoint").exchange_frame(b"abc")
+            FrameTransport(native, "endpoint", sessions=False).exchange_frame(b"abc")
         self.assertEqual(caught.exception.transferred, 2)
         self.assertEqual(caught.exception.status, IO_ERROR)
         self.assertEqual(native.closes, 1)
@@ -323,7 +323,7 @@ class TransportTests(unittest.TestCase):
             native._features = feature
             for operation in ("exchange_frame", "write_frame"):
                 with self.assertRaises(FrameError) as caught:
-                    getattr(FrameTransport(native, "endpoint"), operation)(b"")
+                    getattr(FrameTransport(native, "endpoint", sessions=False), operation)(b"")
                 self.assertEqual(caught.exception.status, PROOF_UNAVAILABLE)
 
     def test_open_phase_opt_in_and_typed_status_are_projected_without_count_inference(self):
@@ -360,7 +360,7 @@ class TransportTests(unittest.TestCase):
                 return C.addressof(self.buffer)
             def _reply_release(self, reply): pass
         native = Framed()
-        transport = FrameTransport(native, "endpoint", max_frame=16)
+        transport = FrameTransport(native, "endpoint", max_frame=16, sessions=False)
         self.assertEqual(transport.exchange_frame(b""), b"\0\xff")
         transport.write_frame(b"\0\xff")
         self.assertEqual(native.calls[:2], [(b"",0,2,16),(b"\0\xff",2,3,16)])

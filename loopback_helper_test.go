@@ -91,6 +91,7 @@ func runLoopbackServer() int {
 	if os.Getenv(loopbackServerNetEnv) == "tcp6" {
 		network, address = "tcp6", "[::1]:0"
 	}
+	// loopback-scan: judged the network and address are tcp4 127.0.0.1:0 or tcp6 [::1]:0 above
 	l, err := net.Listen(network, address)
 	if err != nil {
 		return 1

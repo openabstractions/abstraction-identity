@@ -7,6 +7,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 // fileIdInfoClass is FILE_INFO_BY_HANDLE_CLASS FileIdInfo: the volume serial
@@ -99,7 +101,7 @@ func resolveLinks(path string) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
-	final, err := handleFinalPath(h)
+	final, err := winpath.FinalPath(h)
 	if err != nil {
 		return "", err
 	}

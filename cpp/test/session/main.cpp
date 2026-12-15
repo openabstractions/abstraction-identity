@@ -288,7 +288,7 @@ bool run_case(TestCase scenario) {
         if (scenario == TestCase::direct_empty_error || scenario == TestCase::direct_zero_error)
             abstraction::ipc_internal::session_test_write = empty_header_then_error;
         try {
-            abstraction::ipc::FrameTransport transport(endpoint, 2000, 3);
+            auto transport = abstraction::ipc::FrameTransport(endpoint, 2000, 3).with_sessions(false);
             if (scenario == TestCase::direct_native) {
                 oa_ipc_reply* reply = nullptr; size_t sent = 0, size = 0;
                 const auto status = oa_ipc_session_call(endpoint.data(), endpoint.size(), 2000, nullptr, nullptr,

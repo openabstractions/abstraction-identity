@@ -30,6 +30,9 @@ async function probe(rounds, timed) {
       if (received) return;
       bytes = Buffer.concat([bytes, part]);
       if (bytes.length < 4) return;
+      // This peer serves sequential sessions: it closes on a channel opening,
+      // as a receiver built before channels does, and the client uses hello.
+      if (bytes.readUInt32BE() === 0xbffffffe) { socket.destroy(); return; }
       if (hello) {
         assert.equal(bytes.readUInt32BE(), 0xbfffffff, 'the native timed hello arrived');
         bytes = bytes.subarray(4);

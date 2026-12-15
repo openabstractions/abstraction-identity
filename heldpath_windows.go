@@ -6,6 +6,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 // heldFilePath is the path a check by path reads to reach the file f holds:
@@ -15,7 +17,7 @@ import (
 // native policy hint and reads evidence from the held file and trust state.
 // ok is false when the handle cannot be named.
 func heldFilePath(f *os.File, _ string) (path string, ok bool) {
-	final, err := handleFinalPath(windows.Handle(f.Fd()))
+	final, err := winpath.FinalPath(windows.Handle(f.Fd()))
 	if err != nil {
 		return "", false
 	}

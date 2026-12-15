@@ -31,3 +31,12 @@ func birthTime(f *os.File) int64 {
 	}
 	return nanos(stx.Btime.Sec, int64(stx.Btime.Nsec))
 }
+
+// pathChangeTimes is changeTimes for the file at path, read by its name.
+func pathChangeTimes(path string, st *syscall.Stat_t) (changed, born int64) {
+	var stx unix.Statx_t
+	if unix.Statx(unix.AT_FDCWD, path, unix.AT_STATX_SYNC_AS_STAT, unix.STATX_BTIME, &stx) == nil && stx.Mask&unix.STATX_BTIME != 0 {
+		born = nanos(stx.Btime.Sec, int64(stx.Btime.Nsec))
+	}
+	return nanos(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)), born
+}

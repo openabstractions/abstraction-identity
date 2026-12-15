@@ -37,7 +37,7 @@ export interface FrameOptions {
   cancellation?: AbortSignal | null;
   maxFrame?: number;
   server?: ServerExpectation | null;
-  /** Keep verified connections for later calls (FRAMING.md "Sessions"). */
+  /** Place calls on the endpoint's one channel (the default; FRAMING.md "Channels"); false opens a connection per call. */
   sessions?: boolean;
 }
 

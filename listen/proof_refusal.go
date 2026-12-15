@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	framing "github.com/openabstractions/abstraction-identity/go/abstraction/ipc/framing"
 	"io"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -11,7 +12,7 @@ import (
 
 // proofRefusalHeader is a terminal response control word. It is outside the
 // shared low-30-bit payload length space, including on single exchanges.
-const proofRefusalHeader uint32 = 0xFFFFFFFE
+const proofRefusalHeader = uint32(framing.ControlProofRefusal)
 
 // ErrCallerProofUnmet means the receiver refused its caller-proof requirement.
 // It says nothing about the client's independently verified server identity.

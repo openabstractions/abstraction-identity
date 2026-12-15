@@ -190,7 +190,7 @@ export class BunFrameTransport {
    * any application byte is sent. XPC endpoints require one.
    */
   constructor(endpoint, {timeout = ipc.ipcDefaultCallBudgetMs, deadline = null, cancellation = null,
-    maxFrame = ipc.ipcDefaultMaxFrame, server = null, sessions = false} = {}) {
+    maxFrame = ipc.ipcDefaultMaxFrame, server = null, sessions = true} = {}) {
     if (typeof endpoint !== 'string' || !endpoint || endpoint.includes('\0') ||
         !Number.isFinite(timeout) || timeout < 0 || timeout > 0xffffffff ||
         (deadline !== null && !Number.isFinite(deadline)) ||

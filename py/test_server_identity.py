@@ -106,14 +106,14 @@ class ServerImageIdentity(unittest.TestCase):
         for payload in (b"", b"\0\xff\n"):
             peer = Echo()
             try:
-                transport = FrameTransport(self.library, peer.endpoint, timeout=2, server=expected)
+                transport = FrameTransport(self.library, peer.endpoint, timeout=2, server=expected, sessions=False)
                 self.assertEqual(transport.exchange_frame(payload), payload)
             finally:
                 peer.finish()
         peer = Echo()
         try:
             with self.assertRaises(FrameError) as caught:
-                FrameTransport(self.library, peer.endpoint, timeout=2, server=expected).write_frame(b"")
+                FrameTransport(self.library, peer.endpoint, timeout=2, server=expected, sessions=False).write_frame(b"")
             self.assertEqual(caught.exception.status, IO_ERROR)
             self.assertEqual(caught.exception.transferred, 0)
             self.assertIn("acceptance may be unknown", str(caught.exception))
@@ -132,7 +132,7 @@ class ServerImageIdentity(unittest.TestCase):
         server = Echo()
         expected = ServerExpectation(self.kind, self.principal, program)
         try:
-            return FrameTransport(self.library, server.endpoint, timeout=2.0, server=expected).exchange_frame(b"private")
+            return FrameTransport(self.library, server.endpoint, timeout=2.0, server=expected, sessions=False).exchange_frame(b"private")
         finally:
             server.finish()
 

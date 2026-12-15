@@ -49,7 +49,7 @@ int main() {
 #endif
         older_native = true;
         try {
-            FrameTransport(absent, 1000).exchange_frame("");
+            FrameTransport(absent, 1000).with_sessions(false).exchange_frame("");
             require(false, "older native library accepted ordinary framing");
         } catch (const FrameError& error) {
             require(error.status == Status::ProofUnavailable &&
@@ -58,7 +58,7 @@ int main() {
         }
         older_native = false;
         for (int exchange = 0; exchange < 2; ++exchange) {
-            FrameTransport transport(absent, 1000);
+            auto transport = FrameTransport(absent, 1000).with_sessions(false);
             try {
                 if (exchange) transport.exchange_frame("x"); else transport.write_frame("x");
                 require(false, "absent endpoint accepted a frame");

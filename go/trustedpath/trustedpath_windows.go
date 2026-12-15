@@ -304,7 +304,7 @@ func directFixedVolumeMount(path string, driveType uint32, driveDevice, volumeDe
 		if end < 0 {
 			return false
 		}
-		if strings.EqualFold(windows.UTF16ToString(mounts[:end]), path) {
+		if fileid.SamePathName(windows.UTF16ToString(mounts[:end]), path) {
 			return true
 		}
 		mounts = mounts[end+1:]

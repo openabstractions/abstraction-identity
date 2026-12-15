@@ -132,7 +132,7 @@ func TestFramedRetainProcessSessionRetirementAndPoolDiscard(t *testing.T) {
 				pins <- pin
 				return k.Reply([]byte("ok"))
 			})
-			client := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true}
+			client := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true, noChannel: true}
 			if _, err := client.ExchangeFrame([]byte("request")); err != nil {
 				t.Fatal(err)
 			}

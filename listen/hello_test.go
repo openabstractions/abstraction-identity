@@ -36,7 +36,7 @@ func remainingSent(t *testing.T, reply []byte) int64 {
 // on the pooled one after it.
 func TestHelloCarriesRemainingTimeToAnAdvertisingServer(t *testing.T) {
 	s := serveSessions(t, SessionOptions{Capabilities: CapabilityTimeout}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 3; i++ {
 		reply, err := client.ExchangeFrameTimed([]byte("plain"), timedProbe)
 		if err != nil {
@@ -79,7 +79,7 @@ func TestServerDeadlineFromTimeoutNeverPrecedesTheCallers(t *testing.T) {
 		<-wait.Done()
 		return nil // no reply: the session ends with the call
 	})
-	client := FrameClient{Endpoint: s.endpoint, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Sessions: true, noChannel: true}
 	for i := range 10 {
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond) // product wait: the caller's deadline under test
 		deadline, _ := ctx.Deadline()
@@ -109,7 +109,7 @@ func TestServerDeadlineFromTimeoutNeverPrecedesTheCallers(t *testing.T) {
 // as the caller built it.
 func TestHelloWithoutTheCapabilitySendsThePlainFrame(t *testing.T) {
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 2; i++ {
 		reply, err := client.ExchangeFrameTimed([]byte("plain"), timedProbe)
 		if err != nil || string(reply) != "plain" {
@@ -147,7 +147,7 @@ func TestHelloToASingleExchangeServerSendsOnePlainExchange(t *testing.T) {
 			}()
 		}
 	}()
-	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 2; i++ {
 		reply, err := client.ExchangeFrameTimed([]byte("plain"), timedProbe)
 		if err != nil || string(reply) != "plain" {
@@ -226,7 +226,7 @@ func serveOlderGoSession(t *testing.T, openings chan<- uint32, reply func([]byte
 
 func TestHelloToAnOlderServerOpensAPlainSession(t *testing.T) {
 	endpoint, physical, dispatched := serveOlderGoSession(t, nil, func(frame []byte) ([]byte, bool) { return frame, true })
-	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 2; i++ {
 		reply, err := client.ExchangeFrameTimed([]byte("plain"), timedProbe)
 		if err != nil || string(reply) != "plain" {
@@ -311,14 +311,14 @@ func TestADeclinedHelloCarriesRemainingTimeInOnePlainExchange(t *testing.T) {
 		}
 		return k.Reply(k.Frame)
 	})
-	holder := FrameClient{Endpoint: s.endpoint, Timeout: 5 * time.Second, Sessions: true}
+	holder := FrameClient{Endpoint: s.endpoint, Timeout: 5 * time.Second, Sessions: true, noChannel: true}
 	held := make(chan error, 1)
 	go func() {
 		_, err := holder.ExchangeFrameTimed([]byte("hold"), func(int64) ([]byte, error) { return []byte("hold"), nil })
 		held <- err
 	}()
 	<-s.frames // the one session is busy with the held call
-	other := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true}
+	other := FrameClient{Endpoint: s.endpoint, Timeout: 3 * time.Second, Sessions: true, noChannel: true}
 	reply, err := other.ExchangeFrameTimed([]byte("plain"), timedProbe)
 	close(release)
 	if err != nil {

@@ -21,7 +21,7 @@ func TestClientHandleNamesServerBeforePayload(t *testing.T) {
 	}
 	defer conn.Close()
 	var pid uint32
-	if err := windows.GetNamedPipeServerProcessId(windows.Handle(conn.(interface{ Fd() uintptr }).Fd()), &pid); err != nil {
+	if err := windows.GetNamedPipeServerProcessId(windows.Handle(conn.(*channelPipe).h), &pid); err != nil {
 		t.Fatal(err)
 	}
 	if pid != uint32(os.Getpid()) {

@@ -61,11 +61,12 @@ func SamePathName(a, b string) bool { return samePathName(a, b) }
 // PathNameWithin reports whether the name path lies below the name folder,
 // comparing folder's components with path's first components as SamePathName
 // compares names, for the same uses as SamePathName: a path that may not
-// exist yet. Either separator separates components, so a Windows path reads
-// alike on every platform. An existing file's containment is Within's.
+// exist yet. The platform's separators separate components, as in
+// pathComponents: a backslash is part of a name outside Windows. An existing
+// file's containment is Within's.
 func PathNameWithin(path, folder string) bool {
 	split := func(p string) []string {
-		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' })
+		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == os.PathSeparator })
 	}
 	ps, fs := split(path), split(folder)
 	if len(fs) == 0 || len(ps) <= len(fs) {

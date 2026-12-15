@@ -100,9 +100,9 @@ test('native binding: fresh opaque calls, session opt-in, limits, EOF and cancel
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(endpoint,resolve);});
   try {
-    await assert.rejects(new Transport(endpoint+'-absent',{timeout:1000}).exchangeFrame(new Uint8Array()),
+    await assert.rejects(new Transport(endpoint+'-absent',{timeout:1000,sessions:false}).exchangeFrame(new Uint8Array()),
       e=>e.status===Status.OpenIoError&&e.transferred===0);
-    const transport=new Transport(endpoint,{timeout:2000});
+    const transport=new Transport(endpoint,{timeout:2000,sessions:false});
     assert.deepEqual(Buffer.from(await transport.exchangeFrame(new Uint8Array())),Buffer.alloc(0));
     const binary=Uint8Array.of(0,255,128,0,1),pending=transport.exchangeFrame(binary);binary.fill(17);
     assert.deepEqual(Buffer.from(await pending),Buffer.from([0,255,128,0,1]));
@@ -111,17 +111,17 @@ test('native binding: fresh opaque calls, session opt-in, limits, EOF and cancel
     await new Transport(endpoint,{timeout:2000,sessions:true}).exchangeFrame(Uint8Array.of(2));
     assert(headers.some(n=>n>2**21),'sessions=true retains native negotiation');
     const count=headers.length;
-    await assert.rejects(new Transport(endpoint,{maxFrame:1}).exchangeFrame(Uint8Array.of(1,2)),e=>e.status===Status.InvalidArgument);
+    await assert.rejects(new Transport(endpoint,{maxFrame:1,sessions:false}).exchangeFrame(Uint8Array.of(1,2)),e=>e.status===Status.InvalidArgument);
     assert.equal(headers.length,count,'request limit refuses before I/O');
     mode='oneway';await transport.writeFrame(new Uint8Array());
-    mode='oversized';await assert.rejects(new Transport(endpoint,{maxFrame:4}).exchangeFrame(Uint8Array.of(1)),e=>e.status===Status.InvalidArgument);
+    mode='oversized';await assert.rejects(new Transport(endpoint,{maxFrame:4,sessions:false}).exchangeFrame(Uint8Array.of(1)),e=>e.status===Status.InvalidArgument);
     mode='truncated';await assert.rejects(transport.exchangeFrame(Uint8Array.of(1)),e=>e.status===Status.Disconnected);
     mode='close';await assert.rejects(transport.exchangeFrame(new Uint8Array()),e=>e.status===Status.Disconnected&&e.transferred===0);
     mode='stall';const cancellation=new AbortController();
-    const cancelled=new Transport(endpoint,{timeout:2000,cancellation:cancellation.signal}).exchangeFrame(Uint8Array.of(1));
+    const cancelled=new Transport(endpoint,{timeout:2000,cancellation:cancellation.signal,sessions:false}).exchangeFrame(Uint8Array.of(1));
     const timer=setTimeout(()=>cancellation.abort(),30);
     try {await assert.rejects(cancelled,e=>e.status===Status.Cancelled);} finally {clearTimeout(timer);}
-    await assert.rejects(new Transport(endpoint,{timeout:30}).exchangeFrame(Uint8Array.of(1)),e=>e.status===Status.Timeout);
+    await assert.rejects(new Transport(endpoint,{timeout:30,sessions:false}).exchangeFrame(Uint8Array.of(1)),e=>e.status===Status.Timeout);
   } finally {
     for(const socket of sockets)socket.destroy();
     await new Promise(resolve=>server.close(resolve));

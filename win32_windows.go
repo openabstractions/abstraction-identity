@@ -137,12 +137,6 @@ const (
 	certEUntrustedTestRoot   = 0x800B010D
 	cryptERevocationOffline  = 0x80092013
 	cryptENotFound           = 0x80092004
-
-	// GetFinalPathNameByHandle flags: the normalized DOS-drive form, which
-	// is what QueryFullProcessImageName also returns, so the two are
-	// comparable.
-	fileNameNormalized = 0x0
-	volumeNameDOS      = 0x0
 )
 
 // impersonateNamedPipeClient makes the calling thread run as the pipe's client.

@@ -61,6 +61,10 @@ const (
 	ForeignCodeBunBeBun = "bun-be-bun"
 	// ForeignCodeEntitlementPrefix precedes the macOS entitlement named.
 	ForeignCodeEntitlementPrefix = "macos-entitlement:"
+	// ForeignCodeInterpreterImage: the image imports or exports an
+	// interpreter's command-line entry point, a symbol row of the image
+	// marker table (interpreterimage.go).
+	ForeignCodeInterpreterImage = "interpreter-image"
 )
 
 // maxImageScan bounds the bytes one image scan reads; a larger file is not
@@ -71,8 +75,10 @@ const maxImageScan = 2 << 30
 // foreign code and returns the evidence word, or "" for none: Electron's
 // fuse wire with RunAsNode on, a Bun standalone executable (the .bun PE
 // section, the __BUN Mach-O segment or the trailer at the end of the file)
-// whose runtime honours BUN_BE_BUN, and a Mach-O code signature whose
-// entitlements allow foreign code. It reads r as one file of size bytes.
+// whose runtime honours BUN_BE_BUN, a Mach-O code signature whose
+// entitlements allow foreign code, and an imported or exported symbol on the
+// image marker table (interpreter-image). It reads r as one file of size
+// bytes.
 func ImageForeignCode(r io.ReaderAt, size int64) (string, error) {
 	if size < 0 || size > maxImageScan {
 		return "", fmt.Errorf("an image of %d bytes is not scanned", size)
@@ -90,7 +96,7 @@ func ImageForeignCode(r io.ReaderAt, size int64) (string, error) {
 	if honoured && bunStandalone(r, size) {
 		return ForeignCodeBunBeBun, nil
 	}
-	return "", nil
+	return interpreterSymbol(r, size), nil
 }
 
 // scanImage reads the whole image once for Electron's fuse wire and the
@@ -309,9 +315,13 @@ var foreignImages fileCache[string]
 // program. A path that is relative or refused by LocalPath, a missing file
 // and a failed read are no evidence, and a failure is not remembered. The
 // evidence is remembered only when the file's stamp after the read is the
-// stamp before it.
+// stamp before it. The file is held through the signature opener, which
+// excludes writers while the image is read.
 func imageForeignCodeFile(program string) string {
-	f, info, stamp, ok := openStamped(program)
+	if evidence, ok := foreignImages.lookup(program); ok {
+		return evidence
+	}
+	f, info, stamp, ok := openStampedWith(program, openHeldProgram)
 	if !ok {
 		return ""
 	}

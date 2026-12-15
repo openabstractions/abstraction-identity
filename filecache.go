@@ -42,6 +42,19 @@ func (c *fileCache[V]) get(stamp string) (V, bool) {
 	return v, ok
 }
 
+// lookup returns the fact cached for the file at program, found by the stamp
+// pathStamp reads from the file's name, without opening the file. A miss
+// reads the fact through an opened handle, which caches it under the same
+// stamp.
+func (c *fileCache[V]) lookup(program string) (V, bool) {
+	stamp, ok := pathStamp(program)
+	if !ok {
+		var none V
+		return none, false
+	}
+	return c.get(stamp)
+}
+
 func (c *fileCache[V]) put(stamp string, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -115,6 +128,26 @@ func FileStamp(f *os.File) (string, os.FileInfo, error) {
 
 // openProgram opens a program file for openStamped; tests replace it.
 var openProgram = os.Open
+
+// openHeldProgram opens a program file through the signature opener, which
+// excludes writers; tests replace it.
+var openHeldProgram = openSignatureFile
+
+// pathStamp is the stamp of the file at program read by its name
+// (pathStampInputs), with openStampedWith's admission: an absolute path the
+// older path functions accept, naming a regular file. It equals the stamp an
+// opened handle reads, so a fact cached through a handle is found without
+// opening the file again.
+func pathStamp(program string) (string, bool) {
+	if !filepath.IsAbs(program) || fileid.OlderPath(program) != nil {
+		return "", false
+	}
+	in, ok := pathStampInputs(program)
+	if !ok {
+		return "", false
+	}
+	return in.stamp(), true
+}
 
 // openStamped opens the local regular file at program and returns it with
 // its stamp; ok is false for a relative path, a path the older path

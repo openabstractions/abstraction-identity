@@ -96,7 +96,7 @@ func TestHeldSignatureIgnoresTrailingFolderDecoy(t *testing.T) {
 				return code, proof, err
 			}
 			defer func() { verifyProgramFile = saved }()
-			name := signedInterpreterName(own)
+			name := programFileNames(own).signed
 			if calls != 1 {
 				t.Fatalf("held verifier calls %d, want one", calls)
 			}
@@ -111,7 +111,7 @@ func TestHeldSignatureIgnoresTrailingFolderDecoy(t *testing.T) {
 	}
 }
 
-// TestHeldSignatureSurvivesRename reaches signedInterpreterName's private
+// TestHeldSignatureSurvivesRename reaches programFileNames' private
 // held-file seam and real WinVerifyTrust. Neither copied program is executed.
 func TestHeldSignatureSurvivesRename(t *testing.T) {
 	a := `C:\Program Files\nodejs\node.exe`
@@ -189,7 +189,7 @@ func TestHeldSignatureSurvivesRename(t *testing.T) {
 		}
 		return code, proof, err
 	}
-	name := signedInterpreterName(path)
+	name := programFileNames(path).signed
 	if !renamed || name != want.OriginalName || !got.Trusted || got.Catalog != want.Catalog ||
 		got.Subject != want.Subject || got.Issuer != want.Issuer ||
 		got.Description != want.Description || got.OriginalName != want.OriginalName {
@@ -226,10 +226,10 @@ func TestHeldSignatureRefusals(t *testing.T) {
 	dir := t.TempDir()
 	unsigned := filepath.Join(dir, "unsigned.exe")
 	writeProgramFile(t, unsigned, "unsigned fixture")
-	if name := signedInterpreterName(unsigned); name != "" {
+	if name := programFileNames(unsigned).signed; name != "" {
 		t.Fatalf("unsigned file named %q", name)
 	}
-	if name := signedInterpreterName(filepath.Join(dir, "missing.exe")); name != "" {
+	if name := programFileNames(filepath.Join(dir, "missing.exe")).signed; name != "" {
 		t.Fatalf("missing file named %q", name)
 	}
 	data, err := os.ReadFile(signedGit(t))
@@ -270,7 +270,7 @@ func TestTheSignatureReaderAllowsRename(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "tool.exe"}, ProofBound, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	signedInterpreterName(program)
+	programFileNames(program)
 	if err := os.Remove(filepath.Join(dir, "moved.exe")); err != nil {
 		t.Fatalf("remove moved fixture: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestAStreamSpellingGetsNoFileFact(t *testing.T) {
 		f.Close()
 		t.Errorf("openStamped opened the stream %s", stream)
 	}
-	if name := signedInterpreterName(stream); name != "" {
+	if name := programFileNames(stream).signed; name != "" {
 		t.Errorf("the stream reads as the signed interpreter %q", name)
 	}
 	if bunStandaloneFile(stream) {
@@ -331,7 +331,7 @@ func TestAStreamSpellingGetsNoFileFact(t *testing.T) {
 	if evidence, ok := foreignImages.get(stamp); ok {
 		t.Errorf("marker evidence %q was cached under the file's stamp", evidence)
 	}
-	if name := signedInterpreterName(program); name != "python.exe" {
+	if name := programFileNames(program).signed; name != "python.exe" {
 		t.Errorf("the signed interpreter itself reads as %q", name)
 	}
 }
@@ -379,13 +379,13 @@ func TestAJunctionSwappedDuringTheVerificationKeepsTheHeldFilesVerdict(t *testin
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
 
-	if name := signedInterpreterName(program); name != "" {
+	if name := programFileNames(program).signed; name != "" {
 		t.Errorf("the held ordinary tool read as %q after its junction was swapped", name)
 	}
-	if name, ok := signedInterpreters.get(held); ok && name != "" {
-		t.Errorf("the swapped-in file's verdict %q was cached under the held file's stamp", name)
+	if names, ok := signedInterpreters.get(held); ok && names != (fileNames{}) {
+		t.Errorf("the swapped-in file's verdict %+v was cached under the held file's stamp", names)
 	}
-	if name := signedInterpreterName(tool); name != "" {
+	if name := programFileNames(tool).signed; name != "" {
 		t.Errorf("the ordinary tool, asked for by its own path, reads as %q", name)
 	}
 	if len(verified) == 0 || !samePath(verified[0], tool) {

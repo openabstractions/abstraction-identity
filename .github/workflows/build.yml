@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main, release_candidate, 'release/**']
   pull_request:
   workflow_dispatch:
 
@@ -59,7 +59,12 @@ jobs:
           go version
           go env CGO_ENABLED CC GOTOOLCHAIN GOFLAGS
 
-      # No go.work here on purpose. The requires resolve from the module proxy
+      # A release_candidate ref builds with its siblings at the same branch
+      # (scripts/nightly_workspace.py); every other ref is unchanged.
+      - name: nightly sibling workspace
+        run: python3 tools/nightly_workspace.py --github .
+
+      # Off a nightly branch there is no go.work. The requires resolve from the module proxy
       # at the versions this repository pins, which is the only route a
       # stranger has.
       - name: build and test

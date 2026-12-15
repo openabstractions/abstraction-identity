@@ -46,7 +46,7 @@ func dialPipeContext(ctx context.Context, name string, legacy bool) (net.Conn, e
 			if err != nil {
 				return nil, err
 			}
-			return fileConn{file}, nil
+			return channelNetIO(fileConn{file}), nil
 		}
 		if !errors.Is(err, errPipeBusy) {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: err}

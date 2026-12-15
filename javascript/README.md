@@ -87,18 +87,20 @@ Errors retain C ABI status and confirmed transfer count; an aborted write may
 have delivered more bytes than the confirmed prefix. One-way EOF acknowledges
 transport completion and supplies no durability receipt.
 
-Node and Bun ordinary calls use the shared C ABI's single-exchange path: one
-fresh connection per call, opaque bytes including empty frames, and no session
-negotiation or replay. They require native feature `SINGLE_EXCHANGE` (bit 4) and
-refuse older addons/libraries before I/O. Explicit `sessions:true` retains the
-native session pool; XPC retains its existing message transport. Both bindings
+Node and Bun calls go through the shared C ABI. On Windows and Linux it places every
+call of the process to an endpoint on one channel, opened at the first call and
+bound once (listen FRAMING.md "Channels"); a receiver that predates channels
+gets the session pool. `sessions:false` uses the single-exchange path: one fresh
+connection per call, opaque bytes including empty frames, and no negotiation or
+replay. It requires native feature `SINGLE_EXCHANGE` (bit 4) and refuses older
+addons/libraries before I/O. XPC retains its existing message transport. Both bindings
 pass unframed bytes to the same native owner. A failed empty request with zero
 confirmed payload bytes remains acceptance-unknown; its header may have arrived.
 
 The experimental `@openabstractions/ipc/bun` subpath provides the same framed
 transport for Bun, over the library `libraryPath()` resolves. A Worker owns each synchronous C ABI
 call while the caller's event loop signals its cancellation handle. Its
-`sessions` option selects the same fresh-call or pooled-call behavior as Node.
+`sessions` option selects the same channel or fresh-call behavior as Node.
 `selectRuntime()` and `runtimeEndpoint()` call the shared library's installed
 selector and bootstrap query, the same ones the Node addon, C++ and Python use.
 A configured server expectation is marshalled as `oa_ipc_server_expectation`

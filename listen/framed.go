@@ -239,13 +239,14 @@ type FrameClient struct {
 	// Nil uses the local platform dialer. Remote identities belong to their
 	// transport; a custom Dialer cannot be combined with local Server evidence.
 	Dialer func(context.Context, string) (net.Conn, error)
-	// Sessions asks the endpoint, through the local platform dialer, to keep
-	// the verified connection for later calls, and keeps it in a bounded
-	// per-endpoint pool (FRAMING.md "Sessions"). A server that closes the
-	// request unanswered is served one connection per call. Leave it false
-	// for a server that may neither serve sessions nor close an oversized
-	// header, which would make the first call wait for its deadline.
+	// Sessions lets a call to an endpoint that predates channels use the
+	// sequential session pool (FRAMING.md "Sessions"). Every call through
+	// the local platform dialer first goes on the endpoint's channel
+	// (FRAMING.md "Channels"), which this process opens once and keeps.
 	Sessions bool
+	// noChannel keeps calls off channels: the older forms' tests and the
+	// call-cost benchmark of a fresh connection per call use it.
+	noChannel bool
 }
 
 // WithContext adapts generated context-free transport interfaces for one call.
@@ -342,6 +343,12 @@ func (c FrameClient) WriteFrameContext(parent context.Context, frame []byte) err
 	if _, handled, err := c.messageFrameCall(ctx, frame, true); handled {
 		return frameError(ctx, err)
 	}
+	if c.channels(len(frame)) {
+		_, err := c.channelCall(ctx, frame, limit, true, nil)
+		if !errors.Is(err, errNoChannel) {
+			return frameError(ctx, err)
+		}
+	}
 	if c.sessions(len(frame)) {
 		_, err := c.sessionCall(ctx, frame, limit, true, nil)
 		if !errors.Is(err, errNoSession) {
@@ -395,6 +402,12 @@ func (c FrameClient) exchange(parent context.Context, frame []byte, timed func(i
 	defer cancel()
 	if reply, handled, err := c.messageFrameCall(ctx, frame, false); handled {
 		return reply, frameError(ctx, err)
+	}
+	if c.channels(len(frame)) {
+		reply, err := c.channelCall(ctx, frame, limit, false, timed)
+		if !errors.Is(err, errNoChannel) {
+			return reply, frameError(ctx, err)
+		}
 	}
 	if c.sessions(len(frame)) {
 		reply, err := c.sessionCall(ctx, frame, limit, false, timed)
@@ -481,8 +494,11 @@ func (k *FramedCall) startWaitWatch() {
 // physical session remains available for later calls.
 func (k *FramedCall) SessionDone() <-chan struct{} {
 	if k != nil {
-		if c, ok := k.conn.(*sessionCall); ok {
+		switch c := k.conn.(type) {
+		case *sessionCall:
 			return c.s.done
+		case *channelCall:
+			return c.sessionDone()
 		}
 	}
 	return nil
@@ -632,7 +648,7 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	}
 	canRefuse = true
 	n := binary.BigEndian.Uint32(h[:])
-	if n == sessionHello {
+	if n == sessionHello || n == channelOpen {
 		// A hello to a connection served once: say so, with no capabilities,
 		// and read the one exchange's plain header (IPC-S6).
 		if err := writeUint32(c, sessionUnsupported|helloAnswered); err != nil {
@@ -664,10 +680,18 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 	b, err := c.Bind()
 	if err == nil {
 		k.binding = b
-		err = b.Check(need)
+		if ch, ok := c.(*channelCall); ok {
+			err = ch.c.check(b, need)
+		} else {
+			err = b.Check(need)
+		}
 	}
 	if err == nil {
-		k.Caller = SeenBy(b, nil)
+		if ch, ok := c.(*channelCall); ok {
+			k.Caller = ch.c.seen()
+		} else {
+			k.Caller = SeenBy(b, nil)
+		}
 	}
 	k.mu.Unlock()
 	if err != nil {
@@ -702,6 +726,15 @@ func ReceiveFramed(parent context.Context, c Conn, need identity.Need, maxFrame 
 func (k *FramedCall) linuxUnixPeer() bool {
 	peer := k.binding.Captured()
 	return peer.Platform == "linux" && peer.Transport == "unix"
+}
+
+// replyRechecks reports whether Reply rechecks the binding before it writes.
+// A call on a Windows pipe channel does not: the receive just rechecked the
+// pinned process through the same pipe instance, which names one client
+// process for its whole life, and the reply can reach that client alone.
+func (k *FramedCall) replyRechecks() bool {
+	_, channel := k.conn.(*channelCall)
+	return !channel || k.binding == nil || k.binding.Captured().Transport != "npipe"
 }
 
 // Peer returns the typed identity after the binding's recheck, serialized with
@@ -767,7 +800,12 @@ func (k *FramedCall) Reply(frame []byte) error {
 		// The complete frame passed its connection check before admission.
 		// An exited Linux AF_UNIX peer can receive that frame's reply on a
 		// still-open socket. Every later frame is checked independently.
-		if err := k.Recheck(); err != nil && !(k.linuxUnixPeer() && errors.Is(err, identity.ErrPeerGone)) {
+		if k.replyRechecks() {
+			if err := k.Recheck(); err != nil && !(k.linuxUnixPeer() && errors.Is(err, identity.ErrPeerGone)) {
+				k.replyErr = err
+				return
+			}
+		} else if err := k.ctx.Err(); err != nil {
 			k.replyErr = err
 			return
 		}
@@ -775,6 +813,8 @@ func (k *FramedCall) Reply(frame []byte) error {
 			k.replyErr = ErrFrameTooLarge
 		} else if k.message != nil {
 			k.replyErr = k.message.reply(k.ctx, frame)
+		} else if c, ok := k.conn.(*channelCall); ok {
+			k.replyErr = c.replyFrame(frame)
 		} else if k.park != nil {
 			k.replyErr = k.writeParkedReply(frame)
 		} else {

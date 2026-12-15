@@ -17,20 +17,23 @@ import (
 //   - the shared-interpreter name tables: the signed OriginalName in code, the
 //     program's own file name after its 8.3 alias is resolved, and the program
 //     file's own verified signature, read once per file identity, so a renamed
-//     signed copy is named by its original file name. A named program beside
+//     signed copy is named by its original file name. A file without a
+//     trusted signature is named by the version-field rows of the image
+//     marker table (interpreterimage.go): its version resource's
+//     OriginalFilename or InternalName. A named program beside
 //     its own pyvenv.cfg whose home is another folder is an application's own
 //     interpreter copy, which runs foreign code and is no shared
 //     interpreter. A program named as Bun itself (the trusted OriginalName
 //     bun.exe, or the file name bun) that carries a Bun standalone module
 //     graph is its application's own image; any other named program stays a
 //     shared interpreter whatever graph it carries;
-//   - the program image's markers (ImageForeignCode), read once per file
-//     identity, size and modification time.
+//   - the program image's markers (ImageForeignCode), the symbol rows of the
+//     image marker table among them, read once per file stamp.
 //
 // A shared interpreter also runs foreign code. A file that cannot be read
-// gives no evidence. This is a boundary between cooperating programs of one
-// account (RIGHTS-R15): an unsigned renamed interpreter on macOS or Linux
-// carries no name this reads.
+// gives no evidence, and every content row only restricts. This is a
+// boundary between cooperating programs of one account: an interpreter
+// compiled to carry none of the table's markers is not caught.
 func ClassifyProgram(program string, code Code) Code {
 	code.SharedInterpreter, code.RunsForeignCode, code.ForeignCode = false, false, ""
 	shared, own := sharedInterpreter(program, code)
@@ -63,8 +66,9 @@ func SharedInterpreterProgram(program string, code Code) bool {
 // a subject program, a path or an msix:<family>, and code is the evidence the
 // caller holds about it, whose OriginalName counts only when Trusted. A
 // client is named by its trusted signed OriginalName, its file name after its
-// 8.3 alias is resolved, or the program file's own verified signature, so a
-// renamed signed copy is still one. A packaged program is a script host by
+// 8.3 alias is resolved, the program file's own verified signature, or, for a
+// file without a trusted signature, its version resource (the image marker
+// table), so a renamed copy is still one. A packaged program is a script host by
 // its family (SharedInterpreterPackage) or by the trusted signed OriginalName
 // of its image, so Python from the Microsoft Store, whose python.exe carries
 // its signed name, is one whatever its family is called. A packaged image
@@ -79,9 +83,12 @@ func ScriptHostProgram(program string, code Code) bool {
 	if strings.HasPrefix(program, PackagedProgramPrefix) {
 		return code.Trusted && scriptHostName(code.OriginalName) && !bunFileName(code.OriginalName)
 	}
-	return code.Trusted && sharedClientName(code.OriginalName) ||
-		sharedClientFileName(program) || sharedClientFileName(CanonicalProgramPath(program)) ||
-		sharedClientName(signedInterpreterName(program))
+	if code.Trusted && sharedClientName(code.OriginalName) ||
+		sharedClientFileName(program) || sharedClientFileName(CanonicalProgramPath(program)) {
+		return true
+	}
+	names := programFileNames(program)
+	return sharedClientName(names.signed) || sharedClientFileName(names.unsigned)
 }
 
 // sharedInterpreter reports whether program is a shared interpreter, and
@@ -99,12 +106,12 @@ func sharedInterpreter(program string, code Code) (shared, own bool) {
 	case venvHomeFile, venvUnverified:
 		return true, false
 	case venvOwnCopy:
-		if named || signedSharedInterpreterFile(program) {
+		if named || sharedInterpreterFile(program) {
 			return false, true
 		}
 		return false, false
 	}
-	if !named && !signedSharedInterpreterFile(program) {
+	if !named && !sharedInterpreterFile(program) {
 		return false, false
 	}
 	// A Bun standalone executable keeps the runtime's version resource
@@ -112,7 +119,7 @@ func sharedInterpreter(program string, code Code) (shared, own bool) {
 	// FileDescription Bun) but is its application's own image; its markers
 	// decide whether it runs foreign code. Only Bun's own name evidence
 	// earns this: python.exe or node.exe carrying a graph stays shared.
-	if bunNamed(program, code) && bunStandaloneFile(program) {
+	if bunNamed(program, code, named) && bunStandaloneFile(program) {
 		return false, false
 	}
 	return true, false
@@ -121,11 +128,18 @@ func sharedInterpreter(program string, code Code) (shared, own bool) {
 // bunNamed reports whether the name evidence for program is Bun's own: the
 // trusted OriginalName in code or in the program file's own signature is
 // Bun's (bun.exe), or the program's file name, after its 8.3 alias is
-// resolved, is bun.
-func bunNamed(program string, code Code) bool {
-	return code.Trusted && bunFileName(code.OriginalName) ||
-		bunFileName(program) || bunFileName(CanonicalProgramPath(program)) ||
-		bunFileName(signedInterpreterName(program))
+// resolved, is bun. named is whether the file name or the trusted
+// OriginalName in code named a shared interpreter. The version resource of a
+// file without a trusted signature counts only when it is the only name
+// evidence and names Bun alone: unsigned evidence never removes a restriction
+// other evidence set.
+func bunNamed(program string, code Code, named bool) bool {
+	if code.Trusted && bunFileName(code.OriginalName) ||
+		bunFileName(program) || bunFileName(CanonicalProgramPath(program)) {
+		return true
+	}
+	names := programFileNames(program)
+	return bunFileName(names.signed) || !named && bunFileName(names.unsigned)
 }
 
 // bunImages caches bunStandalone by file stamp.
@@ -140,6 +154,9 @@ var bunGraphRead = bunStandalone
 // read carries none. The answer is remembered only when the file's stamp
 // after the read is the stamp before it.
 func bunStandaloneFile(program string) bool {
+	if bun, ok := bunImages.lookup(program); ok {
+		return bun
+	}
 	f, info, stamp, ok := openStamped(program)
 	if !ok {
 		return false
@@ -163,54 +180,66 @@ func readVenvAt(program string) venvState {
 	return state
 }
 
-// signedInterpreters caches, by file stamp, the reviewed-list name a
-// program file's own signed version resource carries, "" for none. A file
+// fileNames is the reviewed-list name a program file's own contents carry.
+// signed is the trusted OriginalName of a file whose signature verifies, and
+// unsigned the version-field name (versionFieldName) of a file whose
+// signature does not; at most one is set.
+type fileNames struct{ signed, unsigned string }
+
+// signedInterpreters caches a program file's fileNames by file stamp. A file
 // replaced or rewritten in place has another stamp and is verified again.
-var signedInterpreters fileCache[string]
+var signedInterpreters fileCache[fileNames]
 
 // verifyProgramFile reads a program file's signature; tests replace it.
 var verifyProgramFile = verifyOpenFile
 
-// signedSharedInterpreterFile reports whether the file at program is signed
-// and its trusted OriginalName names a shared interpreter, so a renamed
-// signed copy is still caught.
-func signedSharedInterpreterFile(program string) bool {
-	return SharedInterpreterName(signedInterpreterName(program))
+// sharedInterpreterFile reports whether the contents of the file at program
+// name a shared interpreter: its trusted OriginalName, so a renamed signed
+// copy is still caught, or, without a trusted signature, its version
+// resource, so a renamed copy stripped of its signature is too.
+func sharedInterpreterFile(program string) bool {
+	names := programFileNames(program)
+	return SharedInterpreterName(names.signed) || SharedInterpreterFileName(names.unsigned)
 }
 
-// signedInterpreterName is the trusted OriginalName of the file at program
-// when it names a program on either section of the reviewed list, a shared
-// interpreter or a shared command-line client, and "" otherwise. A
-// missing file, a non-local path and a platform without file verification
-// read as no evidence, and a failed read is not remembered. The file is held
-// open and stamped before the verification and again after it; the name is
-// remembered only when the two stamps are equal. The verification reads the
+// programFileNames reads the reviewed-list names the file at program carries
+// (fileNames), once per file stamp. A missing file, a non-local path and a
+// platform without file verification read as no evidence, and a failed read
+// is not remembered. The file is held open and stamped before the
+// verification and again after it; the names are remembered only when the
+// two stamps are equal. The verification and the version resource read the
 // held file itself. On Windows its final path is a native policy hint;
 // signature and resource evidence are read from the handle and native trust
 // state. The signature-specific opener permits rename and excludes writers.
-func signedInterpreterName(program string) string {
-	f, _, stamp, ok := openStampedWith(program, openSignatureFile)
+func programFileNames(program string) fileNames {
+	if names, ok := signedInterpreters.lookup(program); ok {
+		return names
+	}
+	f, _, stamp, ok := openStampedWith(program, openHeldProgram)
 	if !ok {
-		return ""
+		return fileNames{}
 	}
 	defer f.Close()
-	if name, ok := signedInterpreters.get(stamp); ok {
-		return name
+	if names, ok := signedInterpreters.get(stamp); ok {
+		return names
 	}
 	path, ok := heldFilePath(f, program)
 	if !ok {
-		return ""
+		return fileNames{}
 	}
 	code, _, err := verifyProgramFile(f, path, nil)
 	if err != nil {
-		return ""
+		return fileNames{}
 	}
-	name := ""
-	if code.Trusted && scriptHostName(code.OriginalName) {
-		name = code.OriginalName
+	var names fileNames
+	switch {
+	case code.Trusted && scriptHostName(code.OriginalName):
+		names.signed = code.OriginalName
+	case !code.Trusted:
+		names.unsigned = versionFieldName(f)
 	}
-	signedInterpreters.keep(f, stamp, name)
-	return name
+	signedInterpreters.keep(f, stamp, names)
+	return names
 }
 
 // PublisherPermitRefusal is the sentence a refused publisher permit, licence
@@ -227,6 +256,8 @@ func (c Code) PublisherPermitRefusal() string {
 		return lead + "this Electron program can run as Node.js, so any script can act as it. The developer turns the RunAsNode fuse off."
 	case c.ForeignCode == ForeignCodeBunBeBun:
 		return lead + "this Bun program runs any script when " + string(bunBeBun) + " is set. The developer builds it without " + string(bunBeBun) + " support."
+	case c.ForeignCode == ForeignCodeInterpreterImage:
+		return lead + "this program contains a script interpreter's command line, so any script can run as it. The developer ships the application's own program without the interpreter's entry point."
 	case c.ForeignCode == ForeignCodeAppInterpreter:
 		return lead + "this program is an application's own interpreter and runs the scripts it is given. The developer builds and signs an application-named host program."
 	case strings.HasPrefix(c.ForeignCode, ForeignCodeEntitlementPrefix):

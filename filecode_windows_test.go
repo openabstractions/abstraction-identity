@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 func TestTrustProviderCertificatePrefixLayout(t *testing.T) {
@@ -122,7 +124,7 @@ func TestStillSameFileFollowsTheHandle(t *testing.T) {
 	if err := os.WriteFile(path, []byte("MZ"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	long, err := longImagePath(path)
+	long, err := winpath.Long(path)
 	if err != nil {
 		t.Fatal(err)
 	}

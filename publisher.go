@@ -139,8 +139,13 @@ func PublisherRequirement(team, identifier string) (string, bool) {
 
 // escapePublisherPart escapes the three bytes the grammar uses: '%', '/' and
 // ';'. Every other byte stands as itself.
+var (
+	publisherEscaper   = strings.NewReplacer("%", "%25", "/", "%2F", ";", "%3B")
+	publisherUnescaper = strings.NewReplacer("%25", "%", "%2F", "/", "%3B", ";")
+)
+
 func escapePublisherPart(v string) string {
-	return strings.NewReplacer("%", "%25", "/", "%2F", ";", "%3B").Replace(v)
+	return publisherEscaper.Replace(v)
 }
 
 // unescapePublisherPart reverses escapePublisherPart. False for an escape
@@ -150,7 +155,7 @@ func unescapePublisherPart(v string) (string, bool) {
 	if strings.ContainsAny(v, "/;") {
 		return "", false
 	}
-	out := strings.NewReplacer("%25", "%", "%2F", "/", "%3B", ";").Replace(v)
+	out := publisherUnescaper.Replace(v)
 	if escapePublisherPart(out) != v {
 		return "", false
 	}

@@ -93,7 +93,7 @@ func TestPipeCachedStdinChild(t *testing.T) {
 	defer client.Close()
 	target := client
 	if mode == "accepted-adoption" {
-		p := server.(*pipeConn)
+		p := server.(*channelPipe).conn.(*pipeConn)
 		target = p.File
 		raw, err := p.File.SyscallConn()
 		if err != nil {

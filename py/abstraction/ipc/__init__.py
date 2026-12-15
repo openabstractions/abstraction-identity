@@ -305,15 +305,16 @@ class FrameTransport:
     it, a positive timeout configures each call's budget. Zero leaves calls
     unbudgeted and a negative timeout expires immediately. Cancellation stops
     waiting only.
-    Each call opens a native connection unless sessions is true: then verified
-    connections are kept for later calls by the shared library's session pool
-    (listen/FRAMING.md "Sessions"). Ask for sessions only where the server
-    answers or closes an oversized header.
+    With sessions (the default) the shared library places every call of this
+    process to the endpoint on one channel, opened at the first call and bound
+    once (listen/FRAMING.md "Channels"), and uses its session pool for a
+    receiver that predates channels. sessions=False opens a connection per
+    call, for a peer that neither answers nor closes an oversized header.
     Explicit xpc: endpoints always use the shared framed ABI and currently
     establish a fresh authenticated session for each call.
     """
     def __init__(self, library, endpoint, *, timeout=0, deadline=None,
-                 cancellation=None, max_frame=IPC_DEFAULT_MAX_FRAME, server=None, sessions=False):
+                 cancellation=None, max_frame=IPC_DEFAULT_MAX_FRAME, server=None, sessions=True):
         if not isinstance(endpoint, str) or not endpoint or "\0" in endpoint:
             raise ValueError("nonempty endpoint without NUL required")
         if not isinstance(max_frame, int) or not 1 <= max_frame <= IPC_CLIENT_MAX_FRAME:

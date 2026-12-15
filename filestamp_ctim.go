@@ -11,3 +11,8 @@ import (
 func changeTimes(_ *os.File, st *syscall.Stat_t) (changed, born int64) {
 	return nanos(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)), 0
 }
+
+// pathChangeTimes is changeTimes for the file at path, from its stat.
+func pathChangeTimes(_ string, st *syscall.Stat_t) (changed, born int64) {
+	return changeTimes(nil, st)
+}

@@ -221,9 +221,10 @@ public:
     FrameTransport with_server_expectation(std::optional<ServerExpectation> server) const {
         auto copy = *this; copy.server_ = std::move(server); return copy;
     }
-    // A copy that keeps verified connections for later calls through
-    // oa_ipc_session_call (FRAMING.md "Sessions"). Ask only where the server
-    // answers or closes an oversized header.
+    // Sessions (the default) put every call of this process to the endpoint on
+    // one channel (FRAMING.md "Channels"). with_sessions(false) opens a
+    // connection per call, for a peer that neither answers nor closes an
+    // oversized header.
     FrameTransport with_sessions(bool sessions = true) const {
         auto copy = *this; copy.sessions_ = sessions; return copy;
     }
@@ -262,7 +263,7 @@ private:
     std::optional<Deadline> deadline_;
     CancellationToken cancellation_;
     std::optional<ServerExpectation> server_;
-    bool sessions_ = false;
+    bool sessions_ = true;
 
     std::string session_call(std::string_view frame, bool one_way,
             oa_ipc_retime_fn retime = nullptr, void* context = nullptr) const {

@@ -158,7 +158,7 @@ func TestSessionCloseLetsActiveCallFinishAndDrainsItsTransport(t *testing.T) {
 		<-release
 		return k.Reply(k.Frame)
 	})
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	response := make(chan error, 1)
 	go func() {
 		_, err := client.ExchangeFrame([]byte("active"))
@@ -353,7 +353,7 @@ func TestPendingSessionConnectionOwnershipTransfer(t *testing.T) {
 func TestFreshSessionCallerProofRefusalIsTerminal(t *testing.T) {
 	for _, oneWay := range []bool{false, true} {
 		s := serveSessions(t, SessionOptions{}, identity.Need{User: identity.ProofSigned}, echo)
-		client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+		client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 		var err error
 		if oneWay {
 			err = client.WriteFrame([]byte("one-way"))
@@ -552,7 +552,7 @@ func TestPooledSessionCallerProofRefusalIsTerminal(t *testing.T) {
 			}
 			return identity.Need{User: identity.ProofSigned}
 		}, echo)
-		client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+		client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 		if reply, err := client.ExchangeFrame([]byte("warm")); err != nil || string(reply) != "warm" {
 			t.Fatalf("warm exchange=%q, %v", reply, err)
 		}
@@ -580,7 +580,7 @@ func TestPooledSessionCallerProofRefusalIsTerminal(t *testing.T) {
 
 func TestSessionCarriesSequentialExchangesOnOneConnection(t *testing.T) {
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 20; i++ {
 		payload := bytes.Repeat([]byte{byte(i), 0, '\n'}, i*1000)
 		reply, err := client.ExchangeFrame(payload)
@@ -622,7 +622,7 @@ func TestBusySessionRenewsBindingBeforeAnotherRequest(t *testing.T) {
 		}
 		return k.Reply(k.Frame)
 	})
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	calls := []string{"busy", "ages", "busy", "busy", "ages", "busy"}
 	for i, call := range calls {
 		if reply, err := client.ExchangeFrame([]byte(call)); err != nil || string(reply) != call {
@@ -661,7 +661,7 @@ func TestSessionAcceptedCallCanReplyAfterBindingExpiry(t *testing.T) {
 		time.Sleep(90 * time.Millisecond)
 		return k.Reply(k.Frame)
 	})
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if reply, err := client.ExchangeFrame([]byte("accepted")); err != nil || string(reply) != "accepted" {
 		t.Fatalf("accepted call after binding expiry: %q, %v", reply, err)
 	}
@@ -746,7 +746,7 @@ func (c *completeWriteErrorConn) Write(p []byte) (int, error) {
 
 func TestPooledSessionDoesNotReplayACompleteWriteWithError(t *testing.T) {
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if _, err := client.ExchangeFrame([]byte("warm")); err != nil {
 		t.Fatal(err)
 	}
@@ -775,7 +775,7 @@ func TestPooledWindowsSessionDoesNotReplayAnUnderreportedWrite(t *testing.T) {
 		t.Skip("Windows overlapped pipe write counts can underreport accepted bytes on failure")
 	}
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if _, err := client.ExchangeFrame([]byte("warm")); err != nil {
 		t.Fatal(err)
 	}
@@ -801,7 +801,7 @@ func TestPooledWindowsSessionDoesNotReplayAnUnderreportedWrite(t *testing.T) {
 
 func TestPooledSessionDoesNotReplayAnIncompleteRequest(t *testing.T) {
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if _, err := client.ExchangeFrame([]byte("warm")); err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +849,7 @@ func TestSessionClientFallsBackToSingleExchangeServer(t *testing.T) {
 			}()
 		}
 	}()
-	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 3; i++ {
 		reply, err := client.ExchangeFrame([]byte("plain"))
 		if err != nil || string(reply) != "plain" {
@@ -897,7 +897,7 @@ func TestSessionClientFallsBackWhenAServerClosesTheRequest(t *testing.T) {
 			}()
 		}
 	}()
-	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 3; i++ {
 		reply, err := client.ExchangeFrame([]byte("old"))
 		if err != nil || string(reply) != "old" {
@@ -911,7 +911,7 @@ func TestSessionClientFallsBackWhenAServerClosesTheRequest(t *testing.T) {
 
 func TestSingleExchangeClientOnSessionListener(t *testing.T) {
 	s := serveSessions(t, SessionOptions{}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, noChannel: true}
 	for i := 0; i < 3; i++ {
 		reply, err := client.ExchangeFrame([]byte("single"))
 		if err != nil || string(reply) != "single" {
@@ -928,7 +928,7 @@ func TestSingleExchangeClientOnSessionListener(t *testing.T) {
 
 func TestIdleSessionIsRetiredAndReplaced(t *testing.T) {
 	s := serveSessions(t, SessionOptions{Idle: 50 * time.Millisecond}, framingNeed, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 2; i++ {
 		if _, err := client.ExchangeFrame([]byte("x")); err != nil {
 			t.Fatal(err)
@@ -1041,7 +1041,7 @@ func TestRetiredSessionNeverDispatchesALaterRequest(t *testing.T) {
 func TestSessionCallRefusedByNeedEndsTheConnection(t *testing.T) {
 	impossible := identity.Need{Code: identity.ProofSigned}
 	s := serveSessions(t, SessionOptions{}, impossible, echo)
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if _, err := client.ExchangeFrame([]byte("x")); err == nil {
 		t.Fatal("a refused caller received a reply")
 	}
@@ -1060,7 +1060,7 @@ func TestSessionWaitContextThenReplyKeepsTheSession(t *testing.T) {
 		}
 		return k.Reply(k.Frame)
 	})
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	for i := 0; i < 5; i++ {
 		payload := []byte{byte('a' + i)}
 		reply, err := client.ExchangeFrame(payload)
@@ -1081,7 +1081,7 @@ func TestSessionCancelledCallIsNotReused(t *testing.T) {
 		}
 		return k.Reply(k.Frame)
 	})
-	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true}
+	client := FrameClient{Endpoint: s.endpoint, Timeout: 2 * time.Second, Sessions: true, noChannel: true}
 	if _, err := client.ExchangeFrame([]byte("fast")); err != nil {
 		t.Fatal(err)
 	}

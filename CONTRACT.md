@@ -663,7 +663,7 @@ caller already holds open, reading the signature and version resource
 through that handle, with the handle's final path as the native policy
 hint; the final path MUST meet the local-drive rule above, or the answer is
 `ErrNotLocalFile`. The caller's open decides who may write, rename or delete
-the file meanwhile, and the verdict describes the held file after a rename.
+the file meanwhile, and the outcome describes the held file after a rename.
 Under `oa_identitytest` the injected trust anchor answers for a held file
 it lists, as it does for a peer's image. Every other platform MUST return
 `ErrUnimplemented`. Asserted by
@@ -1818,7 +1818,7 @@ attributes or attributes, delete it, or change its access or owner; a
 folder whose DACL lets another principal delete children, delete or rename
 the folder, or change its access or owner; and a missing DACL. On the root
 of a local fixed volume, proved from the held handle's volume GUID path and
-the drive's own mount-manager mount, another principal's `DELETE` on the root
+the drive's own mount-manager mount, another account's `DELETE` on the root
 itself is ignored and logged, because a volume root cannot be deleted or
 renamed. An inherit-only entry does not apply to the object it sits on, and a deny
 entry narrows access. Adding a file or subfolder is allowed to anyone: what
@@ -2000,13 +2000,36 @@ asks, rights and the Panel consume them and keep no list of their own.
   `com.apple.security.cs.allow-dyld-environment-variables`,
   `com.apple.security.cs.disable-library-validation` (TD88) or
   `com.apple.security.get-task-allow` true
-  (`macos-entitlement:<name>`). An application's own image that runs foreign
-  code keeps its program rules and its application's defaults, and never
+  (`macos-entitlement:<name>`); and an image that imports or exports an
+  interpreter's command-line entry point on the image marker table
+  (`interpreter-image`). An application's own image that runs
+  foreign code keeps its program rules and receives no account-wide default
+  (RIGHTS-R22), and never
   receives a publisher permit, a licence or the power to answer for other
   applications. `PublisherPermitRefusal` is the sentence such a refusal
   shows: the evidence and the developer's remedy (turn the `RunAsNode` fuse
   off, build without `BUN_BE_BUN` support, ship an application-named host
   program, sign without the entitlement).
+
+Identity also reads a reviewed image marker table
+([interpreterimage.go](interpreterimage.go),
+[RULING-2026-12-12-rights-v2](../../decisions/RULING-2026-12-12-rights-v2.md) ruling 2),
+whose rows only add `SharedInterpreter` or `RunsForeignCode`: an image
+whose signature is not trusted is named by its version resource's
+`OriginalFilename` or `InternalName` when the reviewed list names it, and a
+PE, ELF or Mach-O image importing or exporting `Py_BytesMain`, `Py_Main`,
+`Py_RunMain`, `perl_parse` or `ruby_run_node` runs foreign code
+(`interpreter-image`). Tests: `TestAnUnsignedRenamedPythonIsStillAnInterpreter`,
+`TestTheImageMarkerTableLeavesOrdinaryImagesClean`,
+`TestTheSymbolRowsReadAMachOSymbolTable`,
+`TestTheSymbolRowsReadAnELFDynamicSymbolTable`,
+`TestACompressedELFSymbolTableIsNotInflated`,
+`TestTheInternalNameRowNamesARenamedCommandProcessor` and
+`TestAnUnsignedBunResourceDoesNotExcuseAnInterpreterName` (Windows). An
+ELF image's dynamic symbol and string tables are read raw, at most 64 MiB
+each, and a compressed section is never inflated. A version resource read
+from a file without a trusted signature counts toward the Bun exception
+only when it is the only name evidence.
 
 `ScriptHostProgram(program, code)` is the one script-host check (architect
 ruling 40 and its second addendum, 2026-11-24): a program on either section
@@ -2042,8 +2065,8 @@ The caller owns the handle and its regular-file policy, and samples that
 same handle before and after reading a fact. A failed stamp supplies no
 evidence that the file is unchanged.
 
-The image's marker evidence, its Bun module graph and its signed
-shared-interpreter name are each read once per file stamp. The stamp is read
+The image's marker evidence, its Bun module graph and its signed or
+version-resource shared-interpreter name are each read once per file stamp. The stamp is read
 from the handle the fact is read through: the file identity (device and
 inode on Unix, volume serial number and file ID on Windows), the size, the
 modification time and the change time the system sets on every write and
@@ -2071,8 +2094,8 @@ modification time, which a new, removed or replaced entry changes. A file
 that cannot be read gives no image evidence. A file of more than
 2 GiB is not scanned. The classifier's needles are kept reversed in source,
 so no program linking this package carries them. This is a boundary between
-cooperating programs of one account (RIGHTS-R15): an unsigned renamed
-interpreter on macOS or Linux carries no name this reads, and an Electron app
+cooperating programs of one account (RIGHTS-R15): an interpreter compiled to
+carry none of the image marker table's markers is not caught, and an Electron app
 on macOS keeps its fuse wire in its Electron Framework, which is not read.
 Tests: `TestClassifyProgramSharedInterpreters`,
 `TestClassifyProgramVenvHome`, `TestClassifyProgramImageMarkers`,
@@ -2102,7 +2125,7 @@ skipped).
 ## Publishers
 
 Ruling SIGNER-PINNED-GRANTS-AUDIT (decisions/RULINGS-2026-11-22-0.9.0-polish-tickets.md)
-and owner decision 2026-11-23 item 1.
+and the owner's ruling 2026-11-23 item 1.
 
 **[ID-G1] A publisher subject names a signed program's publisher and
 product.** `PublisherSubject(program, code, proof)` MUST answer

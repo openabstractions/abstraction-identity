@@ -16,6 +16,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 func TestSignedPipePeerReportsNativeSigner(t *testing.T) {
@@ -648,7 +650,7 @@ func TestImageRecheckRejectsDifferentHeldFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := longImagePath(mustExe(t))
+	want, err := winpath.Long(mustExe(t))
 	if err != nil {
 		t.Fatal(err)
 	}

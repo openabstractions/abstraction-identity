@@ -86,7 +86,7 @@ func TestServerExpectationBeforePayload(t *testing.T) {
 			case "wrong-instance":
 				expectation.Process = &identity.Process{PID: os.Getpid(), StartTime: time.Unix(1, 0)}
 			}
-			client := FrameClient{Endpoint: endpoint, Server: &expectation, Timeout: time.Second}
+			client := FrameClient{Endpoint: endpoint, Server: &expectation, Timeout: time.Second, noChannel: true}
 			if mode == "unverified" {
 				client.Server = nil
 			}

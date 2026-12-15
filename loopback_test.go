@@ -71,6 +71,7 @@ func waitLoopbackAccepted(t *testing.T, lines *bufio.Reader, conn net.Conn) {
 func TestBindLoopbackNamesTheConnectingProcess(t *testing.T) {
 	for _, family := range []struct{ network, address string }{{"tcp4", "127.0.0.1:0"}, {"tcp6", "[::1]:0"}} {
 		t.Run(family.network, func(t *testing.T) {
+			// loopback-scan: judged the families are tcp4 127.0.0.1:0 and tcp6 [::1]:0
 			l, err := net.Listen(family.network, family.address)
 			if err != nil {
 				if family.network == "tcp6" {

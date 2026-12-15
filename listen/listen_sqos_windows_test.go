@@ -107,7 +107,7 @@ func runServer(name string) int {
 		r.Recheck = err.Error()
 	}
 
-	probeLevel(c.(*pipeConn).h, &r)
+	probeLevel(c.(*channelPipe).conn.(*pipeConn).h, &r)
 
 	line, err := json.Marshal(r)
 	if err != nil {

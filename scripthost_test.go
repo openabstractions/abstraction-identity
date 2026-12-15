@@ -199,14 +199,14 @@ func TestSignedSharedInterpreterFileRetriesAFailedRead(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "powershell.exe"}, 0, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if signedSharedInterpreterFile(program) {
+	if sharedInterpreterFile(program) {
 		t.Fatal("a failed read reads as a shared interpreter")
 	}
 	failing = false
-	if !signedSharedInterpreterFile(program) || reads != 2 {
+	if !sharedInterpreterFile(program) || reads != 2 {
 		t.Fatalf("after a failed read the file was not read again: reads=%d", reads)
 	}
-	if !signedSharedInterpreterFile(program) || reads != 2 {
+	if !sharedInterpreterFile(program) || reads != 2 {
 		t.Fatalf("a successful read is not remembered: reads=%d", reads)
 	}
 }

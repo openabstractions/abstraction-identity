@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 // verifyImage asks Windows whether the file a process is running carries a
@@ -39,7 +41,7 @@ import (
 func verifyImage(proc windows.Handle, imagePath string, opts *Options) (Code, Proof, error) {
 	// Expand DOS 8.3 aliases before verification, preserving this initial name
 	// for the later rename/swap checks rather than recanonicalizing it afterwards.
-	imagePath, err := longImagePath(imagePath)
+	imagePath, err := winpath.Long(imagePath)
 	if err != nil {
 		return Code{}, ProofNone, err
 	}
@@ -84,7 +86,7 @@ func stillSameImage(proc, file windows.Handle, want string) error {
 	if err != nil {
 		return fmt.Errorf("the process image path could no longer be read: %w", err)
 	}
-	now, err = longImagePath(now)
+	now, err = winpath.Long(now)
 	if err != nil {
 		return fmt.Errorf("the process image path could not be normalized: %w", err)
 	}
@@ -101,7 +103,7 @@ func stillSameImage(proc, file windows.Handle, want string) error {
 // a path through a junction or symbolic link to that file passes; a want that
 // names another file or no file fails, as after a rename or delete.
 func stillSameFile(file windows.Handle, want string) error {
-	got, err := handleFinalPath(file)
+	got, err := winpath.FinalPath(file)
 	if err != nil {
 		return err
 	}
@@ -114,39 +116,6 @@ func sameFinalPath(got, want string) error {
 		return fmt.Errorf("the file that was verified is now at %q, not %q", got, want)
 	}
 	return nil
-}
-
-// handleFinalPath is the normalized DOS path the kernel reports for an open
-// handle, after junctions and symbolic links, without its \\?\ prefix. A file
-// on a network share reads UNC\server\share\... in this form.
-func handleFinalPath(file windows.Handle) (string, error) {
-	buf := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetFinalPathNameByHandle(file, &buf[0], uint32(len(buf)), fileNameNormalized|volumeNameDOS)
-	if err != nil {
-		return "", fmt.Errorf("the verified file could no longer be named: %w", err)
-	}
-	if n == 0 || n >= uint32(len(buf)) {
-		return "", fmt.Errorf("the verified file path exceeds the buffer")
-	}
-	return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
-}
-
-// longImagePath expands short DOS components without resolving the final file
-// afresh after verification. Failure refuses identity rather than guessing.
-func longImagePath(path string) (string, error) {
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return "", err
-	}
-	buf := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf)))
-	if err != nil {
-		return "", err
-	}
-	if n == 0 || n >= uint32(len(buf)) {
-		return "", fmt.Errorf("image path exceeds the buffer")
-	}
-	return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
 }
 
 // verifyTrust runs the Authenticode policy over an already-open file handle.
@@ -209,7 +178,7 @@ var windowsDirectory = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
-	return handleFinalPath(h)
+	return winpath.FinalPath(h)
 })
 
 // inWindowsDirectory reports whether the open file's final path lies under the
@@ -219,7 +188,7 @@ func inWindowsDirectory(file windows.Handle) bool {
 	if err != nil {
 		return false
 	}
-	final, err := handleFinalPath(file)
+	final, err := winpath.FinalPath(file)
 	if err != nil {
 		return false
 	}

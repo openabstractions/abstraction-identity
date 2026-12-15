@@ -29,6 +29,7 @@ var loopbackSides = []struct {
 // bindLoopbackPair binds one end of a fresh loopback connection on network.
 func bindLoopbackPair(t *testing.T, network, address string, bind func(accepted, dialed net.Conn) (*Binding, error)) *Binding {
 	t.Helper()
+	// loopback-scan: judged every caller passes tcp4 127.0.0.1:0 or tcp6 [::1]:0
 	l, err := net.Listen(network, address)
 	if err != nil {
 		if network == "tcp6" {

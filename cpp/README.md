@@ -55,13 +55,16 @@ retain their existing form.
 
 The C ABI is in `<abstraction/ipc/client.h>`; its opaque connection is allocated and freed by the same library. Version is `1`. Status values are explicit integers. Buffers belong to callers. A failed open clears the output handle. Close accepts NULL; calls must not race with I/O or another close. Errors and C++ allocation failures return statuses, not exceptions. Invalid arguments perform no I/O.
 
-Ordinary `FrameTransport` calls use the ABI-1 `oa_ipc_session_call` entry point
-with `OA_IPC_CALL_SINGLE_EXCHANGE=2` (combine `OA_IPC_CALL_ONE_WAY=1` for EOF
-completion). They require `OA_IPC_FEATURE_SINGLE_EXCHANGE=4` before I/O. The
-native core opens a fresh connection and sends one plain frame under one total
-deadline, without session negotiation, pooling or replay. Payloads are opaque
-bytes, including an empty payload. `with_sessions()` keeps its existing opt-in
-pooling semantics; XPC keeps its authenticated native message path. Raw `Stream`
+`FrameTransport` calls use the ABI-1 `oa_ipc_session_call` entry point. On
+Windows and Linux the native core places every call of the process to an endpoint on one
+channel, opened at the first call and bound once (listen FRAMING.md
+"Channels"); a receiver that predates channels gets the session pool.
+`with_sessions(false)` sends `OA_IPC_CALL_SINGLE_EXCHANGE=2` (combine
+`OA_IPC_CALL_ONE_WAY=1` for EOF completion) and requires
+`OA_IPC_FEATURE_SINGLE_EXCHANGE=4` before I/O: a fresh connection and one plain
+frame under one total deadline, without negotiation, pooling or replay.
+Payloads are opaque bytes, including an empty payload. XPC keeps its
+authenticated native message path. Raw `Stream`
 remains available for byte-stream consumers.
 
 The C ABI's `sent` value counts payload bytes. Zero cannot establish that an

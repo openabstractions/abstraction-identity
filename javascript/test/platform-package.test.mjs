@@ -27,7 +27,7 @@ test('ordinary calls refuse old addons before I/O, while explicit sessions keep 
       const addon=join(root,feature?'old-feature.cjs':'old-addon.cjs');
       writeFileSync(addon,`module.exports={${feature}createCancellation:()=>({}),cancel:()=>{},call:async(...args)=>{if(!args[7])throw Error('ordinary I/O reached');return Buffer.from([7]);}}`);
       const script=`import assert from 'node:assert/strict';import {FrameTransport,Status} from ${JSON.stringify(pathToFileURL(join(source,'index.js')).href)};
-        for(const bytes of [new Uint8Array(),Uint8Array.of(0,255)])await assert.rejects(new FrameTransport('never-connect').exchangeFrame(bytes),e=>e.status===Status.ProofUnavailable&&e.transferred===0);
+        for(const bytes of [new Uint8Array(),Uint8Array.of(0,255)])await assert.rejects(new FrameTransport('never-connect',{sessions:false}).exchangeFrame(bytes),e=>e.status===Status.ProofUnavailable&&e.transferred===0);
         assert.deepEqual(Buffer.from(await new FrameTransport('explicit-session',{sessions:true}).exchangeFrame(Uint8Array.of(1))),Buffer.from([7]));`;
       execFileSync(process.execPath,['--input-type=module','-e',script],{env:{...process.env,ABSTRACTION_IPC_NODE:addon},windowsHide:true});
     }

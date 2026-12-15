@@ -11,7 +11,19 @@ This is a separate byte-stream protocol from legacy newline-delimited endpoints.
 
 Each frame is exactly a four-byte unsigned big-endian payload length followed by that many bytes. Length excludes the header. Zero length is valid. Multiline text, NUL and all other byte values are preserved. The wire payload ceiling is `0x3FFFFFFF` bytes; configured maxima above it use that ceiling. Limits apply independently to request and response. The default maximum is 1,048,576 bytes; zero-valued maximum options select that default. Outgoing oversize is refused before connecting or sending; incoming oversize is refused after its fixed header and before payload allocation. EOF inside either header or body is an error. No partial frame reaches a handler.
 
-A single-exchange connection carries one request and at most one response. A client that does not ask for a session opens a fresh connection per call: response correlation is by that connection, not a request identifier. There is no multiplexing, automatic retry, or resending after partial failure. A session (below) carries several such exchanges in sequence on one connection.
+A single-exchange connection carries one request and at most one response: response correlation is by that connection. There is no automatic retry or resending after partial failure. A channel (below) carries concurrent calls on one connection; a session carries several exchanges in sequence.
+
+## Channels
+
+Measured 2026-12-12 (`decisions/RULING-2026-12-12-ipc-transport.md`): opening a connection and binding the caller is about 95% of a call that opens its own. A Go `FrameClient` therefore places every call through the local platform dialer on its endpoint's channel, which the process opens at its first call and keeps (ipc CONTRACT.md `IPC-S7` to `IPC-S10`).
+
+The client sends `0xBFFFFFFE` alone; a channel receiver answers `0xA0000000` with its capabilities and binds the caller once. Requests are a word (bit 31, bit 30 one-way, length), a call id and a body; ids increase. Replies are a word (bit 31, length), the call id and a body. Controls from `0xFFFFFFF0` up carry a call id: cancel (client), ended without reply, caller-proof refusal and the closing marker with the last dispatched id (receiver). Calls run concurrently, at most 64 in flight.
+
+`Sessions(listener, SessionOptions)` serves channels: each call arrives from `Accept` as its own `Conn`, and `ReceiveFramed`, `Reply`, `WaitContext` and `Close` serve it unchanged. `ReceiveFramed` checks the need against the channel's binding for every call; a refusal ends that call only. A client cancel ends the call's `WaitContext`, and its `Reply` reports the caller closed. A handler's `Close` without a reply sends the ended control, which the client reads as a lost reply. The channel retires at its idle limit, its binding's age or evidence expiry, or to admit another; calls above the marker's id repeat on a new channel. A receiver that predates channels refuses the opening word as oversized; the client then uses the older forms with it for 30 seconds.
+
+When the listener closes, each open channel closes its connection at once. Calls still in flight on that channel fail with a closed connection, and the endpoint admits no new dials. The binding and its slot stay held until each dispatched call closes.
+
+On Windows, every pipe end `listen` returns (`Accept`, `Dial`, `HandedPipe`) writes through its own overlapped operation while reads stay on Go's poller: Go's `os.File` keeps one offset for both directions of a pipe. One goroutine may read while another writes, as `net.Conn` promises; `TestPipeEndsReadWhileTheyWrite` checks it. An idle channel waits in the kernel and wakes nothing.
 
 ## [Sessions](https://openabstractions.github.io/reference.html#concept-identity.frame-sessions)
 

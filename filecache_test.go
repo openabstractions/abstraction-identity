@@ -127,24 +127,27 @@ func TestAnInPlaceRewriteVerifiesTheSignatureAgain(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "tool.exe"}, ProofBound, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if signedSharedInterpreterFile(program) || signedSharedInterpreterFile(program) || verifications != 1 {
+	if sharedInterpreterFile(program) || sharedInterpreterFile(program) || verifications != 1 {
 		t.Fatalf("an ordinary program: %d verifications", verifications)
 	}
 	rewriteKeepingSizeAndTime(t, program, "python")
-	if !signedSharedInterpreterFile(program) || verifications != 2 {
+	if !sharedInterpreterFile(program) || verifications != 2 {
 		t.Fatalf("a shared interpreter written in place over a program keeps the old verdict: %d verifications", verifications)
 	}
 }
 
-// The stamp a fact is cached by comes from the file that was opened: a file
-// put in place of the program just before the open, with the old file's
-// size and modification time, is read as itself.
+// The stamp a fact is cached by comes from the file that was read. A file
+// put in place of the program with the old file's size and modification
+// time is read as itself. A file put in place between the name lookup and
+// the open is cached under its own stamp.
 func TestTheStampComesFromTheOpenedFile(t *testing.T) {
 	dir := t.TempDir()
 	program := filepath.Join(dir, "bun.exe")
 	replacement := filepath.Join(dir, "replacement.exe")
+	third := filepath.Join(dir, "third.exe")
 	writeProgramFile(t, program, "no graph, first")
 	writeProgramFile(t, replacement, "no graph, again")
+	writeProgramFile(t, third, "no graph, third")
 	if ProgramKey(program) == "" {
 		t.Skip("no file identity on this platform")
 	}
@@ -160,18 +163,27 @@ func TestTheStampComesFromTheOpenedFile(t *testing.T) {
 	if *reads != 1 {
 		t.Fatalf("one file was read %d times", *reads)
 	}
+	if err := os.Rename(replacement, program); err != nil {
+		t.Fatal(err)
+	}
+	bunStandaloneFile(program)
+	if *reads != 2 {
+		t.Fatalf("a file put in place of the program read as the old file: %d reads", *reads)
+	}
+	rewriteKeepingSizeAndTime(t, program, "no graph, again")
 	saved := openProgram
 	openProgram = func(name string) (*os.File, error) {
 		openProgram = saved
-		if err := os.Rename(replacement, name); err != nil {
+		if err := os.Rename(third, name); err != nil {
 			t.Errorf("replace the program: %v", err)
 		}
 		return saved(name)
 	}
 	t.Cleanup(func() { openProgram = saved })
 	bunStandaloneFile(program)
-	if *reads != 2 {
-		t.Fatalf("a file put in place of the program before the open read as the old file: %d reads", *reads)
+	bunStandaloneFile(program)
+	if *reads != 3 {
+		t.Fatalf("a file put in place before the open was not cached under its own stamp: %d reads", *reads)
 	}
 }
 
@@ -281,13 +293,13 @@ func TestASignedVerdictReadDuringARewriteIsNotKept(t *testing.T) {
 		return Code{Trusted: true, OriginalName: "python.exe"}, ProofBound, nil
 	}
 	t.Cleanup(func() { verifyProgramFile = saved })
-	if signedSharedInterpreterFile(program) {
+	if sharedInterpreterFile(program) {
 		t.Fatal("the first verdict reads as a shared interpreter")
 	}
 	if _, kept := signedInterpreters.get(before); kept {
 		t.Fatal("a verdict read during a rewrite was kept under the stamp taken before it")
 	}
-	if !signedSharedInterpreterFile(program) || !signedSharedInterpreterFile(program) || verifications != 2 {
+	if !sharedInterpreterFile(program) || !sharedInterpreterFile(program) || verifications != 2 {
 		t.Fatalf("a verdict read during a rewrite was kept: %d verifications, want 2", verifications)
 	}
 }

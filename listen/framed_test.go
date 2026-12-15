@@ -268,7 +268,7 @@ func TestFramedClientBoundaries(t *testing.T) {
 			conn.Write(wire)
 			time.Sleep(20 * time.Millisecond)
 		}()
-		client := FrameClient{Endpoint: endpoint, MaxFrame: 16, Timeout: time.Second}
+		client := FrameClient{Endpoint: endpoint, MaxFrame: 16, Timeout: time.Second, noChannel: true}
 		reply, err := client.ExchangeFrame(nil)
 		want := ErrFrameTooLarge
 		if i == 1 {
@@ -297,7 +297,7 @@ func TestFramedOneWayUnexpectedResponse(t *testing.T) {
 		c.Write([]byte("x"))
 		time.Sleep(20 * time.Millisecond)
 	}()
-	if err := (FrameClient{Endpoint: endpoint}).WriteFrame(nil); !errors.Is(err, ErrUnexpectedResponse) {
+	if err := (FrameClient{Endpoint: endpoint, noChannel: true}).WriteFrame(nil); !errors.Is(err, ErrUnexpectedResponse) {
 		t.Fatal(err)
 	}
 }
@@ -326,7 +326,7 @@ func TestFramedDeadlineAcrossReads(t *testing.T) {
 		}
 	}()
 	start := time.Now()
-	_, err = (FrameClient{Endpoint: endpoint, Timeout: 90 * time.Millisecond}).ExchangeFrame(nil)
+	_, err = (FrameClient{Endpoint: endpoint, Timeout: 90 * time.Millisecond, noChannel: true}).ExchangeFrame(nil)
 	var timeout net.Error
 	if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &timeout) && timeout.Timeout()) {
 		t.Fatalf("wanted timeout, got %v", err)

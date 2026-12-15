@@ -3,6 +3,7 @@ package listen
 import (
 	"encoding/binary"
 	"errors"
+	framing "github.com/openabstractions/abstraction-identity/go/abstraction/ipc/framing"
 	"io"
 	"log"
 	"net"
@@ -16,27 +17,27 @@ import (
 // Sessions carry several sequential framed exchanges on one connection. See
 // FRAMING.md "Sessions" for the wire rules; this file is the server half.
 const (
-	sessionFlag    uint32 = 1 << 31
-	oneWayFlag     uint32 = 1 << 30
-	lengthMask     uint32 = oneWayFlag - 1
-	sessionAccept  uint32 = sessionFlag
-	sessionDecline uint32 = 0
+	sessionFlag    = uint32(framing.SessionFlag)
+	oneWayFlag     = uint32(framing.OneWayFlag)
+	lengthMask     = uint32(framing.LengthMask)
+	sessionAccept  = uint32(framing.SessionAccept)
+	sessionDecline = uint32(framing.SessionDecline)
 	// sessionUnsupported answers a session request on a connection that is
 	// served once; the client need not ask this endpoint again for a while.
-	sessionUnsupported uint32 = oneWayFlag
-	sessionClosing     uint32 = 0xFFFFFFFF
+	sessionUnsupported = uint32(framing.SessionUnsupported)
+	sessionClosing     = uint32(framing.ControlClosing)
 	// sessionHello opens a session and asks for the server's capabilities
 	// (IPC-S6). Its length bits are the ceiling, which no session request
 	// declares: a server that predates it answers as to a request it refuses
 	// as too large, and dispatches nothing.
-	sessionHello uint32 = sessionFlag | lengthMask
+	sessionHello = uint32(framing.SessionHello)
 	// helloAnswered marks an answer to sessionHello; the bits below it carry
 	// the server's capabilities.
-	helloAnswered  uint32 = 1 << 29
-	capabilityMask uint32 = helloAnswered - 1
+	helloAnswered  = uint32(framing.HelloAnswered)
+	capabilityMask = uint32(framing.HelloCapabilities)
 	// CapabilityTimeout says the server's dispatchers read the request
 	// envelope's timeout_ms (IPC-A1).
-	CapabilityTimeout uint32 = 1
+	CapabilityTimeout = uint32(framing.CapabilityTimeout)
 )
 
 // DefaultSessionIdle is how long a server session waits for its next request.
@@ -270,8 +271,14 @@ func (l *sessionListener) Close() error {
 	l.mu.Unlock()
 	for _, s := range sessions {
 		s.mu.Lock()
-		handoff := s.handoffDone
+		handoff, channel := s.handoffDone, s.channel
 		s.mu.Unlock()
+		if channel != nil {
+			// A channel's reader stops at shutdown; its dispatched calls
+			// end with their handlers, which the host owns.
+			<-channel.gone
+			continue
+		}
 		if handoff != nil {
 			<-handoff
 		}
@@ -394,7 +401,7 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 		// Declined: one exchange, served as a single-exchange connection.
 		// After a hello the client sends that exchange's plain header next.
 		answer := sessionDecline
-		if header == sessionHello {
+		if header == sessionHello || header == channelOpen {
 			answer = helloAnswered | l.opts.Capabilities&capabilityMask
 		}
 		if err := writeUint32(pc, answer); err != nil {
@@ -405,7 +412,7 @@ func (l *sessionListener) prepare(p *pendingSessionConn) (*session, uint32) {
 		//unchecked: SetDeadline's only failure mode is an already-broken connection, which the delivered replayConn's own Read/Write will surface
 		pc.SetDeadline(time.Time{})
 		var prefix []byte
-		if header != sessionHello {
+		if header != sessionHello && header != channelOpen {
 			var plain [4]byte
 			binary.BigEndian.PutUint32(plain[:], header&lengthMask)
 			prefix = plain[:]
@@ -502,6 +509,8 @@ type session struct {
 	// session busy with its first request.
 	fresh bool
 	done  chan struct{}
+	// channel is set when the client opened a channel (session_calls.go).
+	channel *channelSession
 }
 
 func (s *session) expired() bool {
@@ -522,6 +531,13 @@ func (s *session) retire() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.retiring = true
+	if s.channel != nil {
+		// The channel's reader stops and writes the closing marker;
+		// dispatched calls still reply. It was idle with none in flight.
+		//unchecked: best-effort interrupt of a blocked read; a failure here means the connection is already broken and the read has already returned
+		s.pc.SetReadDeadline(time.Now())
+		return s.channel.inFlight() == 0
+	}
 	if s.idle {
 		//unchecked: best-effort interrupt of a blocked idle read; a failure here means the connection is already broken and the read has already returned
 		s.pc.SetReadDeadline(time.Now())
@@ -530,12 +546,14 @@ func (s *session) retire() bool {
 	return false
 }
 
-// evict is retire for admitting a new session. A fresh session is kept.
+// evict is retire for admitting a new session. A fresh session is kept, and
+// so is a channel with calls in flight: retiring it would free no slot, and
+// any local process could churn every busy channel by connecting.
 func (s *session) evict() bool {
 	s.mu.Lock()
-	fresh := s.fresh
+	fresh, channel := s.fresh, s.channel
 	s.mu.Unlock()
-	if fresh {
+	if fresh || channel != nil && channel.inFlight() > 0 {
 		return false
 	}
 	return s.retire()
@@ -572,6 +590,14 @@ func (s *session) run(header uint32) {
 			s.capabilities |= capabilityParkedWait
 		}
 		answer = sessionAccept | helloAnswered | s.capabilities
+	} else if header == channelOpen {
+		s.mu.Lock()
+		s.pc = channelIO(s.pc)
+		s.channel = newChannelSession(s)
+		s.mu.Unlock()
+		// Parked waits belong to a dedicated kept session (OpenSession).
+		s.capabilities = s.l.opts.Capabilities & capabilityMask
+		answer = sessionAccept | helloAnswered | s.capabilities
 	}
 	if err := writeUint32(s.pc, answer); err != nil {
 		return
@@ -583,6 +609,10 @@ func (s *session) run(header uint32) {
 		evidenceUntil = s.binding.EvidenceValidUntil()
 	}
 	s.expires = sessionDeadline(boundAt, s.l.opts.MaxAge, evidenceUntil)
+	if header == channelOpen {
+		s.runChannel()
+		return
+	}
 	if header == sessionHello {
 		// The hello carried no request: the first one follows as on an idle
 		// session.

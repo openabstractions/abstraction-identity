@@ -42,7 +42,7 @@ test('a short call completes within its budget while six long-polls wait', {skip
   const polls = new AbortController();
   try {
     const waiting = Array.from({length: 6}, () =>
-      new FrameTransport(endpoint, {timeout: 15000, cancellation: polls.signal}).exchangeFrame(Uint8Array.of(1))
+      new FrameTransport(endpoint, {timeout: 15000, cancellation: polls.signal, sessions: false}).exchangeFrame(Uint8Array.of(1))
         .then(() => 'answered', (e) => e.status));
     // At least four long-polls, as many as libuv's pool holds, are connected
     // and waiting before the short call is made.
@@ -50,7 +50,7 @@ test('a short call completes within its budget while six long-polls wait', {skip
     while (held < 4 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
     assert(held >= 4, 'the long-polls are waiting');
     const started = performance.now();
-    const answer = await new FrameTransport(endpoint, {timeout: 1500}).exchangeFrame(Uint8Array.of(2, 3))
+    const answer = await new FrameTransport(endpoint, {timeout: 1500, sessions: false}).exchangeFrame(Uint8Array.of(2, 3))
       .catch((e) => assert.fail(`the short call failed at ${e.message} with status ${e.status} behind waiting calls`));
     assert.deepEqual(Buffer.from(answer), Buffer.from([2, 3]));
     assert(performance.now() - started < 1500, 'the short call finished within its own budget');

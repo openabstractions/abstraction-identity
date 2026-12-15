@@ -14,6 +14,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 // The walk (paths/DIAGNOSIS.md section 2.3, steps 2 to 7). Each component
@@ -508,7 +510,7 @@ func linkTarget(buf []byte, here, dir string) (string, error) {
 
 // finalPathOf reads a handle's final path; tests name a folder through a
 // mount point, as the system names a volume mounted in a folder.
-var finalPathOf = handleFinalPath
+var finalPathOf = winpath.FinalPath
 
 // describe reads the FileID of the open handle h, whose spelling after
 // links is spelled, and returns the Handle owning it.

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/openabstractions/abstraction-identity/internal/winpath"
 )
 
 // verifyFileShare is the share mode VerifyFile holds its file with. It omits
@@ -97,7 +99,7 @@ func verifyPathFileCaptured(path string, opts *Options, publisherKey *string) (C
 	if !localDrivePath(path) || !localDrive(path, driveType) {
 		return Code{}, ProofNone, ErrNotLocalFile
 	}
-	long, err := longImagePath(path)
+	long, err := winpath.Long(path)
 	if err != nil {
 		return Code{}, ProofNone, fmt.Errorf("the file could not be named: %w", err)
 	}
@@ -112,7 +114,7 @@ func verifyPathFileCaptured(path string, opts *Options, publisherKey *string) (C
 	}
 	defer windows.CloseHandle(file)
 	// A junction or symbolic link can lead a local path to a network share.
-	final, err := handleFinalPath(file)
+	final, err := winpath.FinalPath(file)
 	if err != nil {
 		return Code{}, ProofNone, err
 	}

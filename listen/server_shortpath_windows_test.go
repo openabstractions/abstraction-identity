@@ -122,7 +122,7 @@ func TestServerExpectationResolvesShortSpellings(t *testing.T) {
 			endpoint := framedEndpoint(t)
 			startChildServer(t, spelling.program, endpoint)
 			e := ServerExpectation{Principal: principal, Program: real}
-			client := FrameClient{Endpoint: endpoint, Server: &e, Timeout: 5 * time.Second}
+			client := FrameClient{Endpoint: endpoint, Server: &e, Timeout: 5 * time.Second, noChannel: true}
 			if _, err := client.ExchangeFrame([]byte("payload")); err != nil {
 				t.Fatalf("server launched as %q, expectation %q: %v", spelling.program, real, err)
 			}
@@ -141,7 +141,7 @@ func TestServerExpectationResolvesShortSpellings(t *testing.T) {
 		endpoint := framedEndpoint(t)
 		startChildServer(t, short, endpoint)
 		e := ServerExpectation{Principal: principal, Program: lookalike}
-		client := FrameClient{Endpoint: endpoint, Server: &e, Timeout: 5 * time.Second}
+		client := FrameClient{Endpoint: endpoint, Server: &e, Timeout: 5 * time.Second, noChannel: true}
 		if _, err := client.ExchangeFrame([]byte("payload")); !errors.Is(err, ErrServerUntrusted) {
 			t.Fatalf("server launched as %q, expectation lookalike %q: want trust refusal, got %v", short, lookalike, err)
 		}

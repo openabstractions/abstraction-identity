@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && go1.26
 
 package identity
 

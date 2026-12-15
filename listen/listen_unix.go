@@ -19,8 +19,11 @@ import (
 
 // unixConn is an accepted connection whose binding may still be completing.
 // done is closed once binding and err are final; closed is closed by Close.
+// caller is final before Accept returns the connection.
 type unixConn struct {
 	net.Conn
+	caller    RequestCaller
+	named     bool
 	done      chan struct{}
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -32,6 +35,13 @@ type unixConn struct {
 
 func newUnixConn(c net.Conn) *unixConn {
 	return &unixConn{Conn: c, done: make(chan struct{}), closed: make(chan struct{})}
+}
+
+// name records the caller the binding taken at accept names.
+func (c *unixConn) name(b *identity.Binding, err error) {
+	if err == nil && b != nil {
+		c.caller, c.named = CallerOf(b.Captured()), true
+	}
 }
 
 // settle records the binding's outcome. A connection already closed releases
@@ -180,7 +190,9 @@ func (l *unixListener) Accept() (Conn, error) {
 	at := time.Now()
 	uc := newUnixConn(c)
 	if !codeCheckDeferred {
-		uc.settle(identity.BindConn(c, &identity.Options{ConnectedAt: at}))
+		b, err := identity.BindConn(c, &identity.Options{ConnectedAt: at})
+		uc.name(b, err)
+		uc.settle(b, err)
 		return uc, nil
 	}
 	pin, err := identity.BindConn(c, &identity.Options{ConnectedAt: at, SkipCodeSignature: true})
@@ -188,6 +200,7 @@ func (l *unixListener) Accept() (Conn, error) {
 		uc.settle(nil, err)
 		return uc, nil
 	}
+	uc.name(pin, nil)
 	go func() { uc.settle(checkCode(c, pin, at)) }()
 	return uc, nil
 }
